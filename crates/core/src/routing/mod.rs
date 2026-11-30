@@ -8,5 +8,7 @@
 pub(crate) mod udp_relay;
 mod udp_router;
 
-pub use udp_router::{ServerStream, run_udp_routing};
+pub use udp_router::{
+    ServerStream, run_udp_routing, run_udp_routing_with_meter, run_udp_routing_with_uplink_meter,
+};
 pub(crate) mod ingress;

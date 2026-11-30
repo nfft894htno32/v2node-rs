@@ -1653,3 +1653,152 @@ fn test_stringmap_special_characters() {
     assert_eq!(parsed.get("unicode"), Some(&"Hello World!".to_string()));
     assert_eq!(parsed.get("empty"), Some(&"".to_string()));
 }
+
+#[tokio::test]
+async fn anytls_tcp_and_uot_bill_net_payload_excluding_padding_and_frame_headers() {
+    use tokio::io::AsyncWriteExt;
+
+    let store = crate::tunnix::UserStore::new("anytls-meter");
+    store.sync(&[crate::tunnix::UserSpec {
+        uid: 3,
+        uuid: "anytls-pw".into(),
+        speed_limit: 0,
+        device_limit: 0,
+    }]);
+    let user = store.find_by_password("anytls-pw").unwrap();
+    let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:2222".parse().unwrap()));
+    crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+
+    // Echo TCP + UDP servers
+    let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_echo.local_addr().unwrap();
+    let tcp_task = tokio::spawn(async move {
+        let (mut s, _) = tcp_echo.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"anytls-tcp-in");
+        s.write_all(b"anytls-tcp-out").await.unwrap();
+        s.shutdown().await.unwrap();
+    });
+
+    let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp_echo.local_addr().unwrap();
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let (n, src) = udp_echo.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"anytls-udp-in");
+        udp_echo.send_to(b"anytls-udp-out!", src).await.unwrap();
+    });
+
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let rules = crate::config::test_support::from_yaml("- mask: 0.0.0.0/0\n  action: allow\n")
+        .unwrap();
+    let selector = Arc::new(
+        crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+            .unwrap(),
+    );
+
+    let (client, mut peer) = duplex(16384);
+    let metered_client = crate::tunnix::meter::wrap_stream(Box::new(client), Some(&meter));
+    let session = crate::tunnix::meter::scope(meter.clone(), async {
+        AnyTlsSession::new_server_with_initial_data(
+            metered_client,
+            PaddingFactory::default_factory(),
+            resolver,
+            selector,
+            true,
+            "anytls-user".into(),
+            None,
+        )
+    })
+    .await;
+
+    let runner = session.clone();
+    let run_handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        runner.run().await
+    }));
+
+    // Send Settings + heavy Waste padding frame (500 bytes) which MUST NOT be billed!
+    let mut settings = StringMap::new();
+    settings.insert("v", "2");
+    settings.insert("padding-md5", PaddingFactory::default_factory().md5());
+    peer.write_all(&Frame::with_data(Command::Settings, 0, Bytes::from(settings.to_bytes())).encode())
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut peer).await.cmd, Command::ServerSettings);
+    peer.write_all(&Frame::with_data(Command::Waste, 0, Bytes::from(vec![0u8; 500])).encode())
+        .await
+        .unwrap();
+
+    // 1. Open TCP stream 1 -> tcp_addr
+    peer.write_all(&Frame::control(Command::Syn, 1).encode())
+        .await
+        .unwrap();
+    let tcp_loc = NetLocation::from_ip_addr(tcp_addr.ip(), tcp_addr.port());
+    let mut tcp_hdr = crate::socks_handler::write_location_to_vec(&tcp_loc).unwrap();
+    tcp_hdr.extend_from_slice(b"anytls-tcp-in");
+    peer.write_all(&Frame::data(1, Bytes::from(tcp_hdr)).encode())
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut peer).await.cmd, Command::SynAck);
+    peer.write_all(&Frame::control(Command::Fin, 1).encode())
+        .await
+        .unwrap();
+    let mut tcp_reply = Vec::new();
+    loop {
+        let f = read_frame(&mut peer).await;
+        match f.cmd {
+            Command::Psh => tcp_reply.extend_from_slice(&f.data),
+            Command::Fin => break,
+            _ => {}
+        }
+    }
+    assert_eq!(&tcp_reply, b"anytls-tcp-out");
+    tcp_task.await.unwrap();
+
+    // 2. Open UoT V2 Connect stream 2 -> udp_addr
+    peer.write_all(&Frame::control(Command::Syn, 2).encode())
+        .await
+        .unwrap();
+    let magic = NetLocation::from_str(UOT_V2_MAGIC_ADDRESS, Some(0)).unwrap();
+    let udp_loc = NetLocation::from_ip_addr(udp_addr.ip(), udp_addr.port());
+    let mut uot_hdr = crate::socks_handler::write_location_to_vec(&magic).unwrap();
+    uot_hdr.push(1); // is_connect = 1
+    uot_hdr.extend(crate::socks_handler::write_location_to_vec(&udp_loc).unwrap());
+    let mut vless_pkt = (b"anytls-udp-in".len() as u16).to_be_bytes().to_vec();
+    vless_pkt.extend_from_slice(b"anytls-udp-in");
+    uot_hdr.extend(vless_pkt);
+    peer.write_all(&Frame::data(2, Bytes::from(uot_hdr)).encode())
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut peer).await.cmd, Command::SynAck);
+    let mut uot_reply = Vec::new();
+    loop {
+        let f = read_frame(&mut peer).await;
+        if f.cmd == Command::Psh {
+            uot_reply.extend_from_slice(&f.data);
+            if uot_reply.len() >= 2 + b"anytls-udp-out!".len() {
+                break;
+            }
+        }
+    }
+    let plen = u16::from_be_bytes([uot_reply[0], uot_reply[1]]) as usize;
+    assert_eq!(&uot_reply[2..2 + plen], b"anytls-udp-out!");
+    udp_task.await.unwrap();
+
+    peer.write_all(&Frame::control(Command::Fin, 2).encode())
+        .await
+        .unwrap();
+    session.close().await;
+    drop(run_handle);
+
+    let traffic = store.take_traffic(0);
+    assert_eq!(traffic.len(), 1);
+    assert_eq!(
+        (traffic[0].up, traffic[0].down),
+        (
+            (b"anytls-tcp-in".len() + b"anytls-udp-in".len()) as u64,
+            (b"anytls-tcp-out".len() + b"anytls-udp-out!".len()) as u64,
+        )
+    );
+}

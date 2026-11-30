@@ -292,8 +292,17 @@ impl NodeController {
                 _ = push.tick() => self.push().await,
                 _ = shutdown.changed() => {
                     info!("[{}] shutting down, reporting remaining traffic", self.tag);
-                    let _ = tokio::time::timeout(Duration::from_secs(8), self.push()).await;
                     self.store.revoke_all();
+                    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+                        if let Err(e) = self.push_with_min(0).await {
+                            warn!("[{}] shutdown traffic flush failed, retrying: {e:#}", self.tag);
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            if let Err(e2) = self.flush_traffic_all().await {
+                                warn!("[{}] shutdown traffic flush retry failed: {e2:#}", self.tag);
+                            }
+                        }
+                    })
+                    .await;
                     unregister_store_if_same(&self.placeholder, &self.store);
                     for key in &self.extra_keys {
                         unregister_store_if_same(key, &self.store);
@@ -416,6 +425,12 @@ impl NodeController {
         match self.acme.ensure(&domains, &challenge).await {
             Ok(issued) if issued.renewed => {
                 info!("[{}] certificate renewed, reloading core", self.tag);
+                if let Err(e) = self.flush_traffic_all().await {
+                    warn!(
+                        "[{}] pre-cert-reload traffic flush failed, preserved for retry: {e:#}",
+                        self.tag
+                    );
+                }
                 self.core.reload();
             }
             Ok(_) => {}
@@ -520,6 +535,12 @@ impl NodeController {
                     .map(|i| (i.pull_interval, i.push_interval));
                 let new = (info.pull_interval, info.push_interval);
                 info!("[{}] node config changed, reloading", self.tag);
+                if let Err(e) = self.flush_traffic_all().await {
+                    warn!(
+                        "[{}] pre-reload traffic flush failed, preserved for retry: {e:#}",
+                        self.tag
+                    );
+                }
                 match self.apply(info).await {
                     Ok(()) => intervals_changed = old != Some(new),
                     Err(e) => {
@@ -548,6 +569,9 @@ impl NodeController {
                         self.store.len()
                     );
                 }
+                if s.removed > 0 {
+                    self.flush_retired().await;
+                }
             }
             Ok(UserSyncResult::Unchanged) => debug!("[{}] user list unchanged", self.tag),
             Err(e) => warn!("[{}] get users: {e:#}", self.tag),
@@ -561,27 +585,70 @@ impl NodeController {
         intervals_changed
     }
 
+    async fn flush_traffic_all(&mut self) -> Result<()> {
+        let traffic = self.store.take_traffic(0);
+        if traffic.is_empty() {
+            return Ok(());
+        }
+        match self.client.push_traffic(&traffic).await {
+            Ok(()) => {
+                info!("[{}] flushed traffic of {} users", self.tag, traffic.len());
+                Ok(())
+            }
+            Err(e) => {
+                self.store.restore_traffic(&traffic);
+                Err(e)
+            }
+        }
+    }
+
+    async fn flush_retired(&mut self) {
+        let traffic = self.store.take_retired_traffic();
+        if traffic.is_empty() {
+            return;
+        }
+        match self.client.push_traffic(&traffic).await {
+            Ok(()) => info!(
+                "[{}] flushed retired traffic of {} users",
+                self.tag,
+                traffic.len()
+            ),
+            Err(e) => {
+                warn!(
+                    "[{}] flush retired traffic failed, will retry: {e:#}",
+                    self.tag
+                );
+                self.store.restore_traffic(&traffic);
+            }
+        }
+    }
+
     async fn push(&mut self) {
-        let Some(info) = self.info.as_ref() else {
+        let Some(min_report) = self.info.as_ref().map(|info| info.report_min_traffic) else {
             return;
         };
-        let min_report = info.report_min_traffic;
+        if let Err(e) = self.push_with_min(min_report).await {
+            warn!("[{}] push traffic failed, will retry: {e:#}", self.tag);
+        }
+    }
+
+    async fn push_with_min(&mut self, min_report: u64) -> Result<()> {
+        let Some(info) = self.info.as_ref() else {
+            return Ok(());
+        };
         let min_online = info.device_online_min_traffic;
         let traffic = self.store.take_traffic(min_report);
-        let round: HashMap<i64, u64> = traffic.iter().map(|t| (t.uid, t.up + t.down)).collect();
+        let mut traffic_err = None;
         if !traffic.is_empty() {
             match self.client.push_traffic(&traffic).await {
                 Ok(()) => info!("[{}] reported traffic of {} users", self.tag, traffic.len()),
                 Err(e) => {
-                    warn!("[{}] push traffic failed, will retry: {e:#}", self.tag);
                     self.store.restore_traffic(&traffic);
+                    traffic_err = Some(e);
                 }
             }
         }
-        let mut online = self.store.take_online();
-        if min_online > 0 {
-            online.retain(|uid, _| round.get(uid).copied().unwrap_or(0) >= min_online);
-        }
+        let online = self.store.take_online_above(min_online);
         if !online.is_empty()
             && let Err(e) = self.client.push_alive(&online).await
         {
@@ -593,6 +660,10 @@ impl NodeController {
                 debug!("[{}] push status: {e:#}", self.tag);
             }
         }
+        if let Some(e) = traffic_err {
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -1092,5 +1163,347 @@ mod tests {
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0]["rules"][1]["client_chain"], "shared-proxy");
         assert_eq!(servers[1]["rules"][1]["client_chain"], "shared-proxy__node-2");
+    }
+
+    #[tokio::test]
+    async fn controller_flushes_on_user_delete_reload_and_shutdown_with_zero_min_threshold() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pushed: Arc<tokio::sync::Mutex<Vec<Value>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let pushed_c = pushed.clone();
+        let config_step = Arc::new(AtomicUsize::new(0));
+        let config_step_c = config_step.clone();
+        let user_step = Arc::new(AtomicUsize::new(0));
+        let user_step_c = user_step.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let pushed = pushed_c.clone();
+                let config_step = config_step_c.clone();
+                let user_step = user_step_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let cl: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let body_bytes = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| &buf[p + 4..])
+                        .unwrap_or(&[]);
+
+                    let (status, ct, body): (u16, &str, Vec<u8>) =
+                        if path.starts_with("/api/v2/server/config") {
+                            let port = if config_step.load(Ordering::SeqCst) == 0 {
+                                49301
+                            } else {
+                                49302
+                            };
+                            (
+                                200,
+                                "application/json",
+                                serde_json::to_vec(&json!({
+                                    "protocol": "vless",
+                                    "listen_ip": "127.0.0.1",
+                                    "server_port": port,
+                                    "network": "tcp",
+                                    "tls": 0,
+                                    "base_config": {
+                                        "push_interval": 60,
+                                        "pull_interval": 60,
+                                        "node_report_min_traffic": 10, // 10_000 bytes
+                                        "device_online_min_traffic": 0
+                                    }
+                                }))
+                                .unwrap(),
+                            )
+                        } else if path.starts_with("/api/v1/server/UniProxy/user") {
+                            match user_step.load(Ordering::SeqCst) {
+                                0 => (
+                                    200,
+                                    "application/json",
+                                    serde_json::to_vec(&json!({
+                                        "users": [
+                                            {"id": 1, "uuid": "11111111-1111-4111-8111-111111111111"},
+                                            {"id": 2, "uuid": "22222222-2222-4222-8222-222222222222"}
+                                        ]
+                                    }))
+                                    .unwrap(),
+                                ),
+                                _ => (
+                                    200,
+                                    "application/json",
+                                    serde_json::to_vec(&json!({
+                                        "users": [
+                                            {"id": 2, "uuid": "22222222-2222-4222-8222-222222222222"}
+                                        ]
+                                    }))
+                                    .unwrap(),
+                                ),
+                            }
+                        } else if path.starts_with("/api/v1/server/UniProxy/alivelist") {
+                            (200, "application/json", br#"{"alive":{}}"#.to_vec())
+                        } else if path.starts_with("/api/v1/server/UniProxy/push") {
+                            if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
+                                pushed.lock().await.push(v);
+                            }
+                            (200, "application/json", br#"{"data":true}"#.to_vec())
+                        } else {
+                            (200, "application/json", br#"{"data":true}"#.to_vec())
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let acme = crate::acme::AcmeManager::new(dir.path(), None).unwrap();
+        let mut ctl = NodeController::new(
+            cfg(&format!("http://{addr}"), PanelType::Xiaoboard, None, 20),
+            core,
+            dir.path(),
+            acme,
+            GeoPaths::default(),
+        )
+        .unwrap();
+
+        ctl.bootstrap().await.unwrap();
+        let u1 = ctl
+            .store
+            .find_by_password("11111111-1111-4111-8111-111111111111")
+            .unwrap();
+        let u2 = ctl
+            .store
+            .find_by_password("22222222-2222-4222-8222-222222222222")
+            .unwrap();
+        u1.add_up(500);
+        u2.add_up(400);
+
+        // Below node_report_min_traffic (10_000): normal push() sends nothing.
+        ctl.push().await;
+        assert!(pushed.lock().await.is_empty());
+
+        // User 1 deleted on pull() -> immediate flush of retired uid=1 (500 bytes), uid=2 stays buffered.
+        user_step.store(1, Ordering::SeqCst);
+        ctl.pull().await;
+        {
+            let p = pushed.lock().await;
+            assert_eq!(p.len(), 1);
+            assert_eq!(p[0], json!({"1": [500, 0]}));
+        }
+
+        // Config change on pull() -> immediate pre-reload flush of uid=2 (400 bytes < 10_000).
+        config_step.store(1, Ordering::SeqCst);
+        ctl.pull().await;
+        {
+            let p = pushed.lock().await;
+            assert_eq!(p.len(), 2);
+            assert_eq!(p[1], json!({"2": [400, 0]}));
+        }
+
+        // Shutdown flush reports remaining 300 bytes (< 10_000) and revokes users.
+        u2.add_down(300);
+        let store = ctl.store.clone();
+        let placeholder = ctl.placeholder.clone();
+        let core = ctl.core.clone();
+        // Reset PanelClient cache so run()'s initial bootstrap receives config cleanly.
+        ctl.client.reset_cache();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(ctl.run(rx));
+        tokio::time::timeout(Duration::from_secs(5), core.ready.notified())
+            .await
+            .unwrap();
+        // Yield once so run() enters its main select! loop after bootstrap().
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(u2.is_revoked());
+        let p = pushed.lock().await;
+        assert!(p.iter().any(|v| v.get("2") == Some(&json!([0, 300]))), "pushed: {p:?}");
+
+        unregister_store_if_same(&placeholder, &store);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn decoupled_thresholds_push_alive_even_when_report_min_suppresses_push() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pushed_traffic: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let pushed_alive: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let pt = pushed_traffic.clone();
+        let pa = pushed_alive.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let pt = pt.clone();
+                let pa = pa.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let cl: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    let body_bytes = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| &buf[p + 4..])
+                        .unwrap_or(&[]);
+
+                    let body: Vec<u8> = if path.starts_with("/api/v2/server/config") {
+                        serde_json::to_vec(&json!({
+                            "protocol": "vless",
+                            "listen_ip": "127.0.0.1",
+                            "server_port": 49309,
+                            "network": "tcp",
+                            "tls": 0,
+                            "base_config": {
+                                "push_interval": 60,
+                                "pull_interval": 60,
+                                "node_report_min_traffic": 100, // 100_000 bytes
+                                "device_online_min_traffic": 10 // 10_000 bytes
+                            }
+                        }))
+                        .unwrap()
+                    } else if path.starts_with("/api/v1/server/UniProxy/user") {
+                        serde_json::to_vec(&json!({
+                            "users": [
+                                {"id": 1, "uuid": "11111111-1111-4111-8111-111111111111", "device_limit": 2}
+                            ]
+                        }))
+                        .unwrap()
+                    } else if path.starts_with("/api/v1/server/UniProxy/alivelist") {
+                        br#"{"alive":{}}"#.to_vec()
+                    } else if path.starts_with("/api/v1/server/UniProxy/push") {
+                        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
+                            pt.lock().await.push(v);
+                        }
+                        br#"{"data":true}"#.to_vec()
+                    } else if path.starts_with("/api/v1/server/UniProxy/alive") {
+                        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
+                            pa.lock().await.push(v);
+                        }
+                        br#"{"data":true}"#.to_vec()
+                    } else {
+                        br#"{"data":true}"#.to_vec()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let acme = crate::acme::AcmeManager::new(dir.path(), None).unwrap();
+        let mut ctl = NodeController::new(
+            cfg(&format!("http://{addr}"), PanelType::Xiaoboard, None, 21),
+            core,
+            dir.path(),
+            acme,
+            GeoPaths::default(),
+        )
+        .unwrap();
+
+        ctl.bootstrap().await.unwrap();
+        let u = ctl
+            .store
+            .find_by_password("11111111-1111-4111-8111-111111111111")
+            .unwrap();
+        let ip1: std::net::IpAddr = "1.2.3.4".parse().unwrap();
+        assert!(ctl.store.admit(&u, Some(ip1)));
+        u.add_up(50_000); // > 10_000 (online min) AND <= 100_000 (report min)
+
+        ctl.push().await;
+        assert!(pushed_traffic.lock().await.is_empty(), "traffic <= 100KB must not /push");
+        {
+            let pa_guard = pushed_alive.lock().await;
+            assert_eq!(pa_guard.len(), 1);
+            assert_eq!(pa_guard[0], json!({"1": ["1.2.3.4"]}));
+        }
+
+        // Next window: 5_000 bytes (< 10_000 online min) must NOT trigger /alive even though cumulative is 55KB.
+        assert!(ctl.store.admit(&u, Some(ip1)));
+        u.add_down(5_000);
+        ctl.push().await;
+        assert!(pushed_traffic.lock().await.is_empty());
+        assert_eq!(pushed_alive.lock().await.len(), 1);
+        // Cumulative 55_000 bytes must still be intact in UserStore.
+        assert_eq!(ctl.store.take_traffic(0)[0].up, 50_000);
+
+        unregister_store_if_same(&ctl.placeholder, &ctl.store);
+        server.abort();
     }
 }

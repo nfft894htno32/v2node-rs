@@ -1,15 +1,16 @@
 //! Native Shadowsocks UDP server (AEAD and 2022), multi-user aware.
 //!
 //! Enabled with `transport: udp` on a Shadowsocks server entry. Each client
-//! association (source address for AEAD, client session id for 2022) gets a
-//! `UdpRelay` that applies the listener's routing rules.
+//! association (`(SocketAddr, uid)` for Legacy AEAD, `(uid, client_session)`
+//! for SS-2022) gets a `UdpRelay` that applies the listener's routing rules.
 
-use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::cipher::{
@@ -17,9 +18,13 @@ use aws_lc_rs::cipher::{
     UnboundCipherKey,
 };
 use bytes::Bytes;
+use lru::LruCache;
 use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHasher};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::users::{User, UserStore};
 use super::{ConnMeter, lookup_store};
@@ -36,15 +41,186 @@ use crate::shadowsocks::ShadowsocksKey;
 
 const IDLE: Duration = Duration::from_secs(120);
 const TAG: usize = 16;
+const DEFAULT_MAX_UDP_SESSIONS: usize = 4096;
+const RECENT_REPLAY_CAP: usize = 4096;
+const RECENT_REPLAY_TTL: Duration = Duration::from_secs(60);
+const WORKER_QUEUE_CAP: usize = 512;
+const UPLINK_PACER_CAP: usize = 32;
+const MAX_UDP_DEBT_SECS: f64 = 2.0;
 
+#[derive(Clone)]
 enum Mode {
     /// AEAD; `key` is the single-user key when there is no store.
     Aead { key: Option<DefaultKey> },
     /// 2022 AES: `psk` is the server key (iPSK in multi-user mode).
-    Aead2022 { psk: Box<[u8]> },
+    Aead2022 {
+        psk: Box<[u8]>,
+        ecb_dec: Arc<DecryptingKey>,
+    },
     /// 2022 ChaCha20: XChaCha20-Poly1305 with no EIH.
     Aead2022ChaCha { psk: Box<[u8]> },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SessionKey {
+    Legacy { addr: SocketAddr, uid: Option<i64> },
+    Ss2022 { uid: Option<i64>, client_session: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReplayWindow {
+    initialized: bool,
+    max_id: u64,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    fn check_and_accept(&mut self, packet_id: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_id = packet_id;
+            self.bitmap = 1;
+            return true;
+        }
+        if packet_id > self.max_id {
+            let shift = packet_id - self.max_id;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.max_id = packet_id;
+            true
+        } else {
+            let diff = self.max_id - packet_id;
+            if diff >= 64 {
+                return false;
+            }
+            let mask = 1u64 << diff;
+            if (self.bitmap & mask) != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
+    }
+}
+
+struct SessionTable {
+    cache: LruCache<SessionKey, Arc<Session>>,
+    legacy_by_addr: FxHashMap<SocketAddr, Vec<(Option<i64>, DefaultKey, Arc<User>)>>,
+}
+
+impl SessionTable {
+    fn new(max_sessions: usize) -> Self {
+        Self {
+            cache: LruCache::new(NonZeroUsize::new(max_sessions.max(1)).unwrap()),
+            legacy_by_addr: FxHashMap::default(),
+        }
+    }
+
+    fn hints_for_addr(&self, addr: SocketAddr) -> Vec<(DefaultKey, Arc<User>)> {
+        self.legacy_by_addr
+            .get(&addr)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, _, u)| !u.is_revoked())
+                    .map(|(_, k, u)| (k.clone(), u.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn record_legacy_hint(&mut self, key: SessionKey, session: &Session) {
+        if let SessionKey::Legacy { addr, uid } = key
+            && let Reply::Aead { key: ref dkey } = session.reply
+            && let Some(user) = session.meter.user()
+        {
+            let entries = self.legacy_by_addr.entry(addr).or_default();
+            if let Some(existing) = entries.iter_mut().find(|(u, _, _)| *u == uid) {
+                existing.1 = dkey.clone();
+                existing.2 = user.clone();
+            } else {
+                entries.push((uid, dkey.clone(), user.clone()));
+            }
+        }
+    }
+
+    fn remove_legacy_hint(&mut self, key: SessionKey) {
+        if let SessionKey::Legacy { addr, uid } = key
+            && let Some(entries) = self.legacy_by_addr.get_mut(&addr)
+        {
+            entries.retain(|(u, _, _)| *u != uid);
+            if entries.is_empty() {
+                self.legacy_by_addr.remove(&addr);
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: SessionKey,
+        session: Arc<Session>,
+    ) -> Option<(SessionKey, Arc<Session>)> {
+        self.record_legacy_hint(key, &session);
+        let evicted = self.cache.push(key, session);
+        if let Some((evicted_key, evicted_session)) = evicted {
+            if evicted_key != key {
+                self.remove_legacy_hint(evicted_key);
+                return Some((evicted_key, evicted_session));
+            }
+            return Some((evicted_key, evicted_session));
+        }
+        None
+    }
+
+    fn remove(&mut self, key: &SessionKey) -> Option<Arc<Session>> {
+        let removed = self.cache.pop(key);
+        if removed.is_some() {
+            self.remove_legacy_hint(*key);
+        }
+        removed
+    }
+
+    fn remove_if_same(&mut self, key: &SessionKey, target: &Arc<Session>) -> Option<Arc<Session>> {
+        if self
+            .cache
+            .peek(key)
+            .is_some_and(|current| Arc::ptr_eq(current, target))
+        {
+            self.remove(key)
+        } else {
+            None
+        }
+    }
+
+    fn sweep_expired(&mut self) -> Vec<(SessionKey, Arc<Session>)> {
+        let expired_keys: Vec<SessionKey> = self
+            .cache
+            .iter()
+            .filter_map(|(k, s)| (s.relay.idle_for() >= IDLE || s.meter.is_revoked()).then_some(*k))
+            .collect();
+        let mut out = Vec::with_capacity(expired_keys.len());
+        for key in expired_keys {
+            if let Some(session) = self.remove(&key) {
+                out.push((key, session));
+            }
+        }
+        out
+    }
+
+    fn drain_all(&mut self) -> Vec<(SessionKey, Arc<Session>)> {
+        let mut out = Vec::with_capacity(self.cache.len());
+        while let Some((k, s)) = self.cache.pop_lru() {
+            out.push((k, s));
+        }
+        self.legacy_by_addr.clear();
+        out
+    }
+}
+
+type PacerMsg = (Bytes, NetLocation, tokio::time::Instant);
 
 struct Server {
     socket: Arc<UdpSocket>,
@@ -53,21 +229,33 @@ struct Server {
     store: Option<Arc<UserStore>>,
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-    sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum SessionKey {
-    Addr(SocketAddr),
-    Session(u64),
+    sessions: Mutex<SessionTable>,
+    recent_replays: Mutex<LruCache<SessionKey, (ReplayWindow, Instant)>>,
 }
 
 struct Session {
-    relay: UdpRelay,
+    relay: Arc<UdpRelay>,
     client: Mutex<SocketAddr>,
     meter: Arc<ConnMeter>,
+    cancel: CancellationToken,
     task: Mutex<Option<tokio::task::AbortHandle>>,
+    uplink_tx: Mutex<Option<mpsc::Sender<PacerMsg>>>,
+    uplink_task: Mutex<Option<tokio::task::AbortHandle>>,
+    replay: Option<Mutex<ReplayWindow>>,
     reply: Reply,
+}
+
+impl Session {
+    fn close(&self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.lock().take() {
+            task.abort();
+        }
+        if let Some(pacer) = self.uplink_task.lock().take() {
+            pacer.abort();
+        }
+        *self.uplink_tx.lock() = None;
+    }
 }
 
 enum Reply {
@@ -76,6 +264,7 @@ enum Reply {
     },
     Aead2022 {
         upsk: Box<[u8]>,
+        ecb_enc: Arc<EncryptingKey>,
         client_session: u64,
         server_session: u64,
         packet_id: AtomicU64,
@@ -90,9 +279,7 @@ enum Reply {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(task) = self.task.lock().take() {
-            task.abort();
-        }
+        self.close();
     }
 }
 
@@ -100,15 +287,18 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-fn aes_ecb(key: &[u8]) -> io::Result<(DecryptingKey, EncryptingKey)> {
+fn aes_ecb_decryptor(key: &[u8]) -> io::Result<DecryptingKey> {
     let alg = if key.len() == 16 { &AES_128 } else { &AES_256 };
-    let d = UnboundCipherKey::new(alg, key)
+    UnboundCipherKey::new(alg, key)
         .and_then(DecryptingKey::ecb)
-        .map_err(|_| invalid("aes key"))?;
-    let e = UnboundCipherKey::new(alg, key)
+        .map_err(|_| invalid("aes key"))
+}
+
+fn aes_ecb_encryptor(key: &[u8]) -> io::Result<EncryptingKey> {
+    let alg = if key.len() == 16 { &AES_128 } else { &AES_256 };
+    UnboundCipherKey::new(alg, key)
         .and_then(EncryptingKey::ecb)
-        .map_err(|_| invalid("aes key"))?;
-    Ok((d, e))
+        .map_err(|_| invalid("aes key"))
 }
 
 fn session_subkey(psk: &[u8], salt: &[u8]) -> Vec<u8> {
@@ -241,11 +431,11 @@ fn legacy_key(len: usize) -> (&'static str, super::users::Derive) {
     }
 }
 
-pub(crate) fn decode_aead2022_chacha_packet(
+pub(crate) fn decode_aead2022_chacha_packet_with_id(
     packet: &[u8],
     psk: &[u8],
     store: Option<&UserStore>,
-) -> io::Result<(u64, Option<Arc<User>>, Box<[u8]>, NetLocation, Vec<u8>)> {
+) -> io::Result<(u64, u64, Option<Arc<User>>, Box<[u8]>, NetLocation, Vec<u8>)> {
     if packet.len() < 24 + 27 + TAG {
         return Err(invalid("short packet"));
     }
@@ -271,6 +461,7 @@ pub(crate) fn decode_aead2022_chacha_packet(
         return Err(invalid("bad header type"));
     }
     let client_session = u64::from_be_bytes(data[..8].try_into().unwrap());
+    let packet_id = u64::from_be_bytes(data[8..16].try_into().unwrap());
     let ts = u64::from_be_bytes(data[17..25].try_into().unwrap());
     if now_secs().abs_diff(ts) > 30 {
         return Err(invalid("bad timestamp"));
@@ -285,7 +476,25 @@ pub(crate) fn decode_aead2022_chacha_packet(
     }
     let (dest, used) = crate::uot::socks_addr::parse_socks_packet_address(&data[start..])?
         .ok_or_else(|| invalid("bad address"))?;
-    Ok((client_session, user, upsk, dest, data[start + used..].to_vec()))
+    Ok((
+        client_session,
+        packet_id,
+        user,
+        upsk,
+        dest,
+        data[start + used..].to_vec(),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_aead2022_chacha_packet(
+    packet: &[u8],
+    psk: &[u8],
+    store: Option<&UserStore>,
+) -> io::Result<(u64, Option<Arc<User>>, Box<[u8]>, NetLocation, Vec<u8>)> {
+    let (cs, _pid, user, upsk, dest, payload) =
+        decode_aead2022_chacha_packet_with_id(packet, psk, store)?;
+    Ok((cs, user, upsk, dest, payload))
 }
 
 pub(crate) fn encode_aead2022_chacha_reply(
@@ -316,7 +525,71 @@ pub(crate) fn encode_aead2022_chacha_reply(
     Ok(out)
 }
 
+struct DecodedPacket {
+    key: SessionKey,
+    user: Option<Arc<User>>,
+    reply: Reply,
+    dest: NetLocation,
+    payload: Vec<u8>,
+    packet_id: Option<u64>,
+}
+
 impl Server {
+    fn new(
+        socket: Arc<UdpSocket>,
+        cipher: ShadowsocksCipher,
+        mode: Mode,
+        store: Option<Arc<UserStore>>,
+        selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+        max_sessions: usize,
+    ) -> Self {
+        Self {
+            socket,
+            cipher,
+            mode,
+            store,
+            selector,
+            resolver,
+            sessions: Mutex::new(SessionTable::new(max_sessions)),
+            recent_replays: Mutex::new(LruCache::new(
+                NonZeroUsize::new(RECENT_REPLAY_CAP).unwrap(),
+            )),
+        }
+    }
+
+    fn stash_replay(&self, key: SessionKey, session: &Session) {
+        if let Some(replay) = &session.replay {
+            let window = *replay.lock();
+            self.recent_replays
+                .lock()
+                .put(key, (window, Instant::now()));
+        }
+    }
+
+    fn remove_session_if_same(&self, key: &SessionKey, session: &Arc<Session>) {
+        if let Some(removed) = self.sessions.lock().remove_if_same(key, session) {
+            self.stash_replay(*key, &removed);
+            removed.close();
+        }
+    }
+
+    fn sweep_idle(&self) {
+        let expired = self.sessions.lock().sweep_expired();
+        for (key, session) in expired {
+            self.stash_replay(key, &session);
+            session.close();
+        }
+    }
+
+    fn close_all(&self) {
+        let all = self.sessions.lock().drain_all();
+        for (key, session) in all {
+            self.stash_replay(key, &session);
+            session.close();
+        }
+    }
+
     fn open(&self, key: &[u8], nonce: [u8; 12], data: &mut Vec<u8>) -> bool {
         let Ok(unbound) = UnboundKey::new(self.cipher.algorithm(), key) else {
             return false;
@@ -340,17 +613,8 @@ impl Server {
             .map_err(|_| invalid("seal"))
     }
 
-    /// Decodes one client packet: (session key, user, reply state, destination, payload).
-    fn decode(
-        &self,
-        packet: &[u8],
-    ) -> io::Result<(
-        SessionKey,
-        Option<Arc<User>>,
-        Option<Reply>,
-        NetLocation,
-        Vec<u8>,
-    )> {
+    /// Decodes & authenticates one client packet before any session reuse or billing.
+    fn decode(&self, packet: &[u8], from: SocketAddr) -> io::Result<DecodedPacket> {
         let key_len = self.cipher.algorithm().key_len();
         match &self.mode {
             Mode::Aead { key } => {
@@ -359,19 +623,30 @@ impl Server {
                     return Err(invalid("short packet"));
                 }
                 let (salt, body) = packet.split_at(salt_len);
-                let try_key = |key_bytes: &[u8]| -> Option<Vec<u8>> {
-                    let subkey = DefaultKey::from_bytes(key_bytes).create_session_key(salt);
+                let try_default_key = |dkey: &DefaultKey| -> Option<Vec<u8>> {
+                    let subkey = dkey.create_session_key(salt);
                     let mut data = body.to_vec();
                     self.open(&subkey, [0; 12], &mut data).then_some(data)
                 };
-                let (key_bytes, user, plain) = if let Some(store) = &self.store {
+                let (reply_key, user, plain) = if let Some(store) = &self.store {
+                    // O(1) fast path: check users already active from `from` first.
+                    let hints = self.sessions.lock().hints_for_addr(from);
                     let mut found = None;
-                    let (derive_name, derive_fn) = legacy_key(key_len);
-                    let index = store.derived(derive_name, derive_fn);
-                    for (k, u) in index.list.iter() {
-                        if let Some(plain) = try_key(k) {
-                            found = Some((k.clone().into_boxed_slice(), Some(u.clone()), plain));
+                    for (dkey, u) in hints {
+                        if let Some(plain) = try_default_key(&dkey) {
+                            found = Some((dkey, Some(u), plain));
                             break;
+                        }
+                    }
+                    if found.is_none() {
+                        let (derive_name, derive_fn) = legacy_key(key_len);
+                        let index = store.derived(derive_name, derive_fn);
+                        for (k, u) in index.list.iter() {
+                            let dkey = DefaultKey::from_bytes(k);
+                            if let Some(plain) = try_default_key(&dkey) {
+                                found = Some((dkey, Some(u.clone()), plain));
+                                break;
+                            }
                         }
                     }
                     found.ok_or_else(|| invalid("unknown user"))?
@@ -382,43 +657,38 @@ impl Server {
                     if !self.open(&subkey, [0; 12], &mut data) {
                         return Err(invalid("decrypt failed"));
                     }
-                    (Box::from(&[][..]), None, data)
+                    (key.clone(), None, data)
                 };
                 let (dest, used) = crate::uot::socks_addr::parse_socks_packet_address(&plain)?
                     .ok_or_else(|| invalid("bad address"))?;
-                let reply_key = if key_bytes.is_empty() {
-                    match &self.mode {
-                        Mode::Aead { key: Some(k) } => k.clone(),
-                        _ => return Err(invalid("no key")),
-                    }
-                } else {
-                    DefaultKey::from_bytes(&key_bytes)
-                };
-                Ok((
-                    SessionKey::Addr(SocketAddr::from(([0, 0, 0, 0], 0))),
+                let uid = user.as_ref().map(|u| u.uid);
+                Ok(DecodedPacket {
+                    key: SessionKey::Legacy { addr: from, uid },
                     user,
-                    Some(Reply::Aead { key: reply_key }),
+                    reply: Reply::Aead { key: reply_key },
                     dest,
-                    plain[used..].to_vec(),
-                ))
+                    payload: plain[used..].to_vec(),
+                    packet_id: None,
+                })
             }
-            Mode::Aead2022 { psk } => {
+            Mode::Aead2022 { psk, ecb_dec } => {
                 let multi = self.store.is_some();
                 let min = 16 + if multi { 16 } else { 0 } + TAG;
                 if packet.len() < min {
                     return Err(invalid("short packet"));
                 }
-                let (dec, _) = aes_ecb(psk)?;
                 let mut header = [0u8; 16];
                 header.copy_from_slice(&packet[..16]);
-                dec.decrypt(&mut header, DecryptionContext::None)
+                ecb_dec
+                    .decrypt(&mut header, DecryptionContext::None)
                     .map_err(|_| invalid("header"))?;
                 let mut offset = 16;
                 let (upsk, user): (Box<[u8]>, Option<Arc<User>>) = if let Some(store) = &self.store
                 {
                     let mut eih = [0u8; 16];
                     eih.copy_from_slice(&packet[16..32]);
-                    dec.decrypt(&mut eih, DecryptionContext::None)
+                    ecb_dec
+                        .decrypt(&mut eih, DecryptionContext::None)
                         .map_err(|_| invalid("eih"))?;
                     for (a, b) in eih.iter_mut().zip(header.iter()) {
                         *a ^= b;
@@ -447,6 +717,7 @@ impl Server {
                     (psk.clone(), None)
                 };
                 let client_session = u64::from_be_bytes(header[..8].try_into().unwrap());
+                let packet_id = u64::from_be_bytes(header[8..16].try_into().unwrap());
                 let subkey = session_subkey(&upsk, &header[..8]);
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&header[4..16]);
@@ -463,6 +734,9 @@ impl Server {
                     return Err(invalid("bad timestamp"));
                 }
                 let pad = u16::from_be_bytes([data[9], data[10]]) as usize;
+                if pad > 900 {
+                    return Err(invalid("bad padding length"));
+                }
                 let start = 11 + pad;
                 if data.len() < start {
                     return Err(invalid("short padding"));
@@ -471,34 +745,46 @@ impl Server {
                     crate::uot::socks_addr::parse_socks_packet_address(&data[start..])?
                         .ok_or_else(|| invalid("bad address"))?;
                 let payload = data[start + used..].to_vec();
-                Ok((
-                    SessionKey::Session(client_session),
+                let ecb_enc = Arc::new(aes_ecb_encryptor(&upsk)?);
+                let uid = user.as_ref().map(|u| u.uid);
+                Ok(DecodedPacket {
+                    key: SessionKey::Ss2022 {
+                        uid,
+                        client_session,
+                    },
                     user,
-                    Some(Reply::Aead2022 {
+                    reply: Reply::Aead2022 {
                         upsk,
+                        ecb_enc,
                         client_session,
                         server_session: rand::random(),
                         packet_id: AtomicU64::new(0),
-                    }),
+                    },
                     dest,
                     payload,
-                ))
+                    packet_id: Some(packet_id),
+                })
             }
             Mode::Aead2022ChaCha { psk } => {
-                let (client_session, user, upsk, dest, payload) =
-                    decode_aead2022_chacha_packet(packet, psk, self.store.as_deref())?;
-                Ok((
-                    SessionKey::Session(client_session),
+                let (client_session, packet_id, user, upsk, dest, payload) =
+                    decode_aead2022_chacha_packet_with_id(packet, psk, self.store.as_deref())?;
+                let uid = user.as_ref().map(|u| u.uid);
+                Ok(DecodedPacket {
+                    key: SessionKey::Ss2022 {
+                        uid,
+                        client_session,
+                    },
                     user,
-                    Some(Reply::Aead2022ChaCha {
+                    reply: Reply::Aead2022ChaCha {
                         upsk,
                         client_session,
                         server_session: rand::random(),
                         packet_id: AtomicU64::new(0),
-                    }),
+                    },
                     dest,
                     payload,
-                ))
+                    packet_id: Some(packet_id),
+                })
             }
         }
     }
@@ -526,6 +812,7 @@ impl Server {
             }
             Reply::Aead2022 {
                 upsk,
+                ecb_enc,
                 client_session,
                 server_session,
                 packet_id,
@@ -545,8 +832,8 @@ impl Server {
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&header[4..16]);
                 self.seal(&subkey, nonce, &mut body)?;
-                let (_, enc) = aes_ecb(upsk)?;
-                enc.less_safe_encrypt(&mut header, EncryptionContext::None)
+                ecb_enc
+                    .less_safe_encrypt(&mut header, EncryptionContext::None)
                     .map_err(|_| invalid("header"))?;
                 let mut out = header.to_vec();
                 out.extend_from_slice(&body);
@@ -568,59 +855,363 @@ impl Server {
         }
     }
 
-    async fn handle(self: &Arc<Self>, packet: &[u8], from: SocketAddr) -> io::Result<()> {
-        let (mut key, user, reply, dest, payload) = self.decode(packet)?;
-        if let SessionKey::Addr(_) = key {
-            key = SessionKey::Addr(from);
-        }
-        let existing = self.sessions.lock().get(&key).cloned();
-        let session = match existing {
-            Some(s) if !s.meter.is_revoked() => {
-                *s.client.lock() = from;
-                s
-            }
-            _ => {
-                let meter = ConnMeter::new(Some(from));
-                if let (Some(store), Some(user)) = (&self.store, &user) {
-                    super::meter::bind_user_to(Some(&meter), store, user)?;
+    fn spawn_reply_task(self: &Arc<Self>, session: &Arc<Session>) {
+        let server_weak = Arc::downgrade(self);
+        let weak = Arc::downgrade(session);
+        let relay = session.relay.clone();
+        let cancel = session.cancel.clone();
+        let task = crate::network_tasks::spawn(async move {
+            loop {
+                let res = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    res = relay.recv() => res,
+                };
+                let Ok((data, src)) = res else {
+                    return;
+                };
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.meter.is_revoked() {
+                    return;
                 }
-                let relay =
-                    UdpRelay::new(self.selector.clone(), self.resolver.clone(), Some(from))?;
-                let session = Arc::new(Session {
-                    relay,
-                    client: Mutex::new(from),
-                    meter,
-                    task: Mutex::new(None),
-                    reply: reply.ok_or_else(|| invalid("no reply state"))?,
-                });
-                let server = self.clone();
-                let weak = Arc::downgrade(&session);
-                let task = tokio::spawn(async move {
-                    loop {
+                let payload_len = data.len();
+                if let Some(user) = session.meter.user() {
+                    match user.reserve_bounded(payload_len, MAX_UDP_DEBT_SECS) {
+                        Err(()) => continue,
+                        Ok(Some(wait)) => {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    user.refund(payload_len);
+                                    return;
+                                }
+                                _ = tokio::time::sleep(wait) => {}
+                            }
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                let Some(server) = server_weak.upgrade() else {
+                    return;
+                };
+                let Ok(out) = server.encode_reply(&session.reply, &src, &data) else {
+                    if let Some(user) = session.meter.user() {
+                        user.refund(payload_len);
+                    }
+                    continue;
+                };
+                let to = *session.client.lock();
+                if server.socket.send_to(&out, to).await.is_ok() {
+                    session.meter.count_down(payload_len);
+                } else if let Some(user) = session.meter.user() {
+                    user.refund(payload_len);
+                }
+            }
+        });
+        *session.task.lock() = Some(task.abort_handle());
+    }
+
+    fn enqueue_delayed_uplink(
+        self: &Arc<Self>,
+        key: SessionKey,
+        session: &Arc<Session>,
+        data: Bytes,
+        dest: NetLocation,
+        deadline: tokio::time::Instant,
+    ) {
+        let payload_len = data.len();
+        let tx = {
+            let mut guard = session.uplink_tx.lock();
+            if let Some(tx) = guard.as_ref() {
+                tx.clone()
+            } else {
+                struct PacerDropGuard {
+                    rx: mpsc::Receiver<PacerMsg>,
+                    in_flight: usize,
+                    meter: Arc<ConnMeter>,
+                }
+
+                impl Drop for PacerDropGuard {
+                    fn drop(&mut self) {
+                        self.rx.close();
+                        let mut total = self.in_flight;
+                        while let Ok((pkt, _, _)) = self.rx.try_recv() {
+                            total = total.saturating_add(pkt.len());
+                        }
+                        if total > 0
+                            && let Some(user) = self.meter.user()
+                        {
+                            user.refund(total);
+                        }
+                    }
+                }
+
+                let (tx, rx) = mpsc::channel::<PacerMsg>(UPLINK_PACER_CAP);
+                let weak = Arc::downgrade(session);
+                let server_weak = Arc::downgrade(self);
+                let cancel = session.cancel.clone();
+                let mut pacer_guard = PacerDropGuard {
+                    rx,
+                    in_flight: 0,
+                    meter: session.meter.clone(),
+                };
+                let handle = crate::network_tasks::spawn(async move {
+                    while let Some((pkt, dst, deadline)) = tokio::select! {
+                        _ = cancel.cancelled() => None,
+                        msg = pacer_guard.rx.recv() => msg,
+                    } {
+                        let len = pkt.len();
+                        pacer_guard.in_flight = len;
+                        if tokio::time::Instant::now() < deadline {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                _ = tokio::time::sleep_until(deadline) => {}
+                            }
+                        }
                         let Some(session) = weak.upgrade() else {
-                            return;
-                        };
-                        let Ok((data, src)) = session.relay.recv().await else {
                             return;
                         };
                         if session.meter.is_revoked() {
                             return;
                         }
-                        session.meter.count_down(data.len());
-                        let Ok(out) = server.encode_reply(&session.reply, &src, &data) else {
-                            continue;
-                        };
-                        let to = *session.client.lock();
-                        let _ = server.socket.send_to(&out, to).await;
+                        match session.relay.send_to(pkt, dst) {
+                            Ok(()) => {
+                                pacer_guard.in_flight = 0;
+                            }
+                            Err(_) => {
+                                if let Some(server) = server_weak.upgrade() {
+                                    server.remove_session_if_same(&key, &session);
+                                }
+                                session.close();
+                                return;
+                            }
+                        }
                     }
                 });
-                *session.task.lock() = Some(task.abort_handle());
-                self.sessions.lock().insert(key, session.clone());
-                session
+                *session.uplink_task.lock() = Some(handle.abort_handle());
+                *guard = Some(tx.clone());
+                tx
             }
         };
-        session.meter.count_up(payload.len());
-        session.relay.send_to(Bytes::from(payload), dest)
+        if tx.try_send((data, dest, deadline)).is_err()
+            && let Some(user) = session.meter.user()
+        {
+            user.refund(payload_len);
+        }
+    }
+
+    async fn handle(self: &Arc<Self>, packet: &[u8], from: SocketAddr) -> io::Result<()> {
+        // 1. Authenticate/decrypt + SIP022 timestamp/padding validation BEFORE any session/admit/billing.
+        let decoded = self.decode(packet, from)?;
+        let DecodedPacket {
+            key,
+            user,
+            reply,
+            dest,
+            payload,
+            packet_id,
+        } = decoded;
+
+        // 2. Check existing non-revoked session; enforce ReplayWindow BEFORE updating client addr or billing.
+        let mut revoked_evicted: Option<Arc<Session>> = None;
+        let existing = {
+            let mut table = self.sessions.lock();
+            if let Some(s) = table.cache.peek(&key).cloned() {
+                if s.meter.is_revoked() {
+                    revoked_evicted = table.remove(&key);
+                    None
+                } else {
+                    if let (Some(pid), Some(replay)) = (packet_id, &s.replay)
+                        && !replay.lock().check_and_accept(pid)
+                    {
+                        return Err(invalid("replayed packet"));
+                    }
+                    {
+                        let mut client_guard = s.client.lock();
+                        if client_guard.ip() != from.ip()
+                            && let (Some(store), Some(user)) = (&self.store, s.meter.user())
+                            && !store.admit(user, Some(from.ip()))
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("device limit reached for uid {}", user.uid),
+                            ));
+                        }
+                        *client_guard = from;
+                    }
+                    table.cache.promote(&key);
+                    Some(s)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(evicted) = revoked_evicted {
+            self.stash_replay(key, &evicted);
+            evicted.close();
+        }
+
+        let session = match existing {
+            Some(s) => s,
+            None => {
+                // 3. For SS-2022 new session, check/accept replay window BEFORE bind_user_to / admit!
+                let replay_window = if let Some(pid) = packet_id {
+                    let mut window = {
+                        let mut recent = self.recent_replays.lock();
+                        if let Some((w, at)) = recent.pop(&key)
+                            && at.elapsed() <= RECENT_REPLAY_TTL
+                        {
+                            w
+                        } else {
+                            ReplayWindow::default()
+                        }
+                    };
+                    if !window.check_and_accept(pid) {
+                        self.recent_replays
+                            .lock()
+                            .put(key, (window, Instant::now()));
+                        return Err(invalid("replayed packet"));
+                    }
+                    Some(window)
+                } else {
+                    None
+                };
+
+                // 4. Admit user (device_limit) only after auth + timestamp + replay checks passed.
+                let meter = ConnMeter::new(Some(from));
+                if let (Some(store), Some(user)) = (&self.store, &user)
+                    && let Err(e) = super::meter::bind_user_to(Some(&meter), store, user)
+                {
+                    if let Some(window) = replay_window {
+                        self.recent_replays
+                            .lock()
+                            .put(key, (window, Instant::now()));
+                    }
+                    return Err(e);
+                }
+
+                let relay = match UdpRelay::new_with_meter(
+                    self.selector.clone(),
+                    self.resolver.clone(),
+                    Some(from),
+                    Some(meter.clone()),
+                ) {
+                    Ok(relay) => Arc::new(relay),
+                    Err(e) => {
+                        if let Some(window) = replay_window {
+                            self.recent_replays
+                                .lock()
+                                .put(key, (window, Instant::now()));
+                        }
+                        return Err(e);
+                    }
+                };
+
+                let new_session = Arc::new(Session {
+                    relay,
+                    client: Mutex::new(from),
+                    meter,
+                    cancel: CancellationToken::new(),
+                    task: Mutex::new(None),
+                    uplink_tx: Mutex::new(None),
+                    uplink_task: Mutex::new(None),
+                    replay: replay_window.map(Mutex::new),
+                    reply,
+                });
+
+                let mut evicted: Option<(SessionKey, Arc<Session>)> = None;
+                let mut race_winner: Option<Arc<Session>> = None;
+                {
+                    let mut table = self.sessions.lock();
+                    if let Some(winner) = table.cache.peek(&key).cloned()
+                        && !winner.meter.is_revoked()
+                    {
+                        table.cache.promote(&key);
+                        race_winner = Some(winner);
+                    } else {
+                        evicted = table.insert(key, new_session.clone());
+                    }
+                }
+                if let Some((evicted_key, evicted_session)) = evicted {
+                    self.stash_replay(evicted_key, &evicted_session);
+                    evicted_session.close();
+                }
+
+                if let Some(winner) = race_winner {
+                    if let (Some(pid), Some(replay)) = (packet_id, &winner.replay)
+                        && !replay.lock().check_and_accept(pid)
+                    {
+                        return Err(invalid("replayed packet"));
+                    }
+                    {
+                        let mut client_guard = winner.client.lock();
+                        if client_guard.ip() != from.ip()
+                            && let (Some(store), Some(user)) = (&self.store, winner.meter.user())
+                            && !store.admit(user, Some(from.ip()))
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("device limit reached for uid {}", user.uid),
+                            ));
+                        }
+                        *client_guard = from;
+                    }
+                    winner
+                } else {
+                    self.spawn_reply_task(&new_session);
+                    new_session
+                }
+            }
+        };
+
+        // 5. Pre-transfer rate limit (non-blocking pacer on congestion) + post-send_to billing.
+        let payload_len = payload.len();
+        let data = Bytes::from(payload);
+        if let Some(user) = session.meter.user() {
+            match user.reserve_bounded(payload_len, MAX_UDP_DEBT_SECS) {
+                Err(()) => return Ok(()),
+                Ok(Some(wait)) => {
+                    self.enqueue_delayed_uplink(
+                        key,
+                        &session,
+                        data,
+                        dest,
+                        tokio::time::Instant::now() + wait,
+                    );
+                    return Ok(());
+                }
+                Ok(None) => {}
+            }
+        }
+
+        match session.relay.send_to(data, dest) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.remove_session_if_same(&key, &session);
+                session.close();
+                Err(e)
+            }
+        }
+    }
+}
+
+fn shard_for(addr: SocketAddr, worker_count: usize) -> usize {
+    let mut hasher = FxHasher::default();
+    addr.hash(&mut hasher);
+    (hasher.finish() as usize) % worker_count
+}
+
+struct ShutdownGuard {
+    handles: Vec<tokio::task::AbortHandle>,
+    server: Arc<Server>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        for h in &self.handles {
+            h.abort();
+        }
+        self.server.close_all();
     }
 }
 
@@ -668,7 +1259,11 @@ pub async fn start(
             let mode = if cipher.name() == "chacha20-ietf-poly1305" {
                 Mode::Aead2022ChaCha { psk: key_bytes }
             } else {
-                Mode::Aead2022 { psk: key_bytes }
+                let ecb_dec = Arc::new(aes_ecb_decryptor(&key_bytes)?);
+                Mode::Aead2022 {
+                    psk: key_bytes,
+                    ecb_dec,
+                }
             };
             (cipher, mode, store)
         }
@@ -692,40 +1287,67 @@ pub async fn start(
         .with_route_only(route_only)
         .with_dns_interception(resolver.clone(), super::dns_hijack()),
     );
+    let max_sessions = crate::resources::limits()
+        .max_udp_destinations
+        .unwrap_or(DEFAULT_MAX_UDP_SESSIONS)
+        .max(1);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 32);
+
     let mut handles = Vec::new();
-    let mode = Arc::new(Mutex::new(Some(mode)));
     for addr in addresses {
         let socket = Arc::new(UdpSocket::bind(addr).await?);
         println!("Starting Shadowsocks UDP server at {addr}");
-        let server = Arc::new(Server {
-            socket: socket.clone(),
+        let server = Arc::new(Server::new(
+            socket.clone(),
             cipher,
-            mode: match &*mode.lock() {
-                Some(Mode::Aead { key }) => Mode::Aead { key: key.clone() },
-                Some(Mode::Aead2022 { psk }) => Mode::Aead2022 { psk: psk.clone() },
-                Some(Mode::Aead2022ChaCha { psk }) => Mode::Aead2022ChaCha { psk: psk.clone() },
-                None => unreachable!(),
-            },
-            store: store.clone(),
-            selector: selector.clone(),
-            resolver: resolver.clone(),
-            sessions: Mutex::new(HashMap::new()),
-        });
-        handles.push(crate::network_tasks::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            let mut sweep = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tokio::select! {
-                    _ = sweep.tick() => {
-                        server.sessions.lock().retain(|_, s| s.relay.idle_for() < IDLE && !s.meter.is_revoked());
-                    }
-                    received = socket.recv_from(&mut buf) => {
-                        let Ok((n, from)) = received else { continue };
-                        if let Err(e) = server.handle(&buf[..n], from).await {
-                            log::debug!("Shadowsocks UDP from {from}: {e}");
-                        }
+            mode.clone(),
+            store.clone(),
+            selector.clone(),
+            resolver.clone(),
+            max_sessions,
+        ));
+
+        let mut worker_txs = Vec::with_capacity(worker_count);
+        let mut child_aborts = Vec::with_capacity(worker_count + 1);
+        for _ in 0..worker_count {
+            let (tx, mut rx) = mpsc::channel::<(Bytes, SocketAddr)>(WORKER_QUEUE_CAP);
+            let srv = server.clone();
+            let worker_handle = crate::network_tasks::spawn(async move {
+                while let Some((pkt, from)) = rx.recv().await {
+                    if let Err(e) = srv.handle(&pkt, from).await {
+                        log::debug!("Shadowsocks UDP from {from}: {e}");
                     }
                 }
+            });
+            child_aborts.push(worker_handle.abort_handle());
+            worker_txs.push(tx);
+        }
+
+        let sweep_srv = server.clone();
+        let sweep_handle = crate::network_tasks::spawn(async move {
+            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                sweep.tick().await;
+                sweep_srv.sweep_idle();
+            }
+        });
+        child_aborts.push(sweep_handle.abort_handle());
+
+        handles.push(crate::network_tasks::spawn(async move {
+            let _guard = ShutdownGuard {
+                handles: child_aborts,
+                server,
+            };
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let shard = shard_for(from, worker_count);
+                let _ = worker_txs[shard].try_send((Bytes::copy_from_slice(&buf[..n]), from));
             }
         }));
     }
@@ -849,5 +1471,864 @@ mod tests {
         assert!(store.derived("test-h16", upsk_hash(16)).map.is_empty());
         assert!(store.derived("test-h32", upsk_hash(32)).map.is_empty());
         assert!(store.derived("test-p32", upsk_psk32).list.is_empty());
+    }
+
+    fn build_ss2022_aes_packet(
+        psk: &[u8],
+        upsk: &[u8],
+        eih_mode: bool,
+        client_session: u64,
+        packet_id: u64,
+        ts: u64,
+        pad_len: usize,
+        dest: &NetLocation,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let alg = if psk.len() == 16 {
+            &aws_lc_rs::aead::AES_128_GCM
+        } else {
+            &aws_lc_rs::aead::AES_256_GCM
+        };
+        let enc = aes_ecb_encryptor(psk).unwrap();
+        let mut header = [0u8; 16];
+        header[..8].copy_from_slice(&client_session.to_be_bytes());
+        header[8..16].copy_from_slice(&packet_id.to_be_bytes());
+        let plain_header = header;
+        enc.less_safe_encrypt(&mut header, EncryptionContext::None)
+            .unwrap();
+
+        let mut out = header.to_vec();
+        if eih_mode {
+            let hash = blake3::hash(upsk);
+            let mut eih = [0u8; 16];
+            eih.copy_from_slice(&hash.as_bytes()[..16]);
+            for (a, b) in eih.iter_mut().zip(plain_header.iter()) {
+                *a ^= b;
+            }
+            enc.less_safe_encrypt(&mut eih, EncryptionContext::None)
+                .unwrap();
+            out.extend_from_slice(&eih);
+        }
+
+        let mut addr = vec![0u8; 32];
+        let alen = crate::uot::socks_addr::write_socks_packet_address(&mut addr, dest).unwrap();
+        addr.truncate(alen);
+
+        let mut body = Vec::new();
+        body.push(0);
+        body.extend_from_slice(&ts.to_be_bytes());
+        body.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        body.resize(body.len() + pad_len, 0x55);
+        body.extend_from_slice(&addr);
+        body.extend_from_slice(payload);
+
+        let subkey = session_subkey(upsk, &plain_header[..8]);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&plain_header[4..16]);
+        let unbound = UnboundKey::new(alg, &subkey).unwrap();
+        LessSafeKey::new(unbound)
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut body)
+            .unwrap();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn build_ss2022_chacha_packet(
+        upsk: &[u8],
+        client_session: u64,
+        packet_id: u64,
+        ts: u64,
+        dest: &NetLocation,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let nonce: [u8; 24] = rand::random();
+        let mut body = Vec::new();
+        body.extend_from_slice(&client_session.to_be_bytes());
+        body.extend_from_slice(&packet_id.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&ts.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let mut addr = vec![0u8; 32];
+        let alen = crate::uot::socks_addr::write_socks_packet_address(&mut addr, dest).unwrap();
+        body.extend_from_slice(&addr[..alen]);
+        body.extend_from_slice(payload);
+        xchacha20_poly1305_seal(upsk, &nonce, &mut body).unwrap();
+        let mut pkt = nonce.to_vec();
+        pkt.extend_from_slice(&body);
+        pkt
+    }
+
+    fn build_legacy_aead_packet(
+        cipher: ShadowsocksCipher,
+        password: &str,
+        dest: &NetLocation,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let salt: Vec<u8> = (0..cipher.salt_len()).map(|_| rand::random::<u8>()).collect();
+        let dkey = DefaultKey::new(password, cipher.algorithm().key_len());
+        let subkey = dkey.create_session_key(&salt);
+        let mut addr = vec![0u8; 32];
+        let alen = crate::uot::socks_addr::write_socks_packet_address(&mut addr, dest).unwrap();
+        let mut body = addr[..alen].to_vec();
+        body.extend_from_slice(payload);
+        let unbound = UnboundKey::new(cipher.algorithm(), &subkey).unwrap();
+        LessSafeKey::new(unbound)
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key([0; 12]), Aad::empty(), &mut body)
+            .unwrap();
+        let mut out = salt;
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn decode_legacy_aead_reply(
+        cipher: ShadowsocksCipher,
+        password: &str,
+        packet: &[u8],
+    ) -> Option<Vec<u8>> {
+        let salt_len = cipher.salt_len();
+        if packet.len() < salt_len + TAG {
+            return None;
+        }
+        let dkey = DefaultKey::new(password, cipher.algorithm().key_len());
+        let subkey = dkey.create_session_key(&packet[..salt_len]);
+        let mut body = packet[salt_len..].to_vec();
+        let unbound = UnboundKey::new(cipher.algorithm(), &subkey).ok()?;
+        let len = LessSafeKey::new(unbound)
+            .open_in_place(Nonce::assume_unique_for_key([0; 12]), Aad::empty(), &mut body)
+            .ok()?
+            .len();
+        body.truncate(len);
+        let (_, used) = crate::uot::socks_addr::parse_socks_packet_address(&body).ok()??;
+        Some(body[used..].to_vec())
+    }
+
+    fn decode_ss2022_aes_reply(upsk: &[u8], packet: &[u8]) -> Option<Vec<u8>> {
+        let alg = if upsk.len() == 16 {
+            &aws_lc_rs::aead::AES_128_GCM
+        } else {
+            &aws_lc_rs::aead::AES_256_GCM
+        };
+        if packet.len() < 16 + TAG {
+            return None;
+        }
+        let dec = aes_ecb_decryptor(upsk).ok()?;
+        let mut header = [0u8; 16];
+        header.copy_from_slice(&packet[..16]);
+        dec.decrypt(&mut header, DecryptionContext::None).ok()?;
+        let subkey = session_subkey(upsk, &header[..8]);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&header[4..16]);
+        let mut body = packet[16..].to_vec();
+        let unbound = UnboundKey::new(alg, &subkey).ok()?;
+        let len = LessSafeKey::new(unbound)
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut body)
+            .ok()?
+            .len();
+        body.truncate(len);
+        if body.len() < 19 || body[0] != 1 {
+            return None;
+        }
+        let pad = u16::from_be_bytes([body[17], body[18]]) as usize;
+        let (_, used) = crate::uot::socks_addr::parse_socks_packet_address(&body[19 + pad..]).ok()??;
+        Some(body[19 + pad + used..].to_vec())
+    }
+
+    async fn test_server(
+        cipher: ShadowsocksCipher,
+        mode: Mode,
+        store: Option<Arc<UserStore>>,
+        rules_yaml: &str,
+        max_sessions: usize,
+    ) -> (Arc<Server>, SocketAddr, Arc<UdpSocket>) {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml(rules_yaml).unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap(),
+        );
+        let server = Arc::new(Server::new(
+            sock.clone(),
+            cipher,
+            mode,
+            store,
+            selector,
+            resolver,
+            max_sessions,
+        ));
+        (server, addr, sock)
+    }
+
+    #[test]
+    fn replay_window_64_bit_boundary_cases() {
+        let mut w = ReplayWindow::default();
+        assert!(w.check_and_accept(0));
+        assert!(!w.check_and_accept(0));
+        assert!(w.check_and_accept(1));
+        assert!(w.check_and_accept(64));
+        assert!(w.check_and_accept(10));
+        assert!(!w.check_and_accept(64));
+        assert!(!w.check_and_accept(10));
+        assert!(w.check_and_accept(65));
+        assert!(!w.check_and_accept(1)); // diff = 64 -> out of window
+        assert!(w.check_and_accept(2)); // diff = 63 -> edge in window
+        assert!(!w.check_and_accept(2));
+    }
+
+    #[tokio::test]
+    async fn t1_ss2022_same_client_session_isolated_by_uid() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let dest = NetLocation::from_ip_addr(target_addr.ip(), target_addr.port());
+
+        let psk = [0x11u8; 16];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let u2_uuid = "22222222-2222-4222-8222-222222222222";
+        let store = UserStore::new("t1-aes128");
+        store.sync(&[
+            UserSpec { uid: 1, uuid: u1_uuid.into(), speed_limit: 0, device_limit: 0 },
+            UserSpec { uid: 2, uuid: u2_uuid.into(), speed_limit: 0, device_limit: 0 },
+        ]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, server_addr, _srv_sock) =
+            test_server(cipher, mode, Some(store.clone()), "- mask: 0.0.0.0/0\n  action: allow\n", 16).await;
+
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let shared_cs = 0xDEAD_BEEF_CAFE_BABEu64;
+
+        let p1 = build_ss2022_aes_packet(
+            &psk,
+            &u1_uuid.as_bytes()[..16],
+            true,
+            shared_cs,
+            0,
+            now_secs(),
+            0,
+            &dest,
+            b"from-u1",
+        );
+        let p2 = build_ss2022_aes_packet(
+            &psk,
+            &u2_uuid.as_bytes()[..16],
+            true,
+            shared_cs,
+            0,
+            now_secs(),
+            0,
+            &dest,
+            b"from-u2-xx",
+        );
+
+        server.handle(&p1, c1.local_addr().unwrap()).await.unwrap();
+        server.handle(&p2, c2.local_addr().unwrap()).await.unwrap();
+        assert_eq!(server.sessions.lock().cache.len(), 2);
+
+        // Echo back from target for both requests and verify each client gets its own encrypted reply.
+        let mut buf = [0u8; 256];
+        for _ in 0..2 {
+            let (n, src) = tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply_payload = if &buf[..n] == b"from-u1" { b"reply1".as_slice() } else { b"reply22".as_slice() };
+            target.send_to(reply_payload, src).await.unwrap();
+        }
+
+        let (n1, from1) = tokio::time::timeout(Duration::from_secs(2), c1.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(from1, server_addr);
+        assert_eq!(decode_ss2022_aes_reply(&u1_uuid.as_bytes()[..16], &buf[..n1]).unwrap(), b"reply1");
+        assert!(decode_ss2022_aes_reply(&u2_uuid.as_bytes()[..16], &buf[..n1]).is_none());
+
+        let (n2, from2) = tokio::time::timeout(Duration::from_secs(2), c2.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(from2, server_addr);
+        assert_eq!(decode_ss2022_aes_reply(&u2_uuid.as_bytes()[..16], &buf[..n2]).unwrap(), b"reply22");
+        assert!(decode_ss2022_aes_reply(&u1_uuid.as_bytes()[..16], &buf[..n2]).is_none());
+
+        let by_uid: std::collections::HashMap<i64, (u64, u64)> = store
+            .take_traffic(0)
+            .into_iter()
+            .map(|t| (t.uid, (t.up, t.down)))
+            .collect();
+        assert_eq!(by_uid[&1], (7, 6));
+        assert_eq!(by_uid[&2], (10, 7));
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t2_t3_ss2022_replay_timestamp_padding_and_strict_admit_ordering() {
+        let psk = [0x22u8; 16];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let store = UserStore::new("t2-t3");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 1,
+        }]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, _, _) =
+            test_server(cipher, mode, Some(store.clone()), "- mask: 0.0.0.0/0\n  action: allow\n", 16).await;
+
+        let dest_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest_sock.local_addr().unwrap();
+        let dest = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
+        let upsk = &u1_uuid.as_bytes()[..16];
+        let ip1: SocketAddr = "10.0.0.1:1001".parse().unwrap();
+        let ip2: SocketAddr = "10.0.0.2:1002".parse().unwrap();
+        let ip3: SocketAddr = "10.0.0.3:1003".parse().unwrap();
+
+        // Timestamp > 30s skew rejected before admit.
+        let stale_ts = build_ss2022_aes_packet(psk.as_slice(), upsk, true, 10, 0, now_secs() - 60, 0, &dest, b"x");
+        assert!(server.handle(&stale_ts, ip2).await.is_err());
+        assert!(store.take_online().is_empty());
+
+        // Padding > 900 rejected before admit.
+        let bad_pad = build_ss2022_aes_packet(psk.as_slice(), upsk, true, 10, 0, now_secs(), 901, &dest, b"x");
+        assert!(server.handle(&bad_pad, ip2).await.is_err());
+        assert!(store.take_online().is_empty());
+
+        // Valid packet 0 from ip1 admitted and billed after UdpRelay writes to socket.
+        let pkt0 = build_ss2022_aes_packet(psk.as_slice(), upsk, true, 10, 0, now_secs(), 10, &dest, b"hello");
+        server.handle(&pkt0, ip1).await.unwrap();
+        let mut rbuf = [0u8; 32];
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(2), dest_sock.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..rn], b"hello");
+        let t = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let traffic = store.take_traffic(0);
+                if !traffic.is_empty() {
+                    break traffic;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(t[0].up, 5);
+
+        // Replay pkt0 from ip2: MUST fail before updating client addr, admitting ip2, or billing!
+        assert!(server.handle(&pkt0, ip2).await.is_err());
+        assert!(store.take_traffic(0).is_empty());
+        {
+            let table = server.sessions.lock();
+            let s = table.cache.peek(&SessionKey::Ss2022 { uid: Some(1), client_session: 10 }).unwrap();
+            assert_eq!(*s.client.lock(), ip1);
+        }
+
+        // Evict session into recent_replays, then replay pkt0 from ip3 -> rejected BEFORE admit!
+        server.close_all();
+        assert!(server.handle(&pkt0, ip3).await.is_err());
+        assert!(store.take_traffic(0).is_empty());
+
+        // Valid packet 1 from ip1 still admitted; valid packet 2 from ip3 (both roaming & new session) rejected by device_limit=1.
+        let pkt1 = build_ss2022_aes_packet(psk.as_slice(), upsk, true, 10, 1, now_secs(), 0, &dest, b"ok");
+        server.handle(&pkt1, ip1).await.unwrap();
+        let pkt2 = build_ss2022_aes_packet(psk.as_slice(), upsk, true, 10, 2, now_secs(), 0, &dest, b"no");
+        assert!(server.handle(&pkt2, ip3).await.is_err());
+        let pkt3 = build_ss2022_aes_packet(psk.as_slice(), upsk, true, 11, 0, now_secs(), 0, &dest, b"no2");
+        assert!(server.handle(&pkt3, ip3).await.is_err());
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t4_legacy_aead_shared_nat_isolates_users_by_uid() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let taddr = target.local_addr().unwrap();
+        let dest = NetLocation::from_ip_addr(taddr.ip(), taddr.port());
+
+        let store = UserStore::new("t4-legacy-nat");
+        store.sync(&[
+            UserSpec { uid: 1, uuid: "pass-user-a".into(), speed_limit: 0, device_limit: 0 },
+            UserSpec { uid: 2, uuid: "pass-user-b".into(), speed_limit: 0, device_limit: 0 },
+        ]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let (server, _saddr, srv_sock) =
+            test_server(cipher, Mode::Aead { key: None }, Some(store.clone()), "- mask: 0.0.0.0/0\n  action: allow\n", 16).await;
+
+        let shared_nat_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let nat_addr = shared_nat_client.local_addr().unwrap();
+
+        let p_a = build_legacy_aead_packet(cipher, "pass-user-a", &dest, b"msgA");
+        let p_b = build_legacy_aead_packet(cipher, "pass-user-b", &dest, b"msgBBBB");
+
+        // Both arrive from the EXACT SAME SocketAddr (shared NAT).
+        server.handle(&p_a, nat_addr).await.unwrap();
+        server.handle(&p_b, nat_addr).await.unwrap();
+        // Fast path reuses hints on second packet from User A.
+        let p_a2 = build_legacy_aead_packet(cipher, "pass-user-a", &dest, b"A2");
+        server.handle(&p_a2, nat_addr).await.unwrap();
+
+        assert_eq!(server.sessions.lock().cache.len(), 2);
+
+        let mut buf = [0u8; 256];
+        for _ in 0..3 {
+            let (n, src) = tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if &buf[..n] == b"msgA" {
+                target.send_to(b"repA", src).await.unwrap();
+            } else if &buf[..n] == b"msgBBBB" {
+                target.send_to(b"repB", src).await.unwrap();
+            }
+        }
+
+        let mut got_a = false;
+        let mut got_b = false;
+        for _ in 0..2 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), shared_nat_client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(r) = decode_legacy_aead_reply(cipher, "pass-user-a", &buf[..n]) {
+                assert_eq!(r, b"repA");
+                got_a = true;
+            } else if let Some(r) = decode_legacy_aead_reply(cipher, "pass-user-b", &buf[..n]) {
+                assert_eq!(r, b"repB");
+                got_b = true;
+            }
+        }
+        assert!(got_a && got_b);
+        drop(srv_sock);
+
+        let by_uid: std::collections::HashMap<i64, (u64, u64)> = store
+            .take_traffic(0)
+            .into_iter()
+            .map(|t| (t.uid, (t.up, t.down)))
+            .collect();
+        assert_eq!(by_uid[&1], (6, 4));
+        assert_eq!(by_uid[&2], (7, 4));
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t5_bounded_lru_evicts_oldest_and_aborts_reply_task() {
+        let psk = [0x33u8; 32];
+        let cipher = ShadowsocksCipher::try_from("chacha20-ietf-poly1305").unwrap();
+        let (server, _, _) = test_server(
+            cipher,
+            Mode::Aead2022ChaCha { psk: Box::from(psk) },
+            None,
+            "- mask: 0.0.0.0/0\n  action: allow\n",
+            2,
+        )
+        .await;
+        let dest = NetLocation::from_ip_addr("127.0.0.1".parse().unwrap(), 9999);
+        let from: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+
+        let pkt1 = build_ss2022_chacha_packet(&psk, 1, 0, now_secs(), &dest, b"1");
+        let pkt2 = build_ss2022_chacha_packet(&psk, 2, 0, now_secs(), &dest, b"2");
+        let pkt1_b = build_ss2022_chacha_packet(&psk, 1, 1, now_secs(), &dest, b"1b");
+        let pkt3 = build_ss2022_chacha_packet(&psk, 3, 0, now_secs(), &dest, b"3");
+
+        server.handle(&pkt1, from).await.unwrap();
+        server.handle(&pkt2, from).await.unwrap();
+        let weak2 = {
+            let table = server.sessions.lock();
+            Arc::downgrade(table.cache.peek(&SessionKey::Ss2022 { uid: None, client_session: 2 }).unwrap())
+        };
+        // Promote session 1, then insert session 3 -> session 2 MUST be evicted and closed!
+        server.handle(&pkt1_b, from).await.unwrap();
+        server.handle(&pkt3, from).await.unwrap();
+
+        assert_eq!(server.sessions.lock().cache.len(), 2);
+        assert!(server.sessions.lock().cache.peek(&SessionKey::Ss2022 { uid: None, client_session: 2 }).is_none());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak2.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t6_send_to_failure_deletes_session_and_skips_billing() {
+        let psk = [0x44u8; 16];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let store = UserStore::new("t6-send-fail");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, _, _) =
+            test_server(cipher, mode, Some(store.clone()), "- mask: 0.0.0.0/0\n  action: allow\n", 16).await;
+        let dest_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest_sock.local_addr().unwrap();
+        let dest = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
+        let from: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+
+        // Payload > MAX_UDP_PAYLOAD (65535) triggers InvalidInput from UdpRelay::send_to!
+        let huge = vec![0xABu8; 65_540];
+        let pkt = build_ss2022_aes_packet(
+            &psk,
+            &u1_uuid.as_bytes()[..16],
+            true,
+            77,
+            0,
+            now_secs(),
+            0,
+            &dest,
+            &huge,
+        );
+        assert!(server.handle(&pkt, from).await.is_err());
+        assert_eq!(server.sessions.lock().cache.len(), 0);
+        assert!(store.take_traffic(0).is_empty());
+
+        // Existing session whose UdpRelay breaks (`BrokenPipe`) is also removed and NOT billed!
+        let ok_pkt = build_ss2022_aes_packet(
+            &psk,
+            &u1_uuid.as_bytes()[..16],
+            true,
+            78,
+            0,
+            now_secs(),
+            0,
+            &dest,
+            b"init",
+        );
+        server.handle(&ok_pkt, from).await.unwrap();
+        let mut rbuf = [0u8; 32];
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(2), dest_sock.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..rn], b"init");
+        let t = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let traffic = store.take_traffic(0);
+                if !traffic.is_empty() {
+                    break traffic;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(t[0].up, 4);
+        {
+            let table = server.sessions.lock();
+            let s = table
+                .cache
+                .peek(&SessionKey::Ss2022 {
+                    uid: Some(1),
+                    client_session: 78,
+                })
+                .unwrap();
+            s.relay.abort_for_test();
+        }
+        // Wait briefly for UdpRelay's dropped channel receiver to close.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let fail_pkt = build_ss2022_aes_packet(
+            &psk,
+            &u1_uuid.as_bytes()[..16],
+            true,
+            78,
+            1,
+            now_secs(),
+            0,
+            &dest,
+            b"after-close-must-not-bill",
+        );
+        assert!(server.handle(&fail_pkt, from).await.is_err());
+        assert_eq!(server.sessions.lock().cache.len(), 0);
+        assert!(store.take_traffic(0).is_empty());
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t7_t9_sharded_start_route_only_and_no_cross_user_hol_blocking() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let taddr = target.local_addr().unwrap();
+
+        let psk = [0x55u8; 32];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let u2_uuid = "22222222-2222-4222-8222-222222222222";
+        let placeholder = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, psk);
+        let store = UserStore::new("t7-t9");
+        store.sync(&[
+            // User 1 throttled to 1 Mbps (125_000 B/s); User 2 unlimited.
+            UserSpec { uid: 1, uuid: u1_uuid.into(), speed_limit: 1, device_limit: 0 },
+            UserSpec { uid: 2, uuid: u2_uuid.into(), speed_limit: 0, device_limit: 0 },
+        ]);
+        let _reg = super::super::register_store(&placeholder, store.clone());
+
+        let free_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind_addr = free_sock.local_addr().unwrap();
+        drop(free_sock);
+
+        let mut cfg: ResolvedServerConfig = crate::config::test_support::from_yaml(&format!(
+            r#"
+address: "{bind_addr}"
+transport: udp
+sniff: true
+route_only: true
+protocol:
+  type: shadowsocks
+  cipher: 2022-blake3-chacha20-poly1305
+  password: "{placeholder}"
+rules:
+  - mask: "blocked.test"
+    action: block
+  - mask: "0.0.0.0/0"
+    action: allow
+"#
+        ))
+        .unwrap();
+        let mut compiler = crate::rules::Compiler::default();
+        let mut compiled_rules = cfg.rules.into_vec();
+        for rule in &mut compiled_rules {
+            rule.compile(&mut compiler).unwrap();
+        }
+        cfg.rules = crate::option_util::NoneOrSome::Some(compiled_rules);
+        let handles = start(cfg, Arc::new(crate::resolver::NativeResolver::new())).await.unwrap();
+
+        // Saturate User 1's 1Mbps bucket + queue delayed uplink, then verify User 2 gets instant reply.
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest_ok = NetLocation::from_ip_addr(taddr.ip(), taddr.port());
+        let dest_blocked = NetLocation::from_str(&format!("blocked.test:{}", taddr.port()), None).unwrap();
+
+        let big = vec![0x77u8; 40_000];
+        for pid in 0..5u64 {
+            let pkt = build_ss2022_chacha_packet(u1_uuid.as_bytes()[..32].try_into().unwrap(), 101, pid, now_secs(), &dest_ok, &big);
+            c1.send_to(&pkt, bind_addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Blocked destination is rejected by route_only / rules.
+        let blocked_pkt = build_ss2022_chacha_packet(u2_uuid.as_bytes()[..32].try_into().unwrap(), 201, 0, now_secs(), &dest_blocked, b"nope");
+        c2.send_to(&blocked_pkt, bind_addr).await.unwrap();
+        // Unlimited User 2 packet arrives immediately without HOL blocking from User 1!
+        let fast_pkt = build_ss2022_chacha_packet(u2_uuid.as_bytes()[..32].try_into().unwrap(), 202, 0, now_secs(), &dest_ok, b"fast-u2");
+        c2.send_to(&fast_pkt, bind_addr).await.unwrap();
+
+        let mut buf = [0u8; 65536];
+        let mut saw_u2 = false;
+        for _ in 0..5 {
+            let (n, src) = tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(&buf[..n], b"nope");
+            if &buf[..n] == b"fast-u2" {
+                target.send_to(b"pong-u2", src).await.unwrap();
+                saw_u2 = true;
+                break;
+            }
+        }
+        assert!(saw_u2);
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(2), c2.recv_from(&mut buf)).await.unwrap().unwrap();
+        let plain = xchacha20_poly1305_open(&u2_uuid.as_bytes()[..32], buf[..24].try_into().unwrap(), &buf[24..rn]).unwrap();
+        assert!(plain.ends_with(b"pong-u2"));
+
+        for h in handles {
+            h.abort();
+        }
+        super::super::unregister_store_if_same(&placeholder, &store);
+    }
+
+    #[tokio::test]
+    async fn t10_blocked_target_and_queue_overflow_not_billed() {
+        let psk = [0x66u8; 16];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let store = UserStore::new("t10-udp-billing");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let rules_yaml = "- mask: \"198.51.100.8\"\n  action: block\n- mask: 0.0.0.0/0\n  action: allow\n";
+        let (server, _, _) =
+            test_server(cipher, mode, Some(store.clone()), rules_yaml, 16).await;
+
+        let upsk = &u1_uuid.as_bytes()[..16];
+        let from: SocketAddr = "127.0.0.1:50123".parse().unwrap();
+        let blocked_dest = NetLocation::from_ip_addr("198.51.100.8".parse().unwrap(), 4444);
+
+        // 1. Blocked destination must bill 0 bytes.
+        let blocked_pkt = build_ss2022_aes_packet(
+            &psk,
+            upsk,
+            true,
+            10,
+            0,
+            now_secs(),
+            0,
+            &blocked_dest,
+            b"blocked-payload",
+        );
+        server.handle(&blocked_pkt, from).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(store.take_traffic(0).is_empty());
+
+        // 2. Burst > UdpRelay QUEUE_SIZE (4): dropped packets must NOT be billed.
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_dest = NetLocation::from_ip_addr(echo_addr.ip(), echo_addr.port());
+        let burst_count = 20usize;
+        let payload = vec![0xCDu8; 250];
+        for pid in 1..=(burst_count as u64) {
+            let pkt = build_ss2022_aes_packet(
+                &psk,
+                upsk,
+                true,
+                11,
+                pid,
+                now_secs(),
+                0,
+                &echo_dest,
+                &payload,
+            );
+            server.handle(&pkt, from).await.unwrap();
+        }
+
+        let mut delivered_up = 0u64;
+        let mut buf = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(100), echo.recv_from(&mut buf)).await {
+                Ok(Ok((n, _src))) => delivered_up += n as u64,
+                _ => break,
+            }
+        }
+        assert!(delivered_up > 0);
+        assert!(
+            delivered_up < (burst_count * payload.len()) as u64,
+            "expected queue drops (delivered={delivered_up})"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(traffic[0].up, delivered_up);
+        assert_eq!(traffic[0].down, 0);
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t11_pacer_cancel_refunds_buffered_tokens_and_race_winner_replay_preserves_client() {
+        // Part A: Pacer cancel refunds BOTH sleeping packet and all queued packets in rx.
+        let psk = [0x77u8; 16];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let store = UserStore::new("t11-pacer-refund");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 8, // 1_000_000 B/s
+            device_limit: 1,
+        }]);
+        let user = store.find_by_password(u1_uuid).unwrap();
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, _, _) =
+            test_server(cipher, mode, Some(store.clone()), "- mask: 0.0.0.0/0\n  action: allow\n", 16).await;
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let dest = NetLocation::from_ip_addr(echo_addr.ip(), echo_addr.port());
+        let upsk = &u1_uuid.as_bytes()[..16];
+        let ip1: SocketAddr = "10.1.0.1:40001".parse().unwrap();
+        let ip2: SocketAddr = "10.1.0.2:40002".parse().unwrap();
+
+        // Drain initial 1s burst so subsequent packets enter delayed uplink pacer.
+        assert!(user.reserve_bounded(1_000_000, 2.0).unwrap().is_none());
+        let queued_payload = vec![0x5Au8; 25_000];
+        for pid in 0..8u64 {
+            let pkt = build_ss2022_aes_packet(
+                &psk,
+                upsk,
+                true,
+                21,
+                pid,
+                now_secs(),
+                0,
+                &dest,
+                &queued_payload,
+            );
+            server.handle(&pkt, ip1).await.unwrap();
+        }
+        // Bucket now holds 200_000 B debt; close_all aborts pacer task before sleep finishes.
+        server.close_all();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // All 8 * 25_000 B must be refunded so reserve_bounded(1_950_000, 2.0) succeeds.
+        assert!(user.reserve_bounded(1_950_000, 2.0).is_ok());
+        assert!(store.take_traffic(0).is_empty());
+
+        // Part B: Concurrent race_winner replay must NEVER overwrite winner.client!
+        let store2 = UserStore::new("t11-race-winner");
+        store2.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 2,
+        }]);
+        let cipher2 = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode2 = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server2, _, _) =
+            test_server(cipher2, mode2, Some(store2.clone()), "- mask: 0.0.0.0/0\n  action: allow\n", 16).await;
+
+        let pkt_race = Arc::new(build_ss2022_aes_packet(
+            &psk,
+            upsk,
+            true,
+            99,
+            0,
+            now_secs(),
+            0,
+            &dest,
+            b"race",
+        ));
+        let (r1, r2) = tokio::join!(
+            server2.handle(&pkt_race, ip1),
+            server2.handle(&pkt_race, ip2),
+        );
+        let expected_winner_ip = match (r1.is_ok(), r2.is_ok()) {
+            (true, false) => ip1,
+            (false, true) => ip2,
+            other => panic!("expected exactly one winner and one replay rejection, got {other:?}"),
+        };
+        {
+            let table = server2.sessions.lock();
+            let s = table
+                .cache
+                .peek(&SessionKey::Ss2022 {
+                    uid: Some(1),
+                    client_session: 99,
+                })
+                .unwrap();
+            assert_eq!(*s.client.lock(), expected_winner_ip);
+        }
+        server2.close_all();
     }
 }

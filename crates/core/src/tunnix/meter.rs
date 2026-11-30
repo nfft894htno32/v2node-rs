@@ -18,15 +18,15 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 
 use super::users::{User, UserStore};
-use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::async_stream::{
+    AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
+    AsyncStream, AsyncWriteMessage,
+};
 
 #[derive(Debug)]
 pub struct ConnMeter {
     peer: parking_lot::RwLock<Option<SocketAddr>>,
     user: OnceLock<Arc<User>>,
-    /// Traffic is counted on the outbound side (payload), like Xray; the inbound
-    /// wrapper then only enforces limits.
-    payload_only: std::sync::atomic::AtomicBool,
 }
 
 impl ConnMeter {
@@ -34,7 +34,6 @@ impl ConnMeter {
         Arc::new(Self {
             peer: parking_lot::RwLock::new(peer),
             user: OnceLock::new(),
-            payload_only: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -69,10 +68,6 @@ impl ConnMeter {
     pub fn is_revoked(&self) -> bool {
         self.user.get().is_some_and(|u| u.is_revoked())
     }
-
-    fn payload_only(&self) -> bool {
-        self.payload_only.load(std::sync::atomic::Ordering::Relaxed)
-    }
 }
 
 /// The current connection's meter (whether or not a user is bound yet).
@@ -89,18 +84,109 @@ pub fn current_bound() -> Option<Arc<ConnMeter>> {
 }
 
 /// Counts the payload exchanged with the destination: reads are downlink,
-/// writes are uplink. Switches the connection's inbound meter to limit-only.
+/// writes are uplink.
 pub fn payload_stream(
     stream: Box<dyn AsyncStream>,
     meter: &Arc<ConnMeter>,
 ) -> Box<dyn AsyncStream> {
-    meter
-        .payload_only
-        .store(true, std::sync::atomic::Ordering::Relaxed);
     Box::new(PayloadMeter {
         inner: stream,
         meter: meter.clone(),
     })
+}
+
+/// Counts net datagram payloads exchanged with the destination over an [`AsyncMessageStream`].
+pub fn payload_message_stream(
+    stream: Box<dyn AsyncMessageStream>,
+    meter: &Arc<ConnMeter>,
+) -> Box<dyn AsyncMessageStream> {
+    Box::new(PayloadMessageMeter {
+        inner: stream,
+        meter: meter.clone(),
+        bill_down: true,
+    })
+}
+
+/// Counts only uplink datagrams written to the destination over an [`AsyncMessageStream`].
+pub fn payload_message_stream_uplink(
+    stream: Box<dyn AsyncMessageStream>,
+    meter: &Arc<ConnMeter>,
+) -> Box<dyn AsyncMessageStream> {
+    Box::new(PayloadMessageMeter {
+        inner: stream,
+        meter: meter.clone(),
+        bill_down: false,
+    })
+}
+
+struct PayloadMessageMeter {
+    inner: Box<dyn AsyncMessageStream>,
+    meter: Arc<ConnMeter>,
+    bill_down: bool,
+}
+
+impl AsyncReadMessage for PayloadMessageMeter {
+    fn read_message_eof_on_empty(&self) -> bool {
+        self.inner.read_message_eof_on_empty()
+    }
+
+    fn poll_read_message(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.inner).poll_read_message(cx, buf))?;
+        let n = buf.filled().len() - before;
+        if n > 0 && this.bill_down {
+            this.meter.count_down(n);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWriteMessage for PayloadMessageMeter {
+    fn poll_write_message(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(Pin::new(&mut this.inner).poll_write_message(cx, buf))?;
+        if !buf.is_empty() {
+            this.meter.count_up(buf.len());
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncFlushMessage for PayloadMessageMeter {
+    fn poll_flush_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush_message(cx)
+    }
+}
+
+impl AsyncShutdownMessage for PayloadMessageMeter {
+    fn poll_shutdown_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown_message(cx)
+    }
+}
+
+impl AsyncPing for PayloadMessageMeter {
+    fn supports_ping(&self) -> bool {
+        self.inner.supports_ping()
+    }
+
+    fn poll_write_ping(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_ping(cx)
+    }
+}
+
+impl AsyncMessageStream for PayloadMessageMeter {
+    fn flow(&self) -> Option<&Arc<crate::control::flows::FlowEntry>> {
+        self.inner.flow()
+    }
 }
 
 struct PayloadMeter {
@@ -260,12 +346,32 @@ pub fn bind_user_to(
     Ok(())
 }
 
+enum GateState {
+    Idle,
+    Waiting {
+        sleep: Pin<Box<Sleep>>,
+        reserved: usize,
+    },
+    Ready {
+        reserved: usize,
+    },
+}
+
+impl GateState {
+    fn reserved(&self) -> usize {
+        match self {
+            Self::Idle => 0,
+            Self::Waiting { reserved, .. } | Self::Ready { reserved } => *reserved,
+        }
+    }
+}
+
 pub struct MeteredStream<S> {
     inner: S,
     meter: Arc<ConnMeter>,
     user: Option<Arc<User>>,
-    read_delay: Option<Pin<Box<Sleep>>>,
-    write_delay: Option<Pin<Box<Sleep>>>,
+    read_gate: GateState,
+    write_gate: GateState,
 }
 
 impl<S> MeteredStream<S> {
@@ -274,8 +380,8 @@ impl<S> MeteredStream<S> {
             inner,
             meter,
             user: None,
-            read_delay: None,
-            write_delay: None,
+            read_gate: GateState::Idle,
+            write_gate: GateState::Idle,
         }
     }
 
@@ -299,12 +405,18 @@ impl<S> MeteredStream<S> {
     }
 }
 
-fn poll_delay(delay: &mut Option<Pin<Box<Sleep>>>, cx: &mut Context<'_>) -> Poll<()> {
-    if let Some(sleep) = delay.as_mut() {
-        ready!(sleep.as_mut().poll(cx));
-        *delay = None;
+impl<S> Drop for MeteredStream<S> {
+    fn drop(&mut self) {
+        let total = self
+            .read_gate
+            .reserved()
+            .saturating_add(self.write_gate.reserved());
+        if total > 0
+            && let Some(user) = self.user.as_ref().or_else(|| self.meter.user())
+        {
+            user.refund(total);
+        }
     }
-    Poll::Ready(())
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<S> {
@@ -315,22 +427,68 @@ impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.check_revoked()?;
-        ready!(poll_delay(&mut this.read_delay, cx));
-        let before = buf.filled().len();
-        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
-        let n = buf.filled().len() - before;
-        let payload_only = this.meter.payload_only();
-        if n > 0
-            && let Some(user) = this.user()
-        {
-            if !payload_only {
-                user.add_up(n as u64);
-            }
-            if let Some(wait) = user.consume(n) {
-                this.read_delay = Some(Box::pin(tokio::time::sleep(wait)));
+        loop {
+            match &mut this.read_gate {
+                GateState::Idle => {
+                    let want = buf.remaining();
+                    if want > 0
+                        && let Some(user) = this.user.as_ref()
+                        && user.is_rate_limited()
+                    {
+                        if let Some(wait) = user.reserve(want) {
+                            this.read_gate = GateState::Waiting {
+                                sleep: Box::pin(tokio::time::sleep(wait)),
+                                reserved: want,
+                            };
+                            continue;
+                        }
+                        this.read_gate = GateState::Ready { reserved: want };
+                        continue;
+                    }
+                    return Pin::new(&mut this.inner).poll_read(cx, buf);
+                }
+                GateState::Waiting { sleep, reserved } => {
+                    ready!(sleep.as_mut().poll(cx));
+                    this.read_gate = GateState::Ready {
+                        reserved: *reserved,
+                    };
+                }
+                GateState::Ready { reserved } => {
+                    let mut reserved_amt = *reserved;
+                    let remaining = buf.remaining();
+                    if remaining < reserved_amt {
+                        if let Some(user) = this.user.as_ref() {
+                            user.refund(reserved_amt - remaining);
+                        }
+                        reserved_amt = remaining;
+                        *reserved = reserved_amt;
+                    }
+                    let before = buf.filled().len();
+                    match Pin::new(&mut this.inner).poll_read(cx, buf) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => {
+                            this.read_gate = GateState::Idle;
+                            if let Some(user) = this.user.as_ref() {
+                                user.refund(reserved_amt);
+                            }
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Ready(Ok(())) => {
+                            let n = buf.filled().len() - before;
+                            this.read_gate = GateState::Idle;
+                            if let Some(user) = this.user.as_ref() {
+                                if reserved_amt > n {
+                                    user.refund(reserved_amt - n);
+                                } else if n > reserved_amt {
+                                    let _ = user.reserve(n - reserved_amt);
+                                }
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                }
             }
         }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -342,20 +500,64 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.check_revoked()?;
-        ready!(poll_delay(&mut this.write_delay, cx));
-        let n = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
-        let payload_only = this.meter.payload_only();
-        if n > 0
-            && let Some(user) = this.user()
-        {
-            if !payload_only {
-                user.add_down(n as u64);
-            }
-            if let Some(wait) = user.consume(n) {
-                this.write_delay = Some(Box::pin(tokio::time::sleep(wait)));
+        loop {
+            match &mut this.write_gate {
+                GateState::Idle => {
+                    let want = buf.len();
+                    if want > 0
+                        && let Some(user) = this.user.as_ref()
+                        && user.is_rate_limited()
+                    {
+                        if let Some(wait) = user.reserve(want) {
+                            this.write_gate = GateState::Waiting {
+                                sleep: Box::pin(tokio::time::sleep(wait)),
+                                reserved: want,
+                            };
+                            continue;
+                        }
+                        this.write_gate = GateState::Ready { reserved: want };
+                        continue;
+                    }
+                    return Pin::new(&mut this.inner).poll_write(cx, buf);
+                }
+                GateState::Waiting { sleep, reserved } => {
+                    ready!(sleep.as_mut().poll(cx));
+                    this.write_gate = GateState::Ready {
+                        reserved: *reserved,
+                    };
+                }
+                GateState::Ready { reserved } => {
+                    let mut reserved_amt = *reserved;
+                    let max_len = buf.len().min(reserved_amt);
+                    if max_len < reserved_amt {
+                        if let Some(user) = this.user.as_ref() {
+                            user.refund(reserved_amt - max_len);
+                        }
+                        reserved_amt = max_len;
+                        *reserved = reserved_amt;
+                    }
+                    match Pin::new(&mut this.inner).poll_write(cx, &buf[..max_len]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => {
+                            this.write_gate = GateState::Idle;
+                            if let Some(user) = this.user.as_ref() {
+                                user.refund(reserved_amt);
+                            }
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            this.write_gate = GateState::Idle;
+                            if reserved_amt > n
+                                && let Some(user) = this.user.as_ref()
+                            {
+                                user.refund(reserved_amt - n);
+                            }
+                            return Poll::Ready(Ok(n));
+                        }
+                    }
+                }
             }
         }
-        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -406,6 +608,50 @@ mod tests {
 
     #[tokio::test]
     async fn counts_only_after_bind_and_closes_on_revoke() {
+        struct DummyPingStream(tokio::io::DuplexStream);
+        impl AsyncRead for DummyPingStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for DummyPingStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+        impl AsyncPing for DummyPingStream {
+            fn supports_ping(&self) -> bool {
+                false
+            }
+            fn poll_write_ping(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<bool>> {
+                Poll::Ready(Ok(false))
+            }
+        }
+        impl AsyncStream for DummyPingStream {}
+
         let store = UserStore::new("t");
         store.sync(&[UserSpec {
             uid: 3,
@@ -414,20 +660,31 @@ mod tests {
             device_limit: 0,
         }]);
         let (client, server) = tokio::io::duplex(1024);
+        let (outbound_local, mut outbound_remote) = tokio::io::duplex(1024);
         let meter = ConnMeter::new(Some("9.9.9.9:1000".parse().unwrap()));
         let mut server = MeteredStream::new(server, meter.clone());
         let mut client = client;
 
-        scope(meter, async {
+        scope(meter.clone(), async {
             client.write_all(b"handshake").await.unwrap();
             let mut buf = [0u8; 9];
             server.read_exact(&mut buf).await.unwrap();
             let user = store.find_by_password(A).unwrap();
             bind_user(&store, &user).unwrap();
-            client.write_all(b"12345").await.unwrap();
-            let mut buf = [0u8; 5];
+            // Outer MeteredStream does not bill protocol framing/headers.
+            client.write_all(b"frame-hdr").await.unwrap();
             server.read_exact(&mut buf).await.unwrap();
-            server.write_all(b"abc").await.unwrap();
+            server.write_all(b"resp-hdr").await.unwrap();
+            let mut resp = [0u8; 8];
+            client.read_exact(&mut resp).await.unwrap();
+            assert!(store.take_traffic(0).is_empty());
+
+            // Outbound PayloadMeter bills exact net payload.
+            let mut outbound = payload_stream(Box::new(DummyPingStream(outbound_local)), &meter);
+            outbound.write_all(b"12345").await.unwrap();
+            outbound_remote.write_all(b"abc").await.unwrap();
+            let mut out_buf = [0u8; 3];
+            outbound.read_exact(&mut out_buf).await.unwrap();
         })
         .await;
 
@@ -439,5 +696,276 @@ mod tests {
         store.sync(&[]);
         let err = server.write_all(b"x").await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metered_stream_pre_transfer_no_double_charge_and_refund_on_partial_or_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        struct ScriptedIo {
+            writes_seen: Arc<AtomicUsize>,
+            pending_polls_left: usize,
+            partial_write: usize,
+        }
+        impl AsyncRead for ScriptedIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let data = b"hi";
+                let take = data.len().min(buf.remaining());
+                buf.put_slice(&data[..take]);
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for ScriptedIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.pending_polls_left > 0 {
+                    self.pending_polls_left -= 1;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let n = self.partial_write.min(buf.len());
+                self.writes_seen.fetch_add(n, Ordering::SeqCst);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let store = UserStore::new("rate-pre");
+        // 1 Mbps = 125_000 B/s
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: A.into(),
+            speed_limit: 1,
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password(A).unwrap();
+        let meter = ConnMeter::new(Some("1.1.1.1:100".parse().unwrap()));
+        bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        // Exhaust 1s burst (125_000 B).
+        assert!(user.reserve(125_000).is_none());
+
+        let writes_seen = Arc::new(AtomicUsize::new(0));
+        let io = ScriptedIo {
+            writes_seen: writes_seen.clone(),
+            pending_polls_left: 2,
+            partial_write: 1_000,
+        };
+        let metered = MeteredStream::new(io, meter.clone());
+
+        // Write 50_000 B: MUST wait ~400ms BEFORE inner.poll_write is reached!
+        let buf = vec![0xAAu8; 50_000];
+        let fut = tokio::spawn(async move {
+            let mut metered = metered;
+            let n = metered.write(&buf).await.unwrap();
+            (n, metered)
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(writes_seen.load(Ordering::SeqCst), 0);
+
+        // Advance past 400ms wait; inner returns Pending twice without double-charging!
+        tokio::time::advance(std::time::Duration::from_millis(450)).await;
+        let (n, mut metered) = fut.await.unwrap();
+        assert_eq!(n, 1_000);
+        assert_eq!(writes_seen.load(Ordering::SeqCst), 1_000);
+
+        // Partial write of 1_000 out of 50_000 refunded 49_000 tokens; bucket only owes ~1_000 B (not 50_000 or 150_000).
+        // (User::bucket uses std::time::Instant, so under start_paused virtual time 1_000 B debt remains ~8ms.)
+        assert!(user.reserve(0).is_none());
+        let wait_after = user.reserve(10_000).unwrap();
+        assert!(wait_after < std::time::Duration::from_millis(200), "wait_after={wait_after:?}");
+
+        // Dropping a MeteredStream while in Waiting refunds its reserved tokens.
+        let mut read_buf = vec![0u8; 25_000];
+        let mut rd = ReadBuf::new(&mut read_buf);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut metered).poll_read(&mut cx, &mut rd).is_pending());
+        drop(metered);
+        // After dropping metered, the 25_000 reserved tokens were refunded.
+        let after_drop = user.reserve(1_000).unwrap();
+        assert!(after_drop < std::time::Duration::from_millis(200), "after_drop={after_drop:?}");
+    }
+
+    #[tokio::test]
+    async fn payload_message_meter_bills_only_successful_messages() {
+        use crate::async_stream::{
+            AsyncFlushMessage, AsyncMessageStream, AsyncReadMessage, AsyncShutdownMessage,
+            AsyncWriteMessage,
+        };
+
+        struct MockMsgStream {
+            fail_write: bool,
+        }
+        impl AsyncReadMessage for MockMsgStream {
+            fn poll_read_message(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                buf.put_slice(b"pong");
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWriteMessage for MockMsgStream {
+            fn poll_write_message(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<()>> {
+                if self.fail_write {
+                    Poll::Ready(Err(io::Error::other("write failed")))
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+        impl AsyncFlushMessage for MockMsgStream {
+            fn poll_flush_message(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncShutdownMessage for MockMsgStream {
+            fn poll_shutdown_message(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncPing for MockMsgStream {
+            fn supports_ping(&self) -> bool {
+                false
+            }
+            fn poll_write_ping(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<bool>> {
+                Poll::Ready(Ok(false))
+            }
+        }
+        impl AsyncMessageStream for MockMsgStream {}
+
+        let store = UserStore::new("msg-meter");
+        store.sync(&[UserSpec {
+            uid: 8,
+            uuid: A.into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password(A).unwrap();
+        let meter = ConnMeter::new(None);
+        bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        let mut ok_stream = payload_message_stream(Box::new(MockMsgStream { fail_write: false }), &meter);
+        let mut fail_stream = payload_message_stream(Box::new(MockMsgStream { fail_write: true }), &meter);
+        futures::future::poll_fn(|cx| Pin::new(&mut ok_stream).poll_write_message(cx, b"hello12"))
+            .await
+            .unwrap();
+        assert!(
+            futures::future::poll_fn(|cx| Pin::new(&mut fail_stream).poll_write_message(cx, b"nope"))
+                .await
+                .is_err()
+        );
+        let mut rbuf = [0u8; 16];
+        let mut r = ReadBuf::new(&mut rbuf);
+        futures::future::poll_fn(|cx| Pin::new(&mut ok_stream).poll_read_message(cx, &mut r))
+            .await
+            .unwrap();
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!((traffic[0].up, traffic[0].down), (7, 4));
+    }
+
+    #[tokio::test]
+    async fn metered_stream_partial_write_above_rate_refunds_full_surplus() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        struct PartialOnceIo {
+            writes_seen: Arc<AtomicUsize>,
+            first_partial: bool,
+        }
+        impl AsyncRead for PartialOnceIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for PartialOnceIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = if self.first_partial {
+                    self.first_partial = false;
+                    1_000.min(buf.len())
+                } else {
+                    buf.len()
+                };
+                self.writes_seen.fetch_add(n, Ordering::SeqCst);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let store = UserStore::new("partial-above-rate");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: A.into(),
+            speed_limit: 8, // 1_000_000 B/s
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password(A).unwrap();
+        // Drain initial 1s burst so 1_200_000 B sleeps ~200ms in real time to pay off debt.
+        assert!(user.reserve(1_000_000).is_none());
+
+        let meter = ConnMeter::new(Some("1.1.1.1:100".parse().unwrap()));
+        bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        let writes_seen = Arc::new(AtomicUsize::new(0));
+        let mut metered = MeteredStream::new(
+            PartialOnceIo {
+                writes_seen: writes_seen.clone(),
+                first_partial: true,
+            },
+            meter,
+        );
+
+        let buf = vec![0xBBu8; 1_200_000];
+        let n = metered.write(&buf).await.unwrap();
+        assert_eq!(n, 1_000);
+        // Retry remaining 1_199_000 B (> rate_f = 1_000_000): full 1_199_000 surplus was refunded,
+        // so retry MUST complete immediately without sleeping ~199ms!
+        let start = tokio::time::Instant::now();
+        let n2 = metered.write(&buf[1_000..]).await.unwrap();
+        assert_eq!(n2, 1_199_000);
+        assert!(start.elapsed() < std::time::Duration::from_millis(80));
+        assert_eq!(writes_seen.load(Ordering::SeqCst), 1_200_000);
     }
 }

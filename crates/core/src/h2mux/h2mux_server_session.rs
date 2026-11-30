@@ -18,7 +18,7 @@ use tokio::time::{Duration, interval, timeout};
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::resolver::Resolver;
-use crate::routing::{ServerStream, run_udp_routing};
+use crate::routing::{ServerStream, run_udp_routing_with_meter};
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::uot::SocksPacketAddrStream;
 use crate::util::{SHUTDOWN_TIMEOUT, shutdown_stream, timeout_stream_setup};
@@ -392,6 +392,7 @@ where
     S: crate::async_stream::AsyncStream + 'static,
 {
     let peer = stream.peer_addr();
+    let meter = crate::tunnix::meter::current_bound();
     info!("H2MUX: Starting server session");
 
     // Wrap with PrependStream if there's initial data from protocol parsing
@@ -414,10 +415,12 @@ where
         inbound.stream.peer = peer;
         let proxy_selector = proxy_selector.clone();
         let resolver = resolver.clone();
+        let meter = meter.clone();
 
         crate::network_tasks::spawn_in(&mut tasks, async move {
             if let Err(e) =
-                handle_h2mux_stream(inbound, udp_enabled, proxy_selector, resolver).await
+                handle_h2mux_stream_with_meter(inbound, udp_enabled, proxy_selector, resolver, meter)
+                    .await
             {
                 debug!("H2MUX stream error: {}", e);
             }
@@ -429,11 +432,22 @@ where
 }
 
 /// Handle a single h2mux stream
+#[cfg_attr(not(test), allow(dead_code))]
 async fn handle_h2mux_stream(
     inbound: InboundStream,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+) -> io::Result<()> {
+    handle_h2mux_stream_with_meter(inbound, udp_enabled, proxy_selector, resolver, None).await
+}
+
+async fn handle_h2mux_stream_with_meter(
+    inbound: InboundStream,
+    udp_enabled: bool,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 ) -> io::Result<()> {
     let InboundStream {
         _permit,
@@ -454,7 +468,8 @@ async fn handle_h2mux_stream(
     );
 
     if !is_udp {
-        return handle_h2mux_tcp(stream, destination, proxy_selector, resolver).await;
+        return handle_h2mux_tcp_with_meter(stream, destination, proxy_selector, resolver, meter)
+            .await;
     }
 
     if !udp_enabled {
@@ -466,9 +481,9 @@ async fn handle_h2mux_stream(
     }
 
     if packet_addr {
-        handle_h2mux_udp_packet_addr(stream, proxy_selector, resolver).await
+        handle_h2mux_udp_packet_addr(stream, proxy_selector, resolver, meter).await
     } else {
-        handle_h2mux_udp(stream, destination, proxy_selector, resolver).await
+        handle_h2mux_udp(stream, destination, proxy_selector, resolver, meter).await
     }
 }
 
@@ -478,11 +493,22 @@ async fn reject_h2mux_stream(stream: &mut H2MuxServerStream, message: &str) {
 }
 
 /// Handle TCP stream from h2mux
+#[cfg_attr(not(test), allow(dead_code))]
 async fn handle_h2mux_tcp(
+    stream: H2MuxServerStream,
+    destination: crate::address::NetLocation,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+) -> io::Result<()> {
+    handle_h2mux_tcp_with_meter(stream, destination, proxy_selector, resolver, None).await
+}
+
+async fn handle_h2mux_tcp_with_meter(
     mut stream: H2MuxServerStream,
     destination: crate::address::NetLocation,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 ) -> io::Result<()> {
     let prepared =
         crate::tcp::ingress::PreparedTcp::new(&proxy_selector, destination.clone(), Vec::new())?
@@ -498,10 +524,16 @@ async fn handle_h2mux_tcp(
                 "H2MUX TCP: connected to {} via chain",
                 routed.wire_destination
             );
-            let mut client_stream = client_result.client_stream;
+            let mut client_stream = match &meter {
+                Some(meter) => {
+                    crate::tunnix::meter::payload_stream(client_result.client_stream, meter)
+                }
+                None => client_result.client_stream,
+            };
             let flow = client_stream.flow().cloned();
 
             if let Some(data) = client_result.early_data {
+                let early_len = data.len();
                 crate::control::tracked_stream::during_flow(
                     flow.as_deref(),
                     timeout_stream_setup(async {
@@ -510,6 +542,9 @@ async fn handle_h2mux_tcp(
                     }),
                 )
                 .await?;
+                if let Some(meter) = &meter {
+                    meter.count_down(early_len);
+                }
             }
             if !routed.prefix.is_empty() {
                 timeout_stream_setup(async {
@@ -543,6 +578,7 @@ async fn handle_h2mux_udp(
     destination: crate::address::NetLocation,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 ) -> io::Result<()> {
     debug!("H2MUX UDP fixed: {}", destination);
 
@@ -579,7 +615,11 @@ async fn handle_h2mux_udp(
             Err(error) => return Err(error),
         };
     let setup = timeout_stream_setup(route.connect(&resolver)).await?;
-    run_udp_copy(server_stream, setup.stream, false, false).await
+    let client_stream = match &meter {
+        Some(meter) => crate::tunnix::meter::payload_message_stream(setup.stream, meter),
+        None => setup.stream,
+    };
+    run_udp_copy(server_stream, client_stream, false, false).await
 }
 
 /// Handle UDP stream with per-packet addressing (packet_addr mode)
@@ -587,6 +627,7 @@ async fn handle_h2mux_udp_packet_addr(
     stream: H2MuxServerStream,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 ) -> io::Result<()> {
     debug!("H2MUX UDP packet_addr mode - entering");
 
@@ -594,11 +635,12 @@ async fn handle_h2mux_udp_packet_addr(
     let packet_stream = SocksPacketAddrStream::new_socks(Box::new(stream));
 
     debug!("H2MUX UDP packet_addr mode - starting routing");
-    let result = run_udp_routing(
+    let result = run_udp_routing_with_meter(
         ServerStream::Targeted(Box::new(packet_stream)),
         proxy_selector,
         resolver,
         false,
+        meter,
     )
     .await;
 
@@ -981,5 +1023,108 @@ mod tests {
         .unwrap();
         drop(inbound);
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn h2mux_tcp_and_udp_bill_net_payload_excluding_h2_and_mux_padding() {
+        let store = crate::tunnix::UserStore::new("h2mux-meter");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 4,
+            uuid: "h2mux-pw".into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password("h2mux-pw").unwrap();
+        let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:3333".parse().unwrap()));
+        crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_echo.local_addr().unwrap();
+        let tcp_task = tokio::spawn(async move {
+            let (mut s, _) = tcp_echo.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"h2mux-tcp-req");
+            s.write_all(b"h2mux-tcp-resp").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_echo.local_addr().unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, src) = udp_echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"h2mux-udp-req");
+            udp_echo.send_to(b"h2mux-udp-resp!", src).await.unwrap();
+        });
+
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml("- mask: 0.0.0.0/0\n  action: allow\n")
+            .unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap(),
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let metered_server = crate::tunnix::meter::wrap_stream(Box::new(server_io), Some(&meter));
+        let srv_handle = tokio::spawn(crate::tunnix::meter::scope(
+            meter.clone(),
+            handle_h2mux_session(metered_server, None, true, selector, resolver),
+        ));
+
+        let options = H2MuxOptions {
+            protocol: crate::h2mux::MuxProtocol::H2Mux,
+            padding: true,
+            ..Default::default()
+        };
+        let mut client = H2MuxClientSession::new(client_io, &options).await.unwrap();
+
+        // 1. TCP stream
+        let mut tcp_s = client
+            .open_tcp(&crate::address::NetLocation::from_ip_addr(tcp_addr.ip(), tcp_addr.port()))
+            .await
+            .unwrap();
+        tcp_s.write_all(b"h2mux-tcp-req").await.unwrap();
+        tcp_s.shutdown().await.unwrap();
+        let mut tcp_reply = Vec::new();
+        tcp_s.read_to_end(&mut tcp_reply).await.unwrap();
+        assert_eq!(&tcp_reply, b"h2mux-tcp-resp");
+        tcp_task.await.unwrap();
+
+        // 2. UDP stream (fixed destination)
+        let mut udp_s = client
+            .open_udp(
+                &crate::address::NetLocation::from_ip_addr(udp_addr.ip(), udp_addr.port()),
+                false,
+            )
+            .await
+            .unwrap();
+        let mut pkt = (b"h2mux-udp-req".len() as u16).to_be_bytes().to_vec();
+        pkt.extend_from_slice(b"h2mux-udp-req");
+        udp_s.write_all(&pkt).await.unwrap();
+        udp_s.flush().await.unwrap();
+        let mut hdr = [0u8; 2];
+        udp_s.read_exact(&mut hdr).await.unwrap();
+        let rlen = u16::from_be_bytes(hdr) as usize;
+        let mut rbuf = vec![0u8; rlen];
+        udp_s.read_exact(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf, b"h2mux-udp-resp!");
+        udp_task.await.unwrap();
+
+        drop(udp_s);
+        drop(tcp_s);
+        drop(client);
+        let _ = srv_handle.await;
+
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(
+            (traffic[0].up, traffic[0].down),
+            (
+                (b"h2mux-tcp-req".len() + b"h2mux-udp-req".len()) as u64,
+                (b"h2mux-tcp-resp".len() + b"h2mux-udp-resp!".len()) as u64,
+            )
+        );
     }
 }

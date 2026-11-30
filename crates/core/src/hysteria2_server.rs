@@ -67,13 +67,26 @@ impl RateBucket {
         let now = tokio::time::Instant::now();
         let elapsed = now.duration_since(self.last).as_secs_f64();
         self.last = now;
-        self.tokens = (self.tokens + elapsed * rate_f).min(rate_f);
+        let max_tokens = self.tokens.max(rate_f);
+        self.tokens = (self.tokens + elapsed * rate_f).min(max_tokens);
         self.tokens -= bytes as f64;
         if self.tokens < 0.0 {
             Some(Duration::from_secs_f64(-self.tokens / rate_f))
         } else {
             None
         }
+    }
+
+    fn refund(&mut self, bytes: usize) {
+        if self.rate_bps == 0 || bytes == 0 {
+            return;
+        }
+        let rate_f = self.rate_bps as f64;
+        let now = tokio::time::Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        let ceil = self.tokens.max(rate_f);
+        self.tokens = (self.tokens + elapsed * rate_f + bytes as f64).min(ceil);
     }
 }
 
@@ -108,19 +121,96 @@ impl Hysteria2Limiter {
         self.tx.is_some() || self.rx.is_some()
     }
 
-    async fn wait_rx(&self, bytes: usize) {
-        let wait = self.rx.as_ref().and_then(|b| b.lock().consume(bytes));
-        if let Some(d) = wait {
-            tokio::time::sleep(d).await;
+    fn reserve_rx(&self, bytes: usize) -> Option<Duration> {
+        self.rx.as_ref().and_then(|b| b.lock().consume(bytes))
+    }
+
+    fn refund_rx(&self, bytes: usize) {
+        if let Some(b) = &self.rx {
+            b.lock().refund(bytes);
         }
     }
 
-    async fn wait_tx(&self, bytes: usize) {
-        let wait = self.tx.as_ref().and_then(|b| b.lock().consume(bytes));
-        if let Some(d) = wait {
-            tokio::time::sleep(d).await;
+    fn reserve_tx(&self, bytes: usize) -> Option<Duration> {
+        self.tx.as_ref().and_then(|b| b.lock().consume(bytes))
+    }
+
+    fn refund_tx(&self, bytes: usize) {
+        if let Some(b) = &self.tx {
+            b.lock().refund(bytes);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum UdpRateDir {
+    Rx,
+    Tx,
+}
+
+async fn wait_udp_rate(
+    limiter: &Hysteria2Limiter,
+    dir: UdpRateDir,
+    meter: Option<&Arc<crate::tunnix::ConnMeter>>,
+    bytes: usize,
+    cancel_token: &CancellationToken,
+) -> bool {
+    const MAX_UDP_DEBT_SECS: f64 = 2.0;
+    let user = meter.and_then(|m| m.user());
+    let user_wait = match user {
+        Some(u) => match u.reserve_bounded(bytes, MAX_UDP_DEBT_SECS) {
+            Ok(w) => w,
+            Err(()) => return false,
+        },
+        None => None,
+    };
+    let hy2_wait = match dir {
+        UdpRateDir::Rx => limiter.reserve_rx(bytes),
+        UdpRateDir::Tx => limiter.reserve_tx(bytes),
+    };
+    let wait = match (hy2_wait, user_wait) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(d) = wait {
+        struct RefundGuard<'a> {
+            armed: bool,
+            limiter: &'a Hysteria2Limiter,
+            dir: UdpRateDir,
+            user: Option<&'a Arc<crate::tunnix::User>>,
+            bytes: usize,
+        }
+
+        impl Drop for RefundGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some(u) = self.user {
+                    u.refund(self.bytes);
+                }
+                match self.dir {
+                    UdpRateDir::Rx => self.limiter.refund_rx(self.bytes),
+                    UdpRateDir::Tx => self.limiter.refund_tx(self.bytes),
+                }
+            }
+        }
+
+        let mut guard = RefundGuard {
+            armed: true,
+            limiter,
+            dir,
+            user,
+            bytes,
+        };
+        tokio::select! {
+            _ = cancel_token.cancelled() => return false,
+            _ = tokio::time::sleep(d) => {
+                guard.armed = false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn cc_rx_header_value(bw: Hysteria2Bandwidth) -> String {
@@ -131,11 +221,31 @@ pub(crate) fn cc_rx_header_value(bw: Hysteria2Bandwidth) -> String {
     }
 }
 
+enum BandwidthGate {
+    Idle,
+    Waiting {
+        sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+        reserved: usize,
+    },
+    Ready {
+        reserved: usize,
+    },
+}
+
+impl BandwidthGate {
+    fn reserved(&self) -> usize {
+        match self {
+            Self::Idle => 0,
+            Self::Waiting { reserved, .. } | Self::Ready { reserved } => *reserved,
+        }
+    }
+}
+
 struct BandwidthStream {
     inner: Box<dyn AsyncStream>,
     limiter: Arc<Hysteria2Limiter>,
-    read_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-    write_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    read_gate: BandwidthGate,
+    write_gate: BandwidthGate,
 }
 
 impl BandwidthStream {
@@ -146,9 +256,22 @@ impl BandwidthStream {
         Box::new(Self {
             inner,
             limiter: limiter.clone(),
-            read_delay: None,
-            write_delay: None,
+            read_gate: BandwidthGate::Idle,
+            write_gate: BandwidthGate::Idle,
         })
+    }
+}
+
+impl Drop for BandwidthStream {
+    fn drop(&mut self) {
+        let r = self.read_gate.reserved();
+        if r > 0 {
+            self.limiter.refund_rx(r);
+        }
+        let w = self.write_gate.reserved();
+        if w > 0 {
+            self.limiter.refund_tx(w);
+        }
     }
 }
 
@@ -160,20 +283,59 @@ impl tokio::io::AsyncRead for BandwidthStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         use std::future::Future as _;
         let this = self.get_mut();
-        if let Some(sleep) = this.read_delay.as_mut() {
-            std::task::ready!(sleep.as_mut().poll(cx));
-            this.read_delay = None;
+        loop {
+            match &mut this.read_gate {
+                BandwidthGate::Idle => {
+                    let want = buf.remaining();
+                    if want > 0 && this.limiter.rx.is_some() {
+                        if let Some(wait) = this.limiter.reserve_rx(want) {
+                            this.read_gate = BandwidthGate::Waiting {
+                                sleep: Box::pin(tokio::time::sleep(wait)),
+                                reserved: want,
+                            };
+                            continue;
+                        }
+                        this.read_gate = BandwidthGate::Ready { reserved: want };
+                        continue;
+                    }
+                    return std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+                }
+                BandwidthGate::Waiting { sleep, reserved } => {
+                    std::task::ready!(sleep.as_mut().poll(cx));
+                    this.read_gate = BandwidthGate::Ready {
+                        reserved: *reserved,
+                    };
+                }
+                BandwidthGate::Ready { reserved } => {
+                    let mut reserved_amt = *reserved;
+                    let remaining = buf.remaining();
+                    if remaining < reserved_amt {
+                        this.limiter.refund_rx(reserved_amt - remaining);
+                        reserved_amt = remaining;
+                        *reserved = reserved_amt;
+                    }
+                    let before = buf.filled().len();
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, buf) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Err(e)) => {
+                            this.read_gate = BandwidthGate::Idle;
+                            this.limiter.refund_rx(reserved_amt);
+                            return std::task::Poll::Ready(Err(e));
+                        }
+                        std::task::Poll::Ready(Ok(())) => {
+                            let n = buf.filled().len() - before;
+                            this.read_gate = BandwidthGate::Idle;
+                            if reserved_amt > n {
+                                this.limiter.refund_rx(reserved_amt - n);
+                            } else if n > reserved_amt {
+                                let _ = this.limiter.reserve_rx(n - reserved_amt);
+                            }
+                            return std::task::Poll::Ready(Ok(()));
+                        }
+                    }
+                }
+            }
         }
-        let before = buf.filled().len();
-        std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, buf))?;
-        let n = buf.filled().len() - before;
-        if n > 0
-            && let Some(bucket) = &this.limiter.rx
-            && let Some(wait) = bucket.lock().consume(n)
-        {
-            this.read_delay = Some(Box::pin(tokio::time::sleep(wait)));
-        }
-        std::task::Poll::Ready(Ok(()))
     }
 }
 
@@ -185,18 +347,55 @@ impl tokio::io::AsyncWrite for BandwidthStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         use std::future::Future as _;
         let this = self.get_mut();
-        if let Some(sleep) = this.write_delay.as_mut() {
-            std::task::ready!(sleep.as_mut().poll(cx));
-            this.write_delay = None;
+        loop {
+            match &mut this.write_gate {
+                BandwidthGate::Idle => {
+                    let want = buf.len();
+                    if want > 0 && this.limiter.tx.is_some() {
+                        if let Some(wait) = this.limiter.reserve_tx(want) {
+                            this.write_gate = BandwidthGate::Waiting {
+                                sleep: Box::pin(tokio::time::sleep(wait)),
+                                reserved: want,
+                            };
+                            continue;
+                        }
+                        this.write_gate = BandwidthGate::Ready { reserved: want };
+                        continue;
+                    }
+                    return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+                }
+                BandwidthGate::Waiting { sleep, reserved } => {
+                    std::task::ready!(sleep.as_mut().poll(cx));
+                    this.write_gate = BandwidthGate::Ready {
+                        reserved: *reserved,
+                    };
+                }
+                BandwidthGate::Ready { reserved } => {
+                    let mut reserved_amt = *reserved;
+                    let max_len = buf.len().min(reserved_amt);
+                    if max_len < reserved_amt {
+                        this.limiter.refund_tx(reserved_amt - max_len);
+                        reserved_amt = max_len;
+                        *reserved = reserved_amt;
+                    }
+                    match std::pin::Pin::new(&mut this.inner).poll_write(cx, &buf[..max_len]) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Err(e)) => {
+                            this.write_gate = BandwidthGate::Idle;
+                            this.limiter.refund_tx(reserved_amt);
+                            return std::task::Poll::Ready(Err(e));
+                        }
+                        std::task::Poll::Ready(Ok(n)) => {
+                            this.write_gate = BandwidthGate::Idle;
+                            if reserved_amt > n {
+                                this.limiter.refund_tx(reserved_amt - n);
+                            }
+                            return std::task::Poll::Ready(Ok(n));
+                        }
+                    }
+                }
+            }
         }
-        let n = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_write(cx, buf))?;
-        if n > 0
-            && let Some(bucket) = &this.limiter.tx
-            && let Some(wait) = bucket.lock().consume(n)
-        {
-            this.write_delay = Some(Box::pin(tokio::time::sleep(wait)));
-        }
-        std::task::Poll::Ready(Ok(n))
     }
 
     fn poll_flush(
@@ -565,9 +764,19 @@ async fn run_udp_remote_to_local_loop(
             result = socket.recv() => result?,
         };
         let payload_len = payload.len();
-        limiter.wait_tx(payload_len).await;
-        if let Some(meter) = &meter {
-            meter.count_down(payload_len);
+        if !wait_udp_rate(
+            &limiter,
+            UdpRateDir::Tx,
+            meter.as_ref(),
+            payload_len,
+            &cancel_token,
+        )
+        .await
+        {
+            if cancel_token.is_cancelled() {
+                return Ok(());
+            }
+            continue;
         }
 
         // Yield periodically to allow quinn's internal tasks to run (keepalives, ACKs, etc.)
@@ -629,6 +838,9 @@ async fn run_udp_remote_to_local_loop(
                     ))
                 })?;
             }
+        }
+        if let Some(meter) = &meter {
+            meter.count_down(payload_len);
         }
     }
 }
@@ -706,9 +918,20 @@ async fn run_udp_local_to_remote_loop(
                 continue;
             }
         };
-        limiter.wait_rx(packet.payload.len()).await;
-        if let Some(meter) = &meter {
-            meter.count_up(packet.payload.len());
+        let frag_len = packet.payload.len();
+        if !wait_udp_rate(
+            &limiter,
+            UdpRateDir::Rx,
+            meter.as_ref(),
+            frag_len,
+            &cancel_token,
+        )
+        .await
+        {
+            if cancel_token.is_cancelled() {
+                return Ok(());
+            }
+            continue;
         }
         let session_id = packet.session_id;
         let (remote_location, complete_payload) = match fragments.push(
@@ -736,10 +959,11 @@ async fn run_udp_local_to_remote_loop(
         let mut session_entry = sessions.entry(session_id);
         let session = match session_entry {
             Entry::Vacant(entry) => {
-                let Ok(client_socket) = UdpRelay::new(
+                let Ok(client_socket) = UdpRelay::new_with_meter(
                     client_proxy_selector.clone(),
                     resolver.clone(),
                     Some(connection.remote_address()),
+                    meter.clone(),
                 ) else {
                     continue;
                 };
@@ -893,16 +1117,30 @@ async fn complete_tcp_setup(
     finish_tcp_setup(server, timeout_stream_setup(setup).await, false).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn finish_tcp_setup(
     server: &mut Box<dyn AsyncStream>,
     result: std::io::Result<Option<TcpClientSetupResult>>,
     success_sent: bool,
+) -> std::io::Result<Option<Box<dyn AsyncStream>>> {
+    finish_tcp_setup_with_meter(server, result, success_sent, None).await
+}
+
+async fn finish_tcp_setup_with_meter(
+    server: &mut Box<dyn AsyncStream>,
+    result: std::io::Result<Option<TcpClientSetupResult>>,
+    success_sent: bool,
+    meter: Option<&Arc<crate::tunnix::ConnMeter>>,
 ) -> std::io::Result<Option<Box<dyn AsyncStream>>> {
     match result {
         Ok(Some(TcpClientSetupResult {
             client_stream,
             early_data,
         })) => {
+            let client_stream = match meter {
+                Some(meter) => crate::tunnix::meter::payload_stream(client_stream, meter),
+                None => client_stream,
+            };
             let flow = client_stream.flow().cloned();
             crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
@@ -911,7 +1149,11 @@ async fn finish_tcp_setup(
                         write_all(server, &tcp_response(true, "")).await?;
                     }
                     if let Some(data) = early_data {
+                        let early_len = data.len();
                         write_all(server, &data).await?;
+                        if let Some(meter) = meter {
+                            meter.count_down(early_len);
+                        }
                     }
                     server.flush().await
                 }),
@@ -963,22 +1205,43 @@ async fn process_tcp_stream(
 
     let quic_stream: Box<dyn AsyncStream> = Box::new(QuicStream::from(send, recv).with_peer(peer));
     let limited_stream = BandwidthStream::wrap(quic_stream, &limiter);
-    relay_tcp_stream(
+    relay_tcp_stream_with_meter(
         crate::tunnix::meter::wrap_stream(limited_stream, meter.as_ref()),
         remote_location,
         stream_reader.into_unparsed_data(),
         client_proxy_selector,
         resolver,
+        meter,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn relay_tcp_stream(
+    server_stream: Box<dyn AsyncStream>,
+    remote_location: NetLocation,
+    initial_data: Vec<u8>,
+    client_proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+) -> std::io::Result<()> {
+    relay_tcp_stream_with_meter(
+        server_stream,
+        remote_location,
+        initial_data,
+        client_proxy_selector,
+        resolver,
+        None,
+    )
+    .await
+}
+
+async fn relay_tcp_stream_with_meter(
     mut server_stream: Box<dyn AsyncStream>,
     remote_location: NetLocation,
     initial_data: Vec<u8>,
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 ) -> std::io::Result<()> {
     let mut success_sent = false;
     let mut prefix = Vec::new();
@@ -1008,14 +1271,15 @@ async fn relay_tcp_stream(
     .await;
     drop(client_proxy_selector);
     drop(resolver);
-    let Some(mut client_stream) = finish_tcp_setup(&mut server_stream, setup, success_sent)
-        .await
-        .map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("TCP setup for {remote_location} failed: {error}"),
-            )
-        })?
+    let Some(mut client_stream) =
+        finish_tcp_setup_with_meter(&mut server_stream, setup, success_sent, meter.as_ref())
+            .await
+            .map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("TCP setup for {remote_location} failed: {error}"),
+                )
+            })?
     else {
         return Ok(());
     };
@@ -1419,6 +1683,78 @@ mod tcp_tests {
         packet.extend_from_slice(b"udp");
         assert_eq!(parse_udp_packet(&packet).unwrap().location, location);
     }
+
+    #[tokio::test]
+    async fn hysteria2_tcp_bills_coalesced_initial_data_and_excludes_response_padding() {
+        use tokio::io::AsyncWriteExt;
+
+        let store = crate::tunnix::UserStore::new("hy2-tcp-meter");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 1,
+            uuid: "pw".into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password("pw").unwrap();
+        let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:1234".parse().unwrap()));
+        crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut s, _) = echo_listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"GET / HTTP/1.1\r\n\r\n");
+            s.write_all(b"HTTP/1.1 200 OK").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml("- mask: 0.0.0.0/0\n  action: allow\n")
+            .unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap(),
+        );
+
+        let (server, mut peer) = tokio::io::duplex(8192);
+        let server: Box<dyn AsyncStream> = crate::tunnix::meter::wrap_stream(
+            Box::new(server),
+            Some(&meter),
+        );
+        let initial_data = b"GET / HTTP/1.1\r\n\r\n".to_vec();
+        let target = NetLocation::from_ip_addr(echo_addr.ip(), echo_addr.port());
+        let relay_task = tokio::spawn(relay_tcp_stream_with_meter(
+            server,
+            target,
+            initial_data,
+            selector,
+            resolver,
+            Some(meter.clone()),
+        ));
+
+        // Read tcp_response (3B + 0..63B random padding) + net echo payload.
+        let status = peer.read_u8().await.unwrap();
+        assert_eq!(status, 0);
+        let msg_len = peer.read_u8().await.unwrap() as usize;
+        peer.read_exact(&mut vec![0; msg_len]).await.unwrap();
+        let pad_len = peer.read_u8().await.unwrap() as usize;
+        peer.read_exact(&mut vec![0; pad_len]).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 200 OK");
+        relay_task.await.unwrap().unwrap();
+        echo_task.await.unwrap();
+
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(
+            (traffic[0].up, traffic[0].down),
+            (b"GET / HTTP/1.1\r\n\r\n".len() as u64, b"HTTP/1.1 200 OK".len() as u64)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1618,5 +1954,303 @@ mod auth_tests {
         );
         assert!(up_only.tx.is_some());
         assert!(up_only.rx.is_none());
+    }
+
+    #[tokio::test]
+    async fn hysteria2_udp_pre_transfer_rate_limit_and_post_send_billing() {
+        let store = crate::tunnix::UserStore::new("hy2-udp-meter");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 5,
+            uuid: "hy2-pw".into(),
+            speed_limit: 8, // 1_000_000 B/s
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password("hy2-pw").unwrap();
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml("- mask: 0.0.0.0/0\n  action: allow\n")
+            .unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap(),
+        );
+        let (server, client) = crate::quic_endpoint::test_endpoints();
+        let address = server.local_addr().unwrap();
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+
+        let task = tokio::spawn(async move {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let meter = crate::tunnix::ConnMeter::new(Some(connection.remote_address()));
+            let _guard = crate::tunnix::meter::register_quic(connection.stable_id(), meter.clone());
+            crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+            run_udp_local_to_remote_loop(
+                connection,
+                selector,
+                resolver,
+                cancel,
+                Arc::new(Hysteria2Limiter::new(
+                    Hysteria2Bandwidth {
+                        up_mbps: 8,
+                        down_mbps: 8,
+                        ignore_client_bandwidth: false,
+                    },
+                    None,
+                )),
+            )
+            .await
+            .unwrap();
+            store
+        });
+
+        let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+        let target = echo_addr.to_string();
+
+        // Incomplete fragment (1 of 2) MUST NOT be billed!
+        let mut incomplete = vec![0, 0, 0, 1, 0, 1, 0, 2, target.len() as u8];
+        incomplete.extend_from_slice(target.as_bytes());
+        incomplete.extend_from_slice(b"part1");
+        connection.send_datagram(incomplete.into()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Valid single-fragment UDP packet.
+        let mut valid = vec![0, 0, 0, 1, 0, 2, 0, 1, target.len() as u8];
+        valid.extend_from_slice(target.as_bytes());
+        valid.extend_from_slice(b"ping-hy2");
+        connection.send_datagram(valid.into()).unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, src) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping-hy2");
+        echo.send_to(b"pong-hy2!", src).await.unwrap();
+
+        let reply = timeout(Duration::from_secs(2), connection.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed = parse_udp_packet(&reply).unwrap();
+        assert_eq!(parsed.payload, b"pong-hy2!");
+
+        token.cancel();
+        let store = task.await.unwrap();
+        connection.close(0u32.into(), b"done");
+
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(
+            (traffic[0].up, traffic[0].down),
+            (b"ping-hy2".len() as u64, b"pong-hy2!".len() as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_blocked_target_and_queue_drops_not_billed() {
+        let store = crate::tunnix::UserStore::new("hy2-udp-block-drop");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 15,
+            uuid: "hy2-pw-block".into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password("hy2-pw-block").unwrap();
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml(
+            "- mask: \"198.51.100.9\"\n  action: block\n- mask: 0.0.0.0/0\n  action: allow\n",
+        )
+        .unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap(),
+        );
+        let (server, client) = crate::quic_endpoint::test_endpoints();
+        let address = server.local_addr().unwrap();
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+
+        let task = tokio::spawn(async move {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let meter = crate::tunnix::ConnMeter::new(Some(connection.remote_address()));
+            let _guard = crate::tunnix::meter::register_quic(connection.stable_id(), meter.clone());
+            crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+            run_udp_local_to_remote_loop(
+                connection,
+                selector,
+                resolver,
+                cancel,
+                Arc::new(Hysteria2Limiter::default()),
+            )
+            .await
+            .unwrap();
+            store
+        });
+
+        let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+        // 1. Blocked destination must bill 0.
+        let blocked_target = "198.51.100.9:5353";
+        let mut blocked_pkt = vec![0, 0, 0, 1, 0, 1, 0, 1, blocked_target.len() as u8];
+        blocked_pkt.extend_from_slice(blocked_target.as_bytes());
+        blocked_pkt.extend_from_slice(b"blocked-hy2");
+        connection.send_datagram(blocked_pkt.into()).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 2. Burst > UdpRelay QUEUE_SIZE (4) on allowed echo target.
+        let target = echo_addr.to_string();
+        let burst_count = 24usize;
+        let payload = vec![0x42u8; 512];
+        for i in 0..burst_count {
+            let mut pkt = vec![0, 0, 0, 2];
+            pkt.extend_from_slice(&(i as u16).to_be_bytes());
+            pkt.extend_from_slice(&[0, 1, target.len() as u8]);
+            pkt.extend_from_slice(target.as_bytes());
+            pkt.extend_from_slice(&payload);
+            connection.send_datagram(pkt.into()).unwrap();
+        }
+
+        let mut delivered_up = 0u64;
+        let mut buf = [0u8; 2048];
+        loop {
+            match timeout(Duration::from_millis(120), echo.recv_from(&mut buf)).await {
+                Ok(Ok((n, src))) => {
+                    delivered_up += n as u64;
+                    echo.send_to(&buf[..n], src).await.unwrap();
+                }
+                _ => break,
+            }
+        }
+        assert!(delivered_up > 0);
+        assert!(
+            delivered_up < (burst_count * payload.len()) as u64,
+            "expected queue drops (delivered={delivered_up})"
+        );
+
+        let mut delivered_down = 0u64;
+        while let Ok(Ok(dgram)) = timeout(Duration::from_millis(120), connection.read_datagram()).await
+        {
+            let parsed = parse_udp_packet(&dgram).unwrap();
+            delivered_down += parsed.payload.len() as u64;
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        token.cancel();
+        let store = task.await.unwrap();
+        connection.close(0u32.into(), b"done");
+
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!((traffic[0].up, traffic[0].down), (delivered_up, delivered_down));
+    }
+
+    #[tokio::test]
+    async fn wait_udp_rate_refunds_limiter_on_user_debt_and_cancel() {
+        let store = crate::tunnix::UserStore::new("hy2-limiter-refund");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 1,
+            uuid: "hy2-refund-user".into(),
+            speed_limit: 8, // 1_000_000 B/s
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password("hy2-refund-user").unwrap();
+        let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:1000".parse().unwrap()));
+        crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        let limiter = Hysteria2Limiter::new(
+            Hysteria2Bandwidth {
+                up_mbps: 8,   // 1_000_000 B/s tx
+                down_mbps: 8, // 1_000_000 B/s rx
+                ignore_client_bandwidth: false,
+            },
+            None,
+        );
+
+        // 1. User debt rejection must NOT charge limiter rx or tx.
+        assert!(user.reserve_bounded(1_000_000, 2.0).unwrap().is_none());
+        assert!(user.reserve_bounded(1_900_000, 2.0).unwrap().is_some());
+        let cancel = CancellationToken::new();
+        assert!(!wait_udp_rate(&limiter, UdpRateDir::Rx, Some(&meter), 200_000, &cancel).await);
+        assert!(!wait_udp_rate(&limiter, UdpRateDir::Tx, Some(&meter), 200_000, &cancel).await);
+        assert!(limiter.reserve_rx(1_000_000).is_none());
+        assert!(limiter.reserve_tx(1_000_000).is_none());
+
+        // 2. Cancel during sleep must refund BOTH user and limiter.
+        let store2 = crate::tunnix::UserStore::new("hy2-limiter-cancel");
+        store2.sync(&[crate::tunnix::UserSpec {
+            uid: 2,
+            uuid: "hy2-cancel-user".into(),
+            speed_limit: 8,
+            device_limit: 0,
+        }]);
+        let user2 = store2.find_by_password("hy2-cancel-user").unwrap();
+        let meter2 = crate::tunnix::ConnMeter::new(Some("127.0.0.1:2000".parse().unwrap()));
+        crate::tunnix::meter::bind_user_to(Some(&meter2), &store2, &user2).unwrap();
+        assert!(user2.reserve_bounded(1_000_000, 2.0).unwrap().is_none());
+
+        let limiter2 = Arc::new(Hysteria2Limiter::new(
+            Hysteria2Bandwidth {
+                up_mbps: 8,
+                down_mbps: 8,
+                ignore_client_bandwidth: false,
+            },
+            None,
+        ));
+        assert!(limiter2.reserve_rx(1_000_000).is_none());
+
+        let cancel2 = CancellationToken::new();
+        let c2 = cancel2.clone();
+        let l2 = limiter2.clone();
+        let m2 = meter2.clone();
+        let h = tokio::spawn(async move {
+            wait_udp_rate(&l2, UdpRateDir::Rx, Some(&m2), 600_000, &c2).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel2.cancel();
+        assert!(!h.await.unwrap());
+        assert!(limiter2.rx.as_ref().unwrap().lock().tokens >= -1.0);
+        assert!(user2.reserve_bounded(100, 0.05).unwrap().is_none());
+
+        // 3. Dropping the wait_udp_rate future mid-sleep must also refund BOTH user and limiter.
+        let store3 = crate::tunnix::UserStore::new("hy2-limiter-drop");
+        store3.sync(&[crate::tunnix::UserSpec {
+            uid: 3,
+            uuid: "hy2-drop-user".into(),
+            speed_limit: 8,
+            device_limit: 0,
+        }]);
+        let user3 = store3.find_by_password("hy2-drop-user").unwrap();
+        let meter3 = crate::tunnix::ConnMeter::new(Some("127.0.0.1:3000".parse().unwrap()));
+        crate::tunnix::meter::bind_user_to(Some(&meter3), &store3, &user3).unwrap();
+        assert!(user3.reserve_bounded(1_000_000, 2.0).unwrap().is_none());
+        let limiter3 = Hysteria2Limiter::new(
+            Hysteria2Bandwidth {
+                up_mbps: 8,
+                down_mbps: 8,
+                ignore_client_bandwidth: false,
+            },
+            None,
+        );
+        assert!(limiter3.reserve_tx(1_000_000).is_none());
+        let cancel3 = CancellationToken::new();
+        {
+            let mut fut = std::pin::pin!(wait_udp_rate(
+                &limiter3,
+                UdpRateDir::Tx,
+                Some(&meter3),
+                600_000,
+                &cancel3,
+            ));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(limiter3.tx.as_ref().unwrap().lock().tokens >= -1.0);
+        assert!(user3.reserve_bounded(100, 0.05).unwrap().is_none());
     }
 }

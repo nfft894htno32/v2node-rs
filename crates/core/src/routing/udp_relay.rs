@@ -16,7 +16,7 @@ use crate::async_stream::{
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::resolver::Resolver;
 
-use super::{ServerStream, run_udp_routing};
+use super::{ServerStream, run_udp_routing_with_uplink_meter};
 
 const QUEUE_SIZE: usize = 4;
 type Reply = (Vec<u8>, NetLocation);
@@ -36,6 +36,15 @@ impl UdpRelay {
         resolver: Arc<dyn Resolver>,
         peer: Option<std::net::SocketAddr>,
     ) -> io::Result<Self> {
+        Self::new_with_meter(selector, resolver, peer, None)
+    }
+
+    pub fn new_with_meter(
+        selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+        peer: Option<std::net::SocketAddr>,
+        meter: Option<Arc<crate::tunnix::ConnMeter>>,
+    ) -> io::Result<Self> {
         let permit = crate::resources::try_stream().ok_or_else(crate::resources::exhausted)?;
         let (tx, input) = mpsc::channel(QUEUE_SIZE);
         let (output, rx) = mpsc::channel(QUEUE_SIZE);
@@ -45,11 +54,12 @@ impl UdpRelay {
             peer,
         };
         let task = crate::network_tasks::spawn(async move {
-            let _ = run_udp_routing(
+            let _ = run_udp_routing_with_uplink_meter(
                 ServerStream::Targeted(Box::new(stream)),
                 selector,
                 resolver,
                 false,
+                meter,
             )
             .await;
         })
@@ -65,6 +75,11 @@ impl UdpRelay {
 
     pub fn idle_for(&self) -> std::time::Duration {
         self.last_activity.lock().elapsed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn abort_for_test(&self) {
+        self.task.abort();
     }
 
     pub fn send_to(&self, data: Bytes, target: NetLocation) -> io::Result<()> {
@@ -368,5 +383,100 @@ mod tests {
             .await
             .expect("an overridden hostname must not require its own DNS record");
         }
+    }
+
+    #[tokio::test]
+    async fn relay_with_uplink_meter_skips_blocked_and_queue_dropped_and_does_not_bill_down() {
+        let store = crate::tunnix::UserStore::new("udp-relay-uplink-meter");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 1,
+            uuid: "11111111-1111-4111-8111-111111111111".into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let user = store
+            .find_by_password("11111111-1111-4111-8111-111111111111")
+            .unwrap();
+        let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:12345".parse().unwrap()));
+        crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let blocked_addr: SocketAddr = "198.51.100.7:4444".parse().unwrap();
+
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let selector = Arc::new(ClientProxySelector::new(vec![
+            ConnectRule::new(
+                vec![crate::address::NetLocationMask::from("198.51.100.7").unwrap()],
+                ConnectAction::new_block(),
+            ),
+            ConnectRule::new(
+                vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
+                ConnectAction::new_allow(
+                    None,
+                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                ),
+            ),
+        ]));
+
+        let relay = UdpRelay::new_with_meter(selector, resolver, None, Some(meter)).unwrap();
+
+        // 1. Blocked destination must never bill.
+        relay
+            .send_to(
+                Bytes::from_static(b"blocked-payload"),
+                NetLocation::from_ip_addr(blocked_addr.ip(), blocked_addr.port()),
+            )
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(store.take_traffic(0).is_empty());
+
+        // 2. Burst > QUEUE_SIZE (4) synchronously so tail-drops occur with Ok(()).
+        let allowed_target = NetLocation::from_ip_addr(echo_addr.ip(), echo_addr.port());
+        let burst_count = 20usize;
+        let payload = vec![0xABu8; 100];
+        for _ in 0..burst_count {
+            relay
+                .send_to(Bytes::from(payload.clone()), allowed_target.clone())
+                .unwrap();
+        }
+
+        let mut delivered_up = 0u64;
+        let mut buf = [0u8; 256];
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                echo.recv_from(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok((n, peer))) => {
+                    delivered_up += n as u64;
+                    echo.send_to(&buf[..n], peer).await.unwrap();
+                }
+                _ => break,
+            }
+        }
+        assert!(delivered_up > 0, "expected at least one queued datagram");
+        assert!(
+            delivered_up < (burst_count * payload.len()) as u64,
+            "expected QUEUE_SIZE tail drops (delivered {delivered_up})"
+        );
+
+        let reply_count = (delivered_up / payload.len() as u64).min(QUEUE_SIZE as u64);
+        for _ in 0..reply_count {
+            let (reply, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), relay.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(reply.len(), payload.len());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(traffic[0].up, delivered_up);
+        assert_eq!(traffic[0].down, 0);
     }
 }

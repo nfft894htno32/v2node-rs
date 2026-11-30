@@ -80,14 +80,14 @@ async fn process_connection(
     // This reduces latency at the cost of some security (0-RTT data is vulnerable
     // to replay attacks, though for incoming server connections it's 0.5-RTT which
     // is safer but still shouldn't be used for client-authenticated data).
-    let connection = if zero_rtt_handshake {
+    let (connection, zero_rtt_accepted) = if zero_rtt_handshake {
         // For incoming connections, into_0rtt() always succeeds per quinn docs
-        let (connection, _zero_rtt_accepted) = conn
+        let (connection, zero_rtt_accepted) = conn
             .into_0rtt()
             .map_err(|_| std::io::Error::other("failed to enable 0-RTT"))?;
-        connection
+        (connection, Some(zero_rtt_accepted))
     } else {
-        conn.await?
+        (conn.await?, None)
     };
     // tunnix: per-connection meter, bound to the user at auth.
     let meter = crate::tunnix::ConnMeter::new(Some(connection.remote_address()));
@@ -97,7 +97,13 @@ async fn process_connection(
     // This prevents malicious clients from holding connections open without authenticating.
     let pending_commands = match timeout(
         AUTH_TIMEOUT,
-        pre_auth::authenticate(&connection, &uuid, &password, pre_auth_settings),
+        pre_auth::authenticate(
+            &connection,
+            &uuid,
+            &password,
+            pre_auth_settings,
+            zero_rtt_accepted,
+        ),
     )
     .await
     {
@@ -278,7 +284,7 @@ async fn run_bidirectional_loop(
                     return Ok(());
                 };
                 let stream = crate::tunnix::meter::wrap_stream(stream.into_stream(), meter.as_ref());
-                process_tcp_stream(client_proxy_selector, resolver, stream).await
+                process_tcp_stream(client_proxy_selector, resolver, stream, meter).await
             }
             .await;
             match result {
@@ -381,6 +387,7 @@ async fn process_tcp_stream(
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     mut stream: Box<dyn AsyncStream>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 ) -> std::io::Result<()> {
     let mut stream_reader = StreamReader::new_with_buffer_size(1024);
     let tuic_version = stream_reader.read_u8(&mut stream).await?;
@@ -402,22 +409,43 @@ async fn process_tcp_stream(
         .await?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "empty address"))?;
 
-    relay_tcp_stream(
+    relay_tcp_stream_with_meter(
         stream,
         remote_location,
         stream_reader.into_unparsed_data(),
         client_proxy_selector,
         resolver,
+        meter,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn relay_tcp_stream(
+    server_stream: Box<dyn AsyncStream>,
+    remote_location: NetLocation,
+    initial_data: Vec<u8>,
+    client_proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+) -> std::io::Result<()> {
+    relay_tcp_stream_with_meter(
+        server_stream,
+        remote_location,
+        initial_data,
+        client_proxy_selector,
+        resolver,
+        None,
+    )
+    .await
+}
+
+async fn relay_tcp_stream_with_meter(
     mut server_stream: Box<dyn AsyncStream>,
     remote_location: NetLocation,
     initial_data: Vec<u8>,
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 ) -> std::io::Result<()> {
     let setup_client_stream_future = async {
         let route = timeout(Duration::from_secs(60), async {
@@ -458,12 +486,16 @@ async fn relay_tcp_stream(
     drop(client_proxy_selector);
     drop(resolver);
     let Some(crate::tcp::tcp_handler::TcpClientSetupResult {
-        mut client_stream,
+        client_stream,
         early_data,
     }) = routed.setup
     else {
         crate::util::shutdown_stream(&mut server_stream).await;
         return Ok(());
+    };
+    let mut client_stream = match &meter {
+        Some(meter) => crate::tunnix::meter::payload_stream(client_stream, meter),
+        None => client_stream,
     };
 
     let flow = client_stream.flow().cloned();
@@ -471,7 +503,11 @@ async fn relay_tcp_stream(
         flow.as_deref(),
         crate::util::timeout_stream_setup(async {
             if let Some(data) = early_data {
+                let early_len = data.len();
                 write_all(&mut server_stream, &data).await?;
+                if let Some(meter) = &meter {
+                    meter.count_down(early_len);
+                }
                 server_stream.flush().await?;
             }
             if !routed.prefix.is_empty() {
@@ -567,6 +603,49 @@ impl UdpSession {
     }
 }
 
+async fn wait_user_udp_rate(
+    meter: Option<&Arc<crate::tunnix::ConnMeter>>,
+    bytes: usize,
+    cancel_token: &CancellationToken,
+) -> bool {
+    const MAX_UDP_DEBT_SECS: f64 = 2.0;
+    let Some(user) = meter.and_then(|m| m.user()) else {
+        return true;
+    };
+    match user.reserve_bounded(bytes, MAX_UDP_DEBT_SECS) {
+        Err(()) => false,
+        Ok(None) => true,
+        Ok(Some(wait)) => {
+            struct RefundGuard<'a> {
+                armed: bool,
+                user: &'a Arc<crate::tunnix::User>,
+                bytes: usize,
+            }
+
+            impl Drop for RefundGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.user.refund(self.bytes);
+                    }
+                }
+            }
+
+            let mut guard = RefundGuard {
+                armed: true,
+                user,
+                bytes,
+            };
+            tokio::select! {
+                _ = cancel_token.cancelled() => false,
+                _ = tokio::time::sleep(wait) => {
+                    guard.armed = false;
+                    true
+                }
+            }
+        }
+    }
+}
+
 async fn run_udp_remote_to_local_stream_loop(
     assoc_id: u16,
     connection: quinn::Connection,
@@ -583,8 +662,11 @@ async fn run_udp_remote_to_local_stream_loop(
             result = socket.recv() => result?,
         };
         let payload_len = payload.len();
-        if let Some(meter) = &meter {
-            meter.count_down(payload_len);
+        if !wait_user_udp_rate(meter.as_ref(), payload_len, &cancel_token).await {
+            if cancel_token.is_cancelled() {
+                return Ok(());
+            }
+            continue;
         }
 
         // Yield periodically to allow quinn's internal tasks to run (keepalives, ACKs, etc.)
@@ -609,6 +691,9 @@ async fn run_udp_remote_to_local_stream_loop(
         let mut send_stream = connection.open_uni().await?;
         write_all(&mut send_stream, &frame).await?;
         send_stream.finish()?;
+        if let Some(meter) = &meter {
+            meter.count_down(payload_len);
+        }
     }
 }
 
@@ -634,8 +719,11 @@ async fn run_udp_remote_to_local_datagram_loop(
             result = client_socket.recv() => result?,
         };
         let payload_len = payload.len();
-        if let Some(meter) = &meter {
-            meter.count_down(payload_len);
+        if !wait_user_udp_rate(meter.as_ref(), payload_len, &cancel_token).await {
+            if cancel_token.is_cancelled() {
+                return Ok(());
+            }
+            continue;
         }
 
         // Yield periodically to allow quinn's internal tasks to run (keepalives, ACKs, etc.)
@@ -720,6 +808,9 @@ async fn run_udp_remote_to_local_datagram_loop(
                 })?;
                 offset += fragment_payload_len;
             }
+        }
+        if let Some(meter) = &meter {
+            meter.count_down(payload_len);
         }
     }
 }
@@ -904,8 +995,9 @@ async fn process_udp_packet(
         remote_location,
         payload_fragment,
     } = packet;
-    if let Some(meter) = crate::tunnix::meter::quic_meter(connection.stable_id()) {
-        meter.count_up(payload_fragment.len());
+    let meter = crate::tunnix::meter::quic_meter(connection.stable_id());
+    if !wait_user_udp_rate(meter.as_ref(), payload_fragment.len(), cancel_token).await {
+        return Ok(());
     }
     let Some((remote_location, payload)) = udp_session_map.fragments.lock().push(
         (assoc_id, packet_id),
@@ -939,10 +1031,11 @@ async fn process_udp_packet(
                         "TUIC UDP session limit reached",
                     )
                 })?;
-                let client_socket = UdpRelay::new(
+                let client_socket = UdpRelay::new_with_meter(
                     client_proxy_selector.clone(),
                     resolver.clone(),
                     Some(connection.remote_address()),
+                    meter.clone(),
                 )?;
 
                 let session = UdpSession::start(
@@ -1495,6 +1588,120 @@ mod lifecycle_tests {
         assert!(token.is_cancelled());
         let _ = task.await;
         assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn tuic_udp_blocked_target_and_queue_drops_not_billed() {
+        let store = crate::tunnix::UserStore::new("tuic-udp-block-drop");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 19,
+            uuid: "tuic-block-user".into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password("tuic-block-user").unwrap();
+        let echo_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = echo_udp.local_addr().unwrap();
+
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml(
+            "- mask: \"198.51.100.10\"\n  action: block\n- mask: 0.0.0.0/0\n  action: allow\n",
+        )
+        .unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap(),
+        );
+        let (q_server, q_client) = crate::quic_endpoint::test_endpoints();
+        let q_addr = q_server.local_addr().unwrap();
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let udp_store = store.clone();
+
+        let srv_task = tokio::spawn(async move {
+            let conn = q_server.accept().await.unwrap().await.unwrap();
+            let qm = crate::tunnix::ConnMeter::new(Some(conn.remote_address()));
+            let guard = crate::tunnix::meter::register_quic(conn.stable_id(), qm.clone());
+            crate::tunnix::meter::bind_user_to(Some(&qm), &udp_store, &user).unwrap();
+            let map = Arc::new(UdpState::new());
+
+            // 1. Blocked destination must bill 0.
+            let blocked_pkt = UdpPacket {
+                assoc_id: 1,
+                packet_id: 1,
+                frag_total: 1,
+                frag_id: 0,
+                remote_location: Some(NetLocation::from_ip_addr(
+                    "198.51.100.10".parse().unwrap(),
+                    4444,
+                )),
+                payload_fragment: b"blocked-tuic",
+            };
+            process_udp_packet(&conn, &selector, &resolver, &map, blocked_pkt, false, &cancel)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(udp_store.take_traffic(0).is_empty());
+
+            // 2. Burst > UdpRelay QUEUE_SIZE (4) on allowed echo target.
+            let burst_count = 24usize;
+            let payload = vec![0x61u8; 512];
+            for pid in 0..burst_count {
+                let pkt = UdpPacket {
+                    assoc_id: 2,
+                    packet_id: pid as u16,
+                    frag_total: 1,
+                    frag_id: 0,
+                    remote_location: Some(NetLocation::from_ip_addr(
+                        udp_addr.ip(),
+                        udp_addr.port(),
+                    )),
+                    payload_fragment: &payload,
+                };
+                process_udp_packet(&conn, &selector, &resolver, &map, pkt, false, &cancel)
+                    .await
+                    .unwrap();
+            }
+            (conn, map, guard)
+        });
+
+        let client_conn = q_client.connect(q_addr, "localhost").unwrap().await.unwrap();
+        let mut delivered_up = 0u64;
+        let mut buf = [0u8; 2048];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(120), echo_udp.recv_from(&mut buf))
+                .await
+            {
+                Ok(Ok((n, src))) => {
+                    delivered_up += n as u64;
+                    echo_udp.send_to(&buf[..n], src).await.unwrap();
+                }
+                _ => break,
+            }
+        }
+        assert!(delivered_up > 0);
+        assert!(
+            delivered_up < (24 * 512) as u64,
+            "expected queue drops (delivered={delivered_up})"
+        );
+
+        let mut delivered_down = 0u64;
+        while let Ok(Ok(dgram)) =
+            tokio::time::timeout(Duration::from_millis(120), client_conn.read_datagram()).await
+        {
+            let parsed = parse_udp_packet(&dgram).unwrap();
+            delivered_down += parsed.payload_fragment.len() as u64;
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        token.cancel();
+        let (conn, _map, _guard) = srv_task.await.unwrap();
+        conn.close(0u32.into(), b"done");
+        client_conn.close(0u32.into(), b"done");
+
+        let t = store.take_traffic(0);
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].up, t[0].down), (delivered_up, delivered_down));
     }
 }
 
@@ -2278,5 +2485,521 @@ mod auth_tests {
         }
         let mut cfg = quinn::TransportConfig::default();
         assert!(apply_congestion_control(&mut cfg, Some("invalid-cc")).is_err());
+    }
+
+    #[tokio::test]
+    async fn tuic_tcp_and_udp_pre_transfer_limit_and_post_send_billing() {
+        let store = crate::tunnix::UserStore::new("tuic-meter");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 9,
+            uuid: "tuic-user".into(),
+            speed_limit: 8, // 1_000_000 B/s
+            device_limit: 0,
+        }]);
+        let user = store.find_by_password("tuic-user").unwrap();
+        let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:4321".parse().unwrap()));
+        crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        // 1. TCP PayloadMeter excludes TUIC header and bills net payload.
+        let echo_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = echo_tcp.local_addr().unwrap();
+        let tcp_echo_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut s, _) = echo_tcp.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"tuic-req");
+            s.write_all(b"tuic-resp").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml("- mask: 0.0.0.0/0\n  action: allow\n")
+            .unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap(),
+        );
+
+        let (server, mut peer) = tokio::io::duplex(8192);
+        let wrapped = crate::tunnix::meter::wrap_stream(Box::new(server), Some(&meter));
+        let tcp_task = tokio::spawn(relay_tcp_stream_with_meter(
+            wrapped,
+            NetLocation::from_ip_addr(tcp_addr.ip(), tcp_addr.port()),
+            b"tuic-req".to_vec(),
+            selector.clone(),
+            resolver.clone(),
+            Some(meter.clone()),
+        ));
+        peer.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut resp)
+            .await
+            .unwrap();
+        assert_eq!(&resp, b"tuic-resp");
+        tcp_task.await.unwrap().unwrap();
+        tcp_echo_task.await.unwrap();
+
+        let t1 = store.take_traffic(0);
+        assert_eq!((t1[0].up, t1[0].down), (8, 9));
+
+        // 2. UDP incomplete fragment bills 0; complete packet bills net payload after send_to/send_datagram.
+        let echo_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = echo_udp.local_addr().unwrap();
+        let (q_server, q_client) = crate::quic_endpoint::test_endpoints();
+        let q_addr = q_server.local_addr().unwrap();
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let udp_store = store.clone();
+        let udp_user = user.clone();
+
+        let srv_task = tokio::spawn(async move {
+            let conn = q_server.accept().await.unwrap().await.unwrap();
+            let qm = crate::tunnix::ConnMeter::new(Some(conn.remote_address()));
+            let guard = crate::tunnix::meter::register_quic(conn.stable_id(), qm.clone());
+            crate::tunnix::meter::bind_user_to(Some(&qm), &udp_store, &udp_user).unwrap();
+            let map = Arc::new(UdpState::new());
+            // Incomplete fragment (1 of 2) -> 0 billed.
+            let incomplete = UdpPacket {
+                assoc_id: 1,
+                packet_id: 1,
+                frag_total: 2,
+                frag_id: 0,
+                remote_location: Some(NetLocation::from_ip_addr(udp_addr.ip(), udp_addr.port())),
+                payload_fragment: b"half",
+            };
+            process_udp_packet(&conn, &selector, &resolver, &map, incomplete, false, &cancel)
+                .await
+                .unwrap();
+            assert!(udp_store.take_traffic(0).is_empty());
+
+            // Complete packet -> billed after send_to; reply billed after send_datagram.
+            let full = UdpPacket {
+                assoc_id: 1,
+                packet_id: 2,
+                frag_total: 1,
+                frag_id: 0,
+                remote_location: Some(NetLocation::from_ip_addr(udp_addr.ip(), udp_addr.port())),
+                payload_fragment: b"tuic-udp-up",
+            };
+            process_udp_packet(&conn, &selector, &resolver, &map, full, false, &cancel)
+                .await
+                .unwrap();
+            (conn, map, guard)
+        });
+
+        let client_conn = q_client.connect(q_addr, "localhost").unwrap().await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, src) = timeout(Duration::from_secs(2), echo_udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"tuic-udp-up");
+        echo_udp.send_to(b"tuic-udp-down!", src).await.unwrap();
+        let dgram = timeout(Duration::from_secs(2), client_conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed = parse_udp_packet(&dgram).unwrap();
+        assert_eq!(parsed.payload_fragment, b"tuic-udp-down!");
+
+        // Give the downlink loop a moment to finish count_down after send_datagram before cancelling.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        token.cancel();
+        let (conn, _map, _guard) = srv_task.await.unwrap();
+        conn.close(0u32.into(), b"done");
+        client_conn.close(0u32.into(), b"done");
+
+        let t2 = store.take_traffic(0);
+        assert_eq!(
+            (t2[0].up, t2[0].down),
+            (b"tuic-udp-up".len() as u64, b"tuic-udp-down!".len() as u64)
+        );
+    }
+
+    fn zero_rtt_endpoints(
+        limits: crate::config::GlobalLimits,
+    ) -> (quinn::Endpoint, quinn::Endpoint, pre_auth::Settings) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        server_tls.max_early_data_size = u32::MAX;
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.enable_early_data = true;
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+        let mut server_quic = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        let settings = configure_transport(&mut server_quic, limits).1;
+        let server = quinn::Endpoint::server(server_quic, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        )));
+        (server, client, settings)
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_handshake_0_5_rtt_single_and_multi_user_tcp_and_udp() {
+        timeout(Duration::from_secs(10), async {
+            let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+            let selector = Arc::new(
+                create_test_selector(
+                    vec![crate::config::ResolvedRuleConfig::default()],
+                    resolver.clone(),
+                )
+                .unwrap(),
+            );
+            let limits = crate::config::GlobalLimits::default();
+
+            // 1. Single-user 0-RTT enabled endpoint.
+            let (server, client, settings) = zero_rtt_endpoints(limits);
+            let address = server.local_addr().unwrap();
+            let s_sel = selector.clone();
+            let s_res = resolver.clone();
+            let srv = tokio::spawn(async move {
+                let incoming = server.accept().await.unwrap();
+                process_connection(
+                    s_sel,
+                    s_res,
+                    Arc::from(UUID.as_slice()),
+                    PASSWORD.into(),
+                    incoming.accept().unwrap(),
+                    true,
+                    settings,
+                )
+                .await
+            });
+            let conn = client.connect(address, "localhost").unwrap().await.unwrap();
+            send_uni(&conn, &authenticate_command(&conn, PASSWORD)).await;
+
+            // TCP roundtrip
+            let peer = Peer {
+                connection: conn.clone(),
+                server: srv,
+                _endpoints: (
+                    quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap(),
+                    client,
+                ),
+            };
+            tcp_roundtrip(&peer).await;
+
+            // UDP uni-stream & datagram roundtrip
+            let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_addr = udp_echo.local_addr().unwrap();
+            send_uni(&peer.connection, &packet(udp_addr, b"0rtt-uni-udp")).await;
+            let mut buf = [0u8; 64];
+            let (n, src) = udp_echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"0rtt-uni-udp");
+            udp_echo.send_to(b"0rtt-uni-pong", src).await.unwrap();
+            let mut reply_stream = peer.connection.accept_uni().await.unwrap();
+            let reply_bytes = reply_stream.read_to_end(1024).await.unwrap();
+            assert_eq!(
+                parse_udp_packet(&reply_bytes).unwrap().payload_fragment,
+                b"0rtt-uni-pong"
+            );
+
+            assert!(!peer.server.is_finished());
+            peer.connection.close(0u32.into(), b"done");
+            let _ = peer.server.await;
+
+            // 2. Multi-user store 0-RTT enabled endpoint + PayloadMeter verification.
+            let multi_pw = "tuic-0rtt-multi-pw";
+            let user_uuid = "11111111-1111-4111-8111-111111111111";
+            let user_uuid_bytes = crate::uuid_util::parse_uuid(user_uuid).unwrap();
+            let store = crate::tunnix::UserStore::new("tuic-0rtt-multi");
+            store.sync(&[crate::tunnix::UserSpec {
+                uid: 77,
+                uuid: user_uuid.into(),
+                speed_limit: 0,
+                device_limit: 0,
+            }]);
+            let _reg = crate::tunnix::register_store(multi_pw, store.clone());
+
+            let (server2, client2, settings2) = zero_rtt_endpoints(limits);
+            let addr2 = server2.local_addr().unwrap();
+            let srv2 = tokio::spawn(async move {
+                let incoming = server2.accept().await.unwrap();
+                process_connection(
+                    selector,
+                    resolver,
+                    Arc::from(UUID.as_slice()),
+                    multi_pw.into(),
+                    incoming.accept().unwrap(),
+                    true,
+                    settings2,
+                )
+                .await
+            });
+            let conn2 = client2.connect(addr2, "localhost").unwrap().await.unwrap();
+            let mut token2 = [0u8; 32];
+            conn2
+                .export_keying_material(&mut token2, &user_uuid_bytes, user_uuid.as_bytes())
+                .unwrap();
+            let mut auth2 = vec![5, COMMAND_TYPE_AUTHENTICATE];
+            auth2.extend_from_slice(&user_uuid_bytes);
+            auth2.extend_from_slice(&token2);
+            send_uni(&conn2, &auth2).await;
+
+            // Datagram UDP roundtrip
+            let mut dgram = vec![5, COMMAND_TYPE_PACKET, 0, 9, 0, 1, 1, 0];
+            dgram.extend_from_slice(&(b"dgram-up".len() as u16).to_be_bytes());
+            dgram.extend_from_slice(&serialize_address(&NetLocation::from_ip_addr(
+                udp_addr.ip(),
+                udp_addr.port(),
+            )));
+            dgram.extend_from_slice(b"dgram-up");
+            conn2.send_datagram(dgram.into()).unwrap();
+            let (dn, dsrc) = udp_echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..dn], b"dgram-up");
+            udp_echo.send_to(b"dgram-down!", dsrc).await.unwrap();
+            let dreply = conn2.read_datagram().await.unwrap();
+            assert_eq!(
+                parse_udp_packet(&dreply).unwrap().payload_fragment,
+                b"dgram-down!"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!srv2.is_finished());
+            conn2.close(0u32.into(), b"done");
+            let _ = srv2.await;
+
+            let traffic = store.take_traffic(0);
+            assert_eq!(traffic.len(), 1);
+            assert_eq!(
+                (traffic[0].up, traffic[0].down),
+                (b"dgram-up".len() as u64, b"dgram-down!".len() as u64)
+            );
+            crate::tunnix::unregister_store_if_same(multi_pw, &store);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_handshake_resumed_0_rtt_stages_until_authenticated() {
+        timeout(Duration::from_secs(10), async {
+            let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+            let selector = Arc::new(
+                create_test_selector(
+                    vec![crate::config::ResolvedRuleConfig::default()],
+                    resolver.clone(),
+                )
+                .unwrap(),
+            );
+            let pw = "tuic-resumed-0rtt";
+            let user_uuid = "22222222-2222-4222-8222-222222222222";
+            let user_uuid_bytes = crate::uuid_util::parse_uuid(user_uuid).unwrap();
+            let store = crate::tunnix::UserStore::new("tuic-resumed-0rtt");
+            store.sync(&[crate::tunnix::UserSpec {
+                uid: 88,
+                uuid: user_uuid.into(),
+                speed_limit: 0,
+                device_limit: 0,
+            }]);
+            let _reg = crate::tunnix::register_store(pw, store.clone());
+
+            let (server, client, settings) =
+                zero_rtt_endpoints(crate::config::GlobalLimits::default());
+            let address = server.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let incoming = server.accept().await.unwrap();
+                    let s_sel = selector.clone();
+                    let s_res = resolver.clone();
+                    let s_pw: Arc<str> = pw.into();
+                    let s_uuid: Arc<[u8]> = Arc::from(UUID.as_slice());
+                    tokio::spawn(async move {
+                        let _ = process_connection(
+                            s_sel,
+                            s_res,
+                            s_uuid,
+                            s_pw,
+                            incoming.accept().unwrap(),
+                            true,
+                            settings,
+                        )
+                        .await;
+                    });
+                }
+            });
+
+            // Connection 1: complete full 1-RTT handshake to cache TLS session ticket.
+            let conn1 = client.connect(address, "localhost").unwrap().await.unwrap();
+            let mut t1 = [0u8; 32];
+            conn1
+                .export_keying_material(&mut t1, &user_uuid_bytes, user_uuid.as_bytes())
+                .unwrap();
+            let mut a1 = vec![5, COMMAND_TYPE_AUTHENTICATE];
+            a1.extend_from_slice(&user_uuid_bytes);
+            a1.extend_from_slice(&t1);
+            send_uni(&conn1, &a1).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            conn1.close(0u32.into(), b"done1");
+
+            // Connection 2: resume with genuine 0-RTT and send TCP+UDP streams BEFORE handshake completes.
+            let (conn2, zero_rtt_accepted) = client
+                .connect(address, "localhost")
+                .unwrap()
+                .into_0rtt()
+                .expect("TLS ticket should enable 0-RTT");
+
+            let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_addr = udp_echo.local_addr().unwrap();
+            let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp_addr = tcp_echo.local_addr().unwrap();
+
+            send_uni(&conn2, &packet(udp_addr, b"early-0rtt-udp")).await;
+            let (mut tcp_send, mut tcp_recv) = conn2.open_bi().await.unwrap();
+            let mut tcp_req = vec![5, COMMAND_TYPE_CONNECT];
+            tcp_req.extend_from_slice(&serialize_address(&NetLocation::from_ip_addr(
+                tcp_addr.ip(),
+                tcp_addr.port(),
+            )));
+            tcp_req.extend_from_slice(b"early-0rtt-tcp");
+            tcp_send.write_all(&tcp_req).await.unwrap();
+            tcp_send.finish().unwrap();
+
+            // Must NOT dispatch either 0-RTT stream prior to Authenticate!
+            let mut buf = [0u8; 64];
+            assert!(
+                timeout(Duration::from_millis(40), udp_echo.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
+            assert!(timeout(Duration::from_millis(20), tcp_echo.accept()).await.is_err());
+
+            assert!(zero_rtt_accepted.await, "server should accept 0-RTT");
+            let mut t2 = [0u8; 32];
+            conn2
+                .export_keying_material(&mut t2, &user_uuid_bytes, user_uuid.as_bytes())
+                .unwrap();
+            let mut a2 = vec![5, COMMAND_TYPE_AUTHENTICATE];
+            a2.extend_from_slice(&user_uuid_bytes);
+            a2.extend_from_slice(&t2);
+            send_uni(&conn2, &a2).await;
+
+            // Both staged 0-RTT streams now dispatch and relay!
+            let (un, _) = udp_echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..un], b"early-0rtt-udp");
+
+            let (mut tsock, _) = tcp_echo.accept().await.unwrap();
+            let mut tdata = Vec::new();
+            tsock.read_to_end(&mut tdata).await.unwrap();
+            assert_eq!(tdata, b"early-0rtt-tcp");
+            tsock.write_all(b"early-0rtt-tcp-resp").await.unwrap();
+            tsock.shutdown().await.unwrap();
+            assert_eq!(
+                tcp_recv.read_to_end(1024).await.unwrap(),
+                b"early-0rtt-tcp-resp"
+            );
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            conn2.close(0u32.into(), b"done2");
+            let traffic = store.take_traffic(0);
+            assert_eq!(traffic.len(), 1);
+            assert_eq!(
+                (traffic[0].up, traffic[0].down),
+                (
+                    (b"early-0rtt-udp".len() + b"early-0rtt-tcp".len()) as u64,
+                    b"early-0rtt-tcp-resp".len() as u64,
+                )
+            );
+            srv.abort();
+            crate::tunnix::unregister_store_if_same(pw, &store);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_handshake_wrong_credentials_and_timeout_reject() {
+        timeout(Duration::from_secs(10), async {
+            let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+            let selector = Arc::new(
+                create_test_selector(
+                    vec![crate::config::ResolvedRuleConfig::default()],
+                    resolver.clone(),
+                )
+                .unwrap(),
+            );
+            let limits = crate::config::GlobalLimits::default();
+
+            // 1. Wrong credentials close with b"auth failed"
+            let (server, client, settings) = zero_rtt_endpoints(limits);
+            let addr = server.local_addr().unwrap();
+            let srv = tokio::spawn({
+                let selector = selector.clone();
+                let resolver = resolver.clone();
+                async move {
+                    let incoming = server.accept().await.unwrap();
+                    process_connection(
+                        selector,
+                        resolver,
+                        Arc::from(UUID.as_slice()),
+                        PASSWORD.into(),
+                        incoming.accept().unwrap(),
+                        true,
+                        settings,
+                    )
+                    .await
+                }
+            });
+            let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+            send_uni(&conn, &authenticate_command(&conn, "wrong-0rtt-pw")).await;
+            match conn.closed().await {
+                quinn::ConnectionError::ApplicationClosed(close) => {
+                    assert_eq!(&close.reason[..], b"auth failed");
+                }
+                other => panic!("unexpected close: {other:?}"),
+            }
+            assert!(srv.await.unwrap().is_err());
+
+            // 2. Unauthenticated 0-RTT connection closes with b"auth timeout"
+            let (server2, client2, settings2) = zero_rtt_endpoints(limits);
+            let addr2 = server2.local_addr().unwrap();
+            let srv2 = tokio::spawn(async move {
+                let incoming = server2.accept().await.unwrap();
+                process_connection(
+                    selector,
+                    resolver,
+                    Arc::from(UUID.as_slice()),
+                    PASSWORD.into(),
+                    incoming.accept().unwrap(),
+                    true,
+                    settings2,
+                )
+                .await
+            });
+            let conn2 = client2.connect(addr2, "localhost").unwrap().await.unwrap();
+            match conn2.closed().await {
+                quinn::ConnectionError::ApplicationClosed(close) => {
+                    assert_eq!(&close.reason[..], b"auth timeout");
+                }
+                other => panic!("unexpected close: {other:?}"),
+            }
+            assert_eq!(
+                srv2.await.unwrap().unwrap_err().kind(),
+                std::io::ErrorKind::TimedOut
+            );
+        })
+        .await
+        .unwrap();
     }
 }

@@ -1278,3 +1278,111 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
     assert_eq!(state.drops.load(Ordering::SeqCst), 1);
     assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn xudp_routing_with_meter_bills_net_payload_only_and_excludes_overhead_and_blocks() {
+    let store = crate::tunnix::UserStore::new("xudp-meter");
+    store.sync(&[crate::tunnix::UserSpec {
+        uid: 11,
+        uuid: "xudp-user".into(),
+        speed_limit: 0,
+        device_limit: 0,
+    }]);
+    let user = store.find_by_password("xudp-user").unwrap();
+    let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:4444".parse().unwrap()));
+    crate::tunnix::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"xudp-hello");
+        echo.send_to(b"xudp-world!", src).await.unwrap();
+    });
+
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let rules = crate::config::test_support::from_yaml(
+        "- mask: blocked.test\n  action: block\n- mask: 0.0.0.0/0\n  action: allow\n",
+    )
+    .unwrap();
+    let selector = Arc::new(
+        crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+            .unwrap(),
+    );
+
+    let (server_io, mut client_io) = tokio::io::duplex(16384);
+    let metered_server = crate::tunnix::meter::wrap_stream(Box::new(server_io), Some(&meter));
+    let xudp = XudpMessageStream::new(metered_server);
+    let router_task = tokio::spawn(run_udp_routing_with_meter(
+        ServerStream::Session(Box::new(xudp)),
+        selector,
+        resolver,
+        false,
+        Some(meter.clone()),
+    ));
+
+    // Send New frame (session 1 -> echo_addr) + KeepAlive frame + blocked New frame (session 2 -> blocked.test).
+    let mut frames = Vec::new();
+    let port_buf = echo_addr.port().to_be_bytes();
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&1u16.to_be_bytes());
+    meta.push(1); // New
+    meta.push(1); // Data
+    meta.push(2); // UDP
+    meta.extend_from_slice(&port_buf);
+    match echo_addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            meta.push(1);
+            meta.extend_from_slice(&v4.octets());
+        }
+        std::net::IpAddr::V6(v6) => {
+            meta.push(3);
+            meta.extend_from_slice(&v6.octets());
+        }
+    }
+    frames.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    frames.extend_from_slice(&meta);
+    frames.extend_from_slice(&(b"xudp-hello".len() as u16).to_be_bytes());
+    frames.extend_from_slice(b"xudp-hello");
+    // KeepAlive frame (status=3, option=0) -> 0 payload bytes!
+    let keepalive = [0u8, 0, 1, 3, 0];
+    frames.extend_from_slice(&(keepalive.len() as u16).to_be_bytes());
+    frames.extend_from_slice(&keepalive);
+    // Blocked session 2 New frame -> must NOT be billed!
+    let mut meta2 = Vec::new();
+    meta2.extend_from_slice(&2u16.to_be_bytes());
+    meta2.push(1); // New
+    meta2.push(1); // Data
+    meta2.push(2); // UDP
+    meta2.extend_from_slice(&80u16.to_be_bytes());
+    meta2.push(2); // Domain
+    meta2.push(12);
+    meta2.extend_from_slice(b"blocked.test");
+    frames.extend_from_slice(&(meta2.len() as u16).to_be_bytes());
+    frames.extend_from_slice(&meta2);
+    frames.extend_from_slice(&(b"blocked-data".len() as u16).to_be_bytes());
+    frames.extend_from_slice(b"blocked-data");
+
+    use tokio::io::AsyncWriteExt;
+    client_io.write_all(&frames).await.unwrap();
+    client_io.flush().await.unwrap();
+
+    // Read reply frame back via XUDP client side
+    let mut rbuf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), tokio::io::AsyncReadExt::read(&mut client_io, &mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rbuf[..n].windows(b"xudp-world!".len()).any(|w| w == b"xudp-world!"));
+    echo_task.await.unwrap();
+    drop(client_io);
+    let _ = router_task.await;
+
+    let traffic = store.take_traffic(0);
+    assert_eq!(traffic.len(), 1);
+    assert_eq!(
+        (traffic[0].up, traffic[0].down),
+        (b"xudp-hello".len() as u64, b"xudp-world!".len() as u64)
+    );
+}

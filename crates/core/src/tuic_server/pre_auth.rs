@@ -332,6 +332,7 @@ pub(super) async fn authenticate(
     uuid: &[u8],
     password: &str,
     settings: Settings,
+    zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
 ) -> io::Result<Pending> {
     let budget = Arc::new(Budget::new(Some(settings.bytes)));
     collect(
@@ -341,6 +342,7 @@ pub(super) async fn authenticate(
         settings,
         budget,
         Arc::new(Mutex::new(Readers::default())),
+        zero_rtt_accepted,
     )
     .await
 }
@@ -352,12 +354,9 @@ async fn collect(
     settings: Settings,
     budget: Arc<Budget>,
     readers: Arc<Mutex<Readers>>,
+    mut zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
 ) -> io::Result<Pending> {
     use subtle::ConstantTimeEq;
-    let mut token = [0; 32];
-    connection
-        .export_keying_material(&mut token, uuid, password.as_bytes())
-        .map_err(|e| io::Error::other(format!("Failed to export keying material: {e:?}")))?;
     let mut uni_reads: FuturesUnordered<UniReader> = FuturesUnordered::new();
     let mut bi_reads: FuturesUnordered<BiReader> = FuturesUnordered::new();
     let mut uni = Vec::new();
@@ -398,6 +397,12 @@ async fn collect(
         };
         match command {
             Some(UniCommand::Authenticate(credentials)) => {
+                if let Some(accepted) = zero_rtt_accepted.take() {
+                    let _ = accepted.await;
+                    if let Some(reason) = connection.close_reason() {
+                        return Err(io::Error::from(reason));
+                    }
+                }
                 if let Some(store) = crate::tunnix::lookup_store(password) {
                     // tunnix: multi-user; the token is keyed by each user's UUID and password.
                     let user = store.find_by_uuid_bytes(&credentials[..16]).ok_or_else(|| {
@@ -415,11 +420,19 @@ async fn collect(
                     }
                     let meter = crate::tunnix::meter::quic_meter(connection.stable_id());
                     crate::tunnix::meter::bind_user_to(meter.as_ref(), &store, &user)?;
-                } else if !bool::from(credentials[..16].ct_eq(uuid) & credentials[16..].ct_eq(&token)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "incorrect credentials",
-                    ));
+                } else {
+                    let mut token = [0; 32];
+                    connection
+                        .export_keying_material(&mut token, uuid, password.as_bytes())
+                        .map_err(|e| {
+                            io::Error::other(format!("Failed to export keying material: {e:?}"))
+                        })?;
+                    if !bool::from(credentials[..16].ct_eq(uuid) & credentials[16..].ct_eq(&token)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "incorrect credentials",
+                        ));
+                    }
                 }
                 authenticated.cancel();
                 connection.set_max_concurrent_uni_streams((settings.uni_streams as u32).into());
@@ -493,6 +506,7 @@ mod tests {
                 settings,
                 budget,
                 Arc::new(Mutex::new(Readers::default())),
+                None,
             )
             .await
         })
@@ -541,7 +555,9 @@ mod tests {
                 let task = tokio::spawn({
                     let readers = readers.clone();
                     let budget = budget.clone();
-                    async move { collect(&server, &UUID, PASSWORD, settings, budget, readers).await }
+                    async move {
+                        collect(&server, &UUID, PASSWORD, settings, budget, readers, None).await
+                    }
                 });
                 let mut streams = Vec::new();
                 for index in 0..count {

@@ -213,7 +213,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
         let mut aead_bytes = [0u8; 16];
         aead_bytes.copy_from_slice(&cert_hash);
 
-        let instruction_key = if let Some(multi) = &self.multi {
+        let (instruction_key, bound_user) = if let Some(multi) = &self.multi {
             // tunnix: try every user's auth-ID key, like Xray's AuthIDDecoderHolder.
             let (key, user) = multi.find(&cert_hash, &mut aead_bytes).ok_or_else(|| {
                 std::io::Error::new(
@@ -221,8 +221,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
                     "AEAD authentication failed: no matching user",
                 )
             })?;
-            crate::tunnix::bind_user(&multi.store, &user)?;
-            key
+            (key, Some((&multi.store, user)))
         } else {
             self.aead_decrypting_key
                 .decrypt(&mut aead_bytes, DecryptionContext::None)
@@ -241,11 +240,14 @@ impl TcpServerHandler for VmessTcpServerHandler {
                     "AEAD authentication failed: checksum mismatch",
                 ));
             }
-            self.instruction_key
+            (self.instruction_key, None)
         };
 
         let time_secs = u64::from_be_bytes(aead_bytes[0..8].try_into().unwrap());
         super::replay::admit(instruction_key, cert_hash, time_secs)?;
+        if let Some((store, user)) = bound_user {
+            crate::tunnix::bind_user(store, &user)?;
+        }
 
         let mut encrypted_payload_length = [0u8; 18];
         stream_reader
@@ -939,5 +941,96 @@ mod header_tests {
             unix_time_secs(SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1)).is_err()
         );
         assert_eq!(unix_time_secs(SystemTime::UNIX_EPOCH).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn replay_rejected_before_device_limit_admission() {
+        let placeholder = crate::uuid_util::generate_uuid();
+        let user_uuid = "11111111-1111-4111-8111-111111111111";
+        let store = crate::tunnix::UserStore::new("vmess-replay-order");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 42,
+            uuid: user_uuid.into(),
+            speed_limit: 0,
+            device_limit: 1,
+        }]);
+        let _reg = crate::tunnix::register_store(&placeholder, store.clone());
+
+        let mut user_id_bytes = parse_uuid(user_uuid).unwrap();
+        user_id_bytes.extend(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
+        let instruction_key: [u8; 16] = compute_md5(&user_id_bytes);
+        let derived_key = super::super::sha2::kdf(&instruction_key, &[b"AES Auth ID Encryption"]);
+        let unbound_key = UnboundCipherKey::new(&AES_128, &derived_key[0..16]).unwrap();
+        let aead_encrypting_key = CipherEncryptingKey::ecb(unbound_key).unwrap();
+
+        let now = unix_time_secs(SystemTime::now()).unwrap();
+        let mut auth_id = [0u8; 16];
+        auth_id[..8].copy_from_slice(&now.to_be_bytes());
+        let checksum = super::super::crc32::crc32c(&auth_id[..12]);
+        auth_id[12..].copy_from_slice(&checksum.to_be_bytes());
+        aead_encrypting_key
+            .less_safe_encrypt(&mut auth_id, EncryptionContext::None)
+            .unwrap();
+
+        let handler = VmessTcpServerHandler::new(
+            "none",
+            &placeholder,
+            false,
+            Arc::new(ClientProxySelector::new(vec![])),
+            Arc::new(crate::resolver::NativeResolver::new()),
+        )
+        .unwrap();
+
+        // First connection from IP1: admitted into device_limit=1, then fails EOF after auth_id.
+        let (s1, mut p1) = tokio::io::duplex(64);
+        p1.write_all(&auth_id).await.unwrap();
+        drop(p1);
+        let m1 = crate::tunnix::ConnMeter::new(Some("10.0.0.1:1001".parse().unwrap()));
+        let err1 = crate::tunnix::meter::scope(m1, handler.setup_server_stream(Box::new(s1)))
+            .await
+            .err()
+            .expect("missing payload length should fail");
+        assert_ne!(err1.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(store.take_online()[&42], vec!["10.0.0.1".to_string()]);
+
+        // Increase device_limit to 2 to verify replay NEVER calls admit() on IP2.
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 42,
+            uuid: user_uuid.into(),
+            speed_limit: 0,
+            device_limit: 2,
+        }]);
+        let (s2, mut p2) = tokio::io::duplex(64);
+        p2.write_all(&auth_id).await.unwrap();
+        drop(p2);
+        let m2 = crate::tunnix::ConnMeter::new(Some("10.0.0.2:1002".parse().unwrap()));
+        let err2 = crate::tunnix::meter::scope(m2, handler.setup_server_stream(Box::new(s2)))
+            .await
+            .err()
+            .expect("replayed auth_id must be rejected");
+        assert_eq!(err2.kind(), std::io::ErrorKind::PermissionDenied, "{err2}");
+        assert!(err2.to_string().contains("replay"), "{err2}");
+        assert!(store.take_online().is_empty(), "replay must not admit IP2");
+
+        // Also confirm with device_limit=1 that replay fails with replay error (not device limit).
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 42,
+            uuid: user_uuid.into(),
+            speed_limit: 0,
+            device_limit: 1,
+        }]);
+        let (s3, mut p3) = tokio::io::duplex(64);
+        p3.write_all(&auth_id).await.unwrap();
+        drop(p3);
+        let m3 = crate::tunnix::ConnMeter::new(Some("10.0.0.3:1003".parse().unwrap()));
+        let err3 = crate::tunnix::meter::scope(m3, handler.setup_server_stream(Box::new(s3)))
+            .await
+            .err()
+            .expect("replayed auth_id must be rejected before device_limit");
+        assert_eq!(err3.kind(), std::io::ErrorKind::PermissionDenied, "{err3}");
+        assert!(err3.to_string().contains("replay"), "{err3}");
+        assert!(store.take_online().is_empty());
+
+        crate::tunnix::unregister_store_if_same(&placeholder, &store);
     }
 }

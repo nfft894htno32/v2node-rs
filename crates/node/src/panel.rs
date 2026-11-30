@@ -232,10 +232,15 @@ impl PanelClient {
         if traffic.is_empty() {
             return Ok(());
         }
-        let body: HashMap<String, [u64; 2]> = traffic
-            .iter()
-            .map(|t| (t.uid.to_string(), [t.up, t.down]))
-            .collect();
+        let mut body: HashMap<String, [u64; 2]> = HashMap::with_capacity(traffic.len());
+        for t in traffic {
+            body.entry(t.uid.to_string())
+                .and_modify(|e| {
+                    e[0] = e[0].saturating_add(t.up);
+                    e[1] = e[1].saturating_add(t.down);
+                })
+                .or_insert([t.up, t.down]);
+        }
         let resp = self
             .request(reqwest::Method::POST, "/api/v1/server/UniProxy/push")
             .json(&body)
@@ -1441,5 +1446,42 @@ mod tests {
         .unwrap();
         assert_eq!(info.routes.len(), 1);
         assert_eq!(info.routes[0].matches, vec!["53", "8080", "6881-6889"]);
+    }
+
+    #[tokio::test]
+    async fn push_traffic_aggregates_duplicate_uids() {
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let seen_c = seen.clone();
+        let (base, task) = spawn_mock_panel(move |_method, path, _headers, body| {
+            let seen = seen_c.clone();
+            async move {
+                assert!(path.starts_with("/api/v1/server/UniProxy/push"));
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                *seen.lock().await = Some(parsed);
+                (200, vec![], br#"{"data":true}"#.to_vec())
+            }
+        })
+        .await;
+
+        let cfg = test_node_cfg(base);
+        let client = PanelClient::new(&cfg).unwrap();
+        client
+            .push_traffic(&[
+                shoes::tunnix::Traffic {
+                    uid: 42,
+                    up: 100,
+                    down: 200,
+                },
+                shoes::tunnix::Traffic {
+                    uid: 42,
+                    up: 50,
+                    down: 75,
+                },
+            ])
+            .await
+            .unwrap();
+        let body = seen.lock().await.clone().unwrap();
+        assert_eq!(body["42"], json!([150, 275]));
+        task.abort();
     }
 }

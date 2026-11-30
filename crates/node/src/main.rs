@@ -164,10 +164,12 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
             _ = ready => {}
             _ = tokio::signal::ctrl_c() => {
                 let _ = shutdown_tx.send(true);
+                await_controllers(tasks).await;
                 return Ok(());
             }
             _ = sigterm() => {
                 let _ = shutdown_tx.send(true);
+                await_controllers(tasks).await;
                 return Ok(());
             }
         }
@@ -180,13 +182,20 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
 
         // Core stopped (signal or fatal error): flush traffic before exiting.
         let _ = shutdown_tx.send(true);
-        for t in tasks {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), t).await;
-        }
+        await_controllers(tasks).await;
         served
     });
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
     result
+}
+
+async fn await_controllers(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        for t in tasks {
+            let _ = t.await;
+        }
+    })
+    .await;
 }
 
 async fn sigterm() {

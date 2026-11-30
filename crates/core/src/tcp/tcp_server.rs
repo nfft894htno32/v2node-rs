@@ -17,7 +17,7 @@ use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::quic_server::start_quic_servers;
 use crate::resolver::Resolver;
-use crate::routing::{ServerStream, run_udp_routing};
+use crate::routing::{ServerStream, run_udp_routing_with_meter};
 use crate::socket_util::{new_tcp_listener, set_tcp_keepalive};
 use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult};
 use crate::util::write_all;
@@ -310,9 +310,6 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             let meter = crate::tunnix::meter::current_bound();
             if let Some(meter) = &meter {
                 client_stream = crate::tunnix::meter::payload_stream(client_stream, meter);
-                if let Some(data) = &early_data {
-                    meter.count_down(data.len());
-                }
             }
 
             let flow = client_stream.flow().cloned();
@@ -324,7 +321,11 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                         write_all(&mut server_stream, &data).await?;
                     }
                     if let Some(data) = early_data {
+                        let len = data.len();
                         write_all(&mut server_stream, &data).await?;
+                        if let Some(meter) = &meter {
+                            meter.count_down(len);
+                        }
                     }
                     if flush_server {
                         server_stream.flush().await?;
@@ -395,7 +396,10 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                 }
             });
             let client_stream = match setup {
-                Ok(stream) => stream,
+                Ok(stream) => match crate::tunnix::meter::current_bound() {
+                    Some(meter) => crate::tunnix::meter::payload_message_stream(stream, &meter),
+                    None => stream,
+                },
                 Err(error) => {
                     crate::util::shutdown_message_stream(&mut server_stream).await;
                     return Err(error);
@@ -415,11 +419,12 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             proxy_selector,
         } => {
             // Per-destination routing: each packet is routed based on its destination
-            run_udp_routing(
+            run_udp_routing_with_meter(
                 ServerStream::Targeted(server_stream),
                 proxy_selector,
                 resolver,
                 need_initial_flush,
+                crate::tunnix::meter::current_bound(),
             )
             .await
         }
@@ -429,11 +434,12 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             proxy_selector,
         } => {
             // Per-destination routing: each session is routed based on its destination
-            run_udp_routing(
+            run_udp_routing_with_meter(
                 ServerStream::Session(server_stream),
                 proxy_selector,
                 resolver,
                 need_initial_flush,
+                crate::tunnix::meter::current_bound(),
             )
             .await
         }
@@ -763,3 +769,109 @@ async fn start_tcp_servers(
 
 #[cfg(test)]
 mod lifetime_tests;
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+    use crate::address::NetLocation;
+    use crate::client_proxy_selector::ClientProxySelector;
+    use crate::tcp::tcp_handler::TcpServerHandler;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn tcp_forward_sniff_does_not_double_count_prefix() {
+        #[derive(Debug)]
+        struct SniffMockHandler {
+            store: Arc<crate::tunnix::UserStore>,
+            selector: Arc<ClientProxySelector>,
+            target: NetLocation,
+        }
+        #[async_trait::async_trait]
+        impl TcpServerHandler for SniffMockHandler {
+            async fn setup_server_stream(
+                &self,
+                mut server_stream: Box<dyn AsyncStream>,
+            ) -> std::io::Result<TcpServerSetupResult> {
+                // Simulate reading 4-byte protocol auth/header before bind_user + 2-byte response
+                let mut hdr = [0u8; 4];
+                server_stream.read_exact(&mut hdr).await?;
+                let user = self.store.find_by_password("u1").unwrap();
+                crate::tunnix::bind_user(&self.store, &user)?;
+                Ok(TcpServerSetupResult::TcpForward {
+                    remote_location: self.target.clone(),
+                    stream: server_stream,
+                    need_initial_flush: false,
+                    proxy_selector: self.selector.clone(),
+                    connection_success_response: Some(vec![0x00, 0x00].into_boxed_slice()),
+                    connection_failure_response: None,
+                    initial_remote_data: None,
+                })
+            }
+        }
+
+        let store = crate::tunnix::UserStore::new("tcp-sniff-meter");
+        store.sync(&[crate::tunnix::UserSpec {
+            uid: 12,
+            uuid: "u1".into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut s, _) = echo.accept().await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            s.shutdown().await.unwrap();
+            buf
+        });
+
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let rules = crate::config::test_support::from_yaml(
+            "- mask: \"example.com\"\n  action: allow\n- mask: \"0.0.0.0/0\"\n  action: allow\n",
+        )
+        .unwrap();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+                .unwrap()
+                .with_sniff(true)
+                .with_route_only(true),
+        );
+        let handler: Arc<dyn TcpServerHandler> = Arc::new(SniffMockHandler {
+            store: store.clone(),
+            selector,
+            target: NetLocation::from_ip_addr(echo_addr.ip(), echo_addr.port()),
+        });
+
+        let (server_io, mut client_io) = tokio::io::duplex(8192);
+        let meter = crate::tunnix::ConnMeter::new(Some("127.0.0.1:5555".parse().unwrap()));
+        let metered = crate::tunnix::MeteredStream::new(Box::new(server_io) as Box<dyn AsyncStream>, meter.clone());
+        let srv = tokio::spawn(crate::tunnix::meter::scope(
+            meter,
+            process_stream(metered, handler, resolver),
+        ));
+
+        let http_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        client_io.write_all(b"AUTH").await.unwrap();
+        client_io.write_all(http_req).await.unwrap();
+        client_io.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        client_io.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(&resp[..2], &[0x00, 0x00]); // 2-byte protocol header MUST NOT be billed!
+        assert_eq!(&resp[2..], b"HTTP/1.1 200 OK\r\n\r\n");
+
+        let received = echo_task.await.unwrap();
+        assert_eq!(&received, http_req);
+        srv.await.unwrap().unwrap();
+
+        let traffic = store.take_traffic(0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(
+            (traffic[0].up, traffic[0].down),
+            (http_req.len() as u64, b"HTTP/1.1 200 OK\r\n\r\n".len() as u64)
+        );
+    }
+}

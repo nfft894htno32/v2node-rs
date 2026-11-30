@@ -12,7 +12,7 @@ use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
-use crate::routing::{ServerStream, run_udp_routing};
+use crate::routing::{ServerStream, run_udp_routing_with_meter};
 use crate::socks_handler::read_location_direct;
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream};
 use crate::vless::VlessMessageStream;
@@ -109,6 +109,7 @@ pub struct AnyTlsSession {
     /// Authenticated user name for logging
     user_name: String,
     peer: Option<std::net::SocketAddr>,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
 
     /// Initial data buffered during auth (to be prepended to first read)
     /// Uses std::sync::Mutex since it's only accessed once with no await points
@@ -162,6 +163,7 @@ impl AnyTlsSession {
             proxy_provider,
             udp_enabled,
             user_name,
+            meter: crate::tunnix::meter::current_bound(),
             initial_data: std::sync::Mutex::new(initial_data),
         })
     }
@@ -212,6 +214,7 @@ impl AnyTlsSession {
             udp_enabled: false,
             user_name: String::new(),
             peer: None,
+            meter: None,
             initial_data: std::sync::Mutex::new(None),
         })
     }
@@ -775,7 +778,12 @@ impl AnyTlsSession {
 
         match routed.setup {
             Some(client_result) => {
-                let mut client_stream = client_result.client_stream;
+                let mut client_stream = match &self.meter {
+                    Some(meter) => {
+                        crate::tunnix::meter::payload_stream(client_result.client_stream, meter)
+                    }
+                    None => client_result.client_stream,
+                };
                 let flow = client_stream.flow().cloned();
 
                 if !optimistic {
@@ -793,8 +801,9 @@ impl AnyTlsSession {
                         }
                     }
                 }
-                if let Some(data) = client_result.early_data
-                    && let Err(error) = crate::control::tracked_stream::during_flow(
+                if let Some(data) = client_result.early_data {
+                    let early_len = data.len();
+                    if let Err(error) = crate::control::tracked_stream::during_flow(
                         flow.as_deref(),
                         setup_timeout(async {
                             stream.write_all(&data).await?;
@@ -802,13 +811,17 @@ impl AnyTlsSession {
                         }),
                     )
                     .await
-                {
-                    drop(client_stream);
-                    stream.close_read();
-                    if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
-                        cancelled_fin(&mut stream).await;
+                    {
+                        drop(client_stream);
+                        stream.close_read();
+                        if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
+                            cancelled_fin(&mut stream).await;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                    if let Some(meter) = &self.meter {
+                        meter.count_down(early_len);
+                    }
                 }
                 if !routed.prefix.is_empty()
                     && let Err(error) = crate::control::tracked_stream::during_flow(
@@ -1013,7 +1026,10 @@ impl AnyTlsSession {
                 return Err(crate::control::tracked_stream::cancelled());
             }
         }
-        let mut client_stream = setup.stream;
+        let mut client_stream = match &self.meter {
+            Some(meter) => crate::tunnix::meter::payload_message_stream(setup.stream, meter),
+            None => setup.stream,
+        };
         let result = crate::control::tracked_stream::during_flow(
             flow.as_deref(),
             copy_bidirectional_message(&mut server_stream, &mut client_stream, false, false),
@@ -1072,11 +1088,12 @@ impl AnyTlsSession {
         let _ = self.send_synack(stream_id, None).await;
 
         // Run per-destination routing
-        let result = run_udp_routing(
+        let result = run_udp_routing_with_meter(
             ServerStream::Targeted(server_stream),
             self.proxy_provider.clone(),
             self.resolver.clone(),
             false, // no initial flush needed
+            self.meter.clone(),
         )
         .await;
 
