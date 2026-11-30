@@ -7,8 +7,8 @@ edition = "2024"
 rust-version = "1.99.1"
 
 [patch.crates-io]
-# Inherited from upstream shoes: REALITY patches on rustls and other pinned forks.
-rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
+# Inherited from upstream shoes + Milestone 3 server-side ECH support.
+rustls = { path = "vendor/rustls" }
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "5bd8a7ef060bac222502a449bb89b7bdcdb8ec09" }
 h3 = { git = "https://github.com/cfal/h3", rev = "90e3013710e35143d1969dc3421f5951fbe49966" }
 h3-quinn = { git = "https://github.com/cfal/h3", rev = "90e3013710e35143d1969dc3421f5951fbe49966" }

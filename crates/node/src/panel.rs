@@ -650,6 +650,50 @@ fn get_str_list(obj: &Map<String, Value>, keys: &[&str]) -> Vec<String> {
     }
 }
 
+fn get_padding_scheme(obj: &Map<String, Value>, keys: &[&str]) -> Vec<String> {
+    match get(obj, keys) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            if trimmed.starts_with('[')
+                && let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed)
+            {
+                return items
+                    .into_iter()
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect();
+            }
+            // AnyTLS rules frequently contain commas inside a single line (e.g. "2=400-500,c,500-1000"),
+            // so string schemes must split on newlines only, never commas.
+            trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn get_obj_map(obj: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
+    match get(obj, keys) {
+        Some(Value::Object(m)) => m.clone(),
+        Some(Value::String(s)) => {
+            serde_json::from_str::<Map<String, Value>>(s).unwrap_or_default()
+        }
+        _ => Map::new(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     Vless,
@@ -705,6 +749,11 @@ pub struct TlsInfo {
     pub mldsa65_seed: Option<String>,
     /// Allowed client clock skew in milliseconds; `None` or 0 disables the check (Xray default).
     pub max_time_diff: Option<u64>,
+    // ECH
+    pub ech: Option<String>,
+    pub ech_server_name: Option<String>,
+    pub ech_key: Option<String>,
+    pub ech_config: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -733,9 +782,12 @@ pub struct NodeInfo {
     pub zero_rtt_handshake: bool,
     pub up_mbps: u64,
     pub down_mbps: u64,
+    pub ignore_client_bandwidth: bool,
     pub obfs: Option<String>,
     pub obfs_password: Option<String>,
+    pub obfs_settings: Map<String, Value>,
     pub padding_scheme: Vec<String>,
+    pub trusted_x_forwarded_for: Vec<String>,
     pub push_interval: Duration,
     pub pull_interval: Duration,
     /// Bytes (panel value is KB); users below are not reported this round.
@@ -773,13 +825,8 @@ impl NodeInfo {
         let network = get_str(obj, &["network"])
             .unwrap_or_else(|| "tcp".into())
             .to_ascii_lowercase();
-        let network_settings = match get(obj, &["network_settings", "networkSettings"]) {
-            Some(Value::Object(m)) => m.clone(),
-            Some(Value::String(s)) => {
-                serde_json::from_str::<Map<String, Value>>(s).unwrap_or_default()
-            }
-            _ => Map::new(),
-        };
+        let network_settings = get_obj_map(obj, &["network_settings", "networkSettings"]);
+        let obfs_settings = get_obj_map(obj, &["obfs_settings", "obfsSettings"]);
 
         let empty = Map::new();
         let tls_obj = match get(obj, &["tls_settings", "tlsSettings"]) {
@@ -850,6 +897,16 @@ impl NodeInfo {
             xver: get_u64(tls_obj, &["xver"]).unwrap_or(0),
             mldsa65_seed: get_str(tls_obj, &["mldsa65Seed", "mldsa65_seed"]),
             max_time_diff: get_u64(tls_obj, &["max_time_diff", "maxTimeDiff"]),
+            ech: match get(tls_obj, &["ech"]) {
+                Some(Value::Bool(b)) => Some(if *b { "true" } else { "false" }.to_string()),
+                Some(Value::String(s)) if s.trim().is_empty() => Some("false".to_string()),
+                Some(Value::String(s)) => Some(s.trim().to_string()),
+                Some(Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            },
+            ech_server_name: get_str(tls_obj, &["ech_server_name", "echServerName"]),
+            ech_key: get_str(tls_obj, &["ech_key", "echKey"]),
+            ech_config: get_str(tls_obj, &["ech_config", "echConfig"]),
         };
 
         let decryption = match get_str(obj, &["decryption"]) {
@@ -860,10 +917,15 @@ impl NodeInfo {
                         Some(Value::Object(m)) => m,
                         _ => &empty,
                     };
+                    let default_ticket = if get_str(enc, &["rtt"]).as_deref() == Some("1rtt") {
+                        "0s"
+                    } else {
+                        "600s"
+                    };
                     let mut parts = vec![
                         "mlkem768x25519plus".to_string(),
                         get_str(enc, &["mode"]).unwrap_or_else(|| "native".into()),
-                        get_str(enc, &["ticket"]).unwrap_or_else(|| "600s".into()),
+                        get_str(enc, &["ticket"]).unwrap_or_else(|| default_ticket.into()),
                     ];
                     if let Some(p) = get_str(enc, &["server_padding"]) {
                         parts.push(p);
@@ -899,6 +961,13 @@ impl NodeInfo {
             _ => Vec::new(),
         };
 
+        let up_mbps = get_u64(obj, &["up_mbps"]).unwrap_or(0);
+        let down_mbps = get_u64(obj, &["down_mbps"]).unwrap_or(0);
+        let ignore_client_bandwidth = match get(obj, &["ignore_client_bandwidth"]) {
+            Some(_) => get_bool(obj, &["ignore_client_bandwidth"]) || (up_mbps == 0 && down_mbps == 0),
+            None => up_mbps == 0 && down_mbps == 0,
+        };
+
         Ok(Self {
             protocol,
             listen_ip,
@@ -913,11 +982,17 @@ impl NodeInfo {
             server_key: get_str(obj, &["server_key"]),
             congestion_control: get_str(obj, &["congestion_control"]),
             zero_rtt_handshake: get_bool(obj, &["zero_rtt_handshake"]),
-            up_mbps: get_u64(obj, &["up_mbps"]).unwrap_or(0),
-            down_mbps: get_u64(obj, &["down_mbps"]).unwrap_or(0),
+            up_mbps,
+            down_mbps,
+            ignore_client_bandwidth,
             obfs: get_str(obj, &["obfs"]),
             obfs_password: get_str(obj, &["obfs_password", "obfs-password"]),
-            padding_scheme: get_str_list(obj, &["padding_scheme"]),
+            obfs_settings,
+            padding_scheme: get_padding_scheme(obj, &["padding_scheme"]),
+            trusted_x_forwarded_for: get_str_list(
+                obj,
+                &["trusted_x_forwarded_for", "trustedXForwardedFor"],
+            ),
             push_interval: interval("push_interval"),
             pull_interval: interval("pull_interval"),
             // KB, as in v2node (`mintraffic * 1000`).
@@ -1264,5 +1339,80 @@ mod tests {
             assert!(client.push_status(&json!({"cpu": 1})).await.is_err());
         }
         task.abort();
+    }
+
+    #[test]
+    fn m3_panel_config_parity_fields() {
+        // 1. AnyTLS padding_scheme must NOT split on commas inside rules
+        let anytls = NodeInfo::parse(
+            &json!({
+                "protocol": "anytls",
+                "server_port": 443,
+                "tls": 1,
+                "padding_scheme": "stop=8\n0=30-30\n2=400-500,c,500-1000\n",
+                "tls_settings": {"server_name": "a.example.com"}
+            }),
+            PanelType::V2board,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            anytls.padding_scheme,
+            vec!["stop=8", "0=30-30", "2=400-500,c,500-1000"]
+        );
+
+        // 2. mlkem768x25519plus 1rtt ticket defaults to "0s", and ECH + XFF + Hy2 ignore_client_bandwidth parse cleanly
+        let vless = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 443,
+                "tls": 1,
+                "network": "xhttp",
+                "flow": "xtls-rprx-vision",
+                "encryption": "mlkem768x25519plus",
+                "encryption_settings": {"rtt": "1rtt", "private_key": "abc"},
+                "trusted_x_forwarded_for": ["10.0.0.1", "10.0.0.0/8"],
+                "tls_settings": {
+                    "server_name": "inner.example.com",
+                    "ech": "custom",
+                    "ech_server_name": "public.example.com",
+                    "ech_key": "KEYB64",
+                    "ech_config": "CFGB64"
+                }
+            }),
+            PanelType::V2board,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            vless.decryption.as_deref(),
+            Some("mlkem768x25519plus.native.0s.abc")
+        );
+        assert_eq!(
+            vless.trusted_x_forwarded_for,
+            vec!["10.0.0.1", "10.0.0.0/8"]
+        );
+        assert_eq!(vless.tls.ech.as_deref(), Some("custom"));
+        assert_eq!(vless.tls.ech_server_name.as_deref(), Some("public.example.com"));
+        assert_eq!(vless.tls.ech_key.as_deref(), Some("KEYB64"));
+        assert_eq!(vless.tls.ech_config.as_deref(), Some("CFGB64"));
+
+        // 3. Hysteria2 ignore_client_bandwidth & SS obfs_settings
+        let hy2 = NodeInfo::parse(
+            &json!({
+                "protocol": "hysteria2",
+                "server_port": 8443,
+                "up_mbps": "100",
+                "down_mbps": 0,
+                "ignore_client_bandwidth": true,
+                "tls_settings": {"server_name": "hy.example.com"}
+            }),
+            PanelType::V2board,
+            "",
+        )
+        .unwrap();
+        assert_eq!(hy2.up_mbps, 100);
+        assert_eq!(hy2.down_mbps, 0);
+        assert!(hy2.ignore_client_bandwidth);
     }
 }

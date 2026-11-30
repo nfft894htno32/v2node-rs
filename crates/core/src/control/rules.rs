@@ -159,6 +159,20 @@ impl Builder {
                 inbound,
                 &format!("{scope}/xhttp"),
             ),
+            ResolvedServerProxyConfig::TcpHttpObfs { protocol, .. } => self.project_target(
+                &mut NoneOrSome::None,
+                protocol,
+                inherited,
+                inbound,
+                &format!("{scope}/tcp_http_obfs"),
+            ),
+            ResolvedServerProxyConfig::Http2 { protocol, .. } => self.project_target(
+                &mut NoneOrSome::None,
+                protocol,
+                inherited,
+                inbound,
+                &format!("{scope}/http2"),
+            ),
             _ => {}
         }
     }
@@ -175,6 +189,8 @@ pub fn inbound_type(protocol: &ResolvedServerProxyConfig) -> &'static str {
         ResolvedServerProxyConfig::Anytls { .. } => "AnyTLS",
         ResolvedServerProxyConfig::Tls { .. } => "TLS",
         ResolvedServerProxyConfig::Websocket { .. } => "WebSocket",
+        ResolvedServerProxyConfig::TcpHttpObfs { .. } => "TCP-HTTP",
+        ResolvedServerProxyConfig::Http2 { .. } => "HTTP/2",
         ResolvedServerProxyConfig::Xhttp(_) => "XHTTP",
         _ => "Shoes",
     }

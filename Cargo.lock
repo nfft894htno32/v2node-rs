@@ -1958,7 +1958,6 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "git+https://github.com/cfal/rustls?rev=f1a23c187330386e9e7f14a21dbae368034dc430#f1a23c187330386e9e7f14a21dbae368034dc430"
 dependencies = [
  "aws-lc-rs",
  "log",

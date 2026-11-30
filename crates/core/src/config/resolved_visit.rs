@@ -54,6 +54,8 @@ fn protocol_rules(protocol: &ServerProxyConfig) -> Box<dyn Iterator<Item = &Rule
             );
         }
         ServerProxyConfig::Xhttp(config) => return protocol_rules(&config.protocol),
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => return protocol_rules(protocol),
         _ => {}
     }
     Box::new(
@@ -134,6 +136,8 @@ fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -
             }
         }
         ServerProxyConfig::Xhttp(config) => visit_protocol(&mut config.protocol, visitor)?,
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => visit_protocol(protocol, visitor)?,
         _ => {}
     }
     Ok(())

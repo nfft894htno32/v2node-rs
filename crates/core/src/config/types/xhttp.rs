@@ -31,6 +31,33 @@ pub enum XhttpVersion {
     H3,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum XpaddingMethod {
+    #[default]
+    RepeatX,
+    Tokenish,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum XpaddingPlacement {
+    #[default]
+    #[serde(alias = "query-in-header", alias = "query_in_header")]
+    QueryInHeader,
+    Header,
+    Cookie,
+    Query,
+}
+
+fn default_xpadding_key() -> String {
+    "x_padding".to_string()
+}
+
+fn default_xpadding_header() -> String {
+    "X-Padding".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum XhttpRange {
@@ -390,18 +417,40 @@ pub struct XhttpServerRecord<P> {
     pub mode: XhttpMode,
     #[serde(default)]
     pub http_version: XhttpVersion,
-    #[serde(default)]
+    #[serde(default, alias = "xPaddingBytes")]
     pub x_padding_bytes: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "xPaddingObfsMode")]
+    pub x_padding_obfs_mode: bool,
+    #[serde(default, alias = "xPaddingPlacement")]
+    pub x_padding_placement: XpaddingPlacement,
+    #[serde(default = "default_xpadding_key", alias = "xPaddingKey")]
+    pub x_padding_key: String,
+    #[serde(default = "default_xpadding_header", alias = "xPaddingHeader")]
+    pub x_padding_header: String,
+    #[serde(default, alias = "xPaddingMethod")]
+    pub x_padding_method: XpaddingMethod,
+    #[serde(default, alias = "scMaxEachPostBytes")]
     pub sc_max_each_post_bytes: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "scMaxBufferedPosts")]
     pub sc_max_buffered_posts: usize,
-    #[serde(default)]
+    #[serde(default, alias = "scMinPostsIntervalMs")]
+    pub sc_min_posts_interval_ms: XhttpRange,
+    #[serde(default, alias = "scStreamUpServerSecs")]
     pub sc_stream_up_server_secs: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "serverMaxHeaderBytes")]
     pub server_max_header_bytes: usize,
-    #[serde(default)]
+    #[serde(default, alias = "noSSEHeader")]
     pub no_sse_header: bool,
+    #[serde(default, alias = "noGRPCHeader")]
+    pub no_grpc_header: bool,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub xmux: serde_json::Value,
+    #[serde(default, alias = "downloadSettings")]
+    pub download_settings: Option<serde_json::Value>,
+    #[serde(default, alias = "trustedXForwardedFor")]
+    pub trusted_x_forwarded_for: Vec<String>,
     #[serde(default)]
     pub limits: XhttpLimits,
     pub protocol: Box<P>,
@@ -431,6 +480,13 @@ impl<P> XhttpServerRecord<P> {
         if self.x_padding_bytes.bounds((100, 1000), false)?.1 > MAX_PADDING_BYTES {
             return Err(invalid("XHTTP padding must not exceed 65536 bytes"));
         }
+        if self.x_padding_obfs_mode {
+            if self.x_padding_key.trim().is_empty() {
+                return Err(invalid("XHTTP x_padding_key must not be empty"));
+            }
+            http::HeaderName::try_from(self.x_padding_header.as_str()).map_err(io::Error::other)?;
+        }
+        self.sc_min_posts_interval_ms.bounds((30, 30), false)?;
         let (min, max) = self
             .sc_max_each_post_bytes
             .bounds((1_000_000, 1_000_000), false)?;
@@ -552,6 +608,10 @@ pub(crate) fn contains_resolved_server(
         crate::config::ResolvedServerProxyConfig::Websocket { targets } => targets
             .iter()
             .any(|t| contains_resolved_server(&t.protocol)),
+        crate::config::ResolvedServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | crate::config::ResolvedServerProxyConfig::Http2 { protocol, .. } => {
+            contains_resolved_server(protocol)
+        }
         _ => false,
     }
 }
@@ -580,6 +640,8 @@ pub(crate) fn contains_server(protocol: &ServerProxyConfig) -> bool {
         ServerProxyConfig::Websocket { targets } => {
             targets.iter().any(|t| contains_server(&t.protocol))
         }
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => contains_server(protocol),
         _ => false,
     }
 }
@@ -637,6 +699,10 @@ pub(crate) fn validate_server_transport(
             for target in targets.iter() {
                 validate_server_transport(&target.protocol, transport)?;
             }
+        }
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => {
+            validate_server_transport(protocol, transport)?;
         }
         _ => {}
     }

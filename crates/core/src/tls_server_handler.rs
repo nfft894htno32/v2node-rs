@@ -103,9 +103,34 @@ impl TcpServerHandler for TlsServerHandler {
     ) -> std::io::Result<TcpServerSetupResult> {
         let parsed_client_hello = read_client_hello(&mut server_stream).await?;
 
+        let ech_inner_sni = self
+            .sni_targets
+            .values()
+            .chain(self.default_target.iter())
+            .find_map(|t| match t {
+                TlsServerTarget::Tls { server_config, .. }
+                    if !server_config.ech_configs.is_empty() =>
+                {
+                    rustls::server::peek_inner_sni(
+                        &parsed_client_hello.client_hello_record,
+                        &server_config.ech_configs,
+                    )
+                }
+                _ => None,
+            });
+
         let name = parsed_client_hello.requested_server_name.as_deref();
-        let mut target = name
-            .and_then(|name| self.sni_targets.get(name))
+        let mut target = ech_inner_sni
+            .as_deref()
+            .and_then(|inner| {
+                self.sni_targets.get(inner).or_else(|| {
+                    self.sni_targets
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(inner))
+                        .map(|(_, v)| v)
+                })
+            })
+            .or_else(|| name.and_then(|name| self.sni_targets.get(name)))
             .or(self.default_target.as_ref());
         // Case-insensitive ACME lookup must not change REALITY/ShadowTLS routing.
         if parsed_client_hello.acme_alpn
@@ -123,12 +148,92 @@ impl TcpServerHandler for TlsServerHandler {
                 .values()
                 .find(|t| matches!(t, TlsServerTarget::Reality(_)))
         });
-        let target = target.ok_or_else(|| match name {
-            Some(name) => {
-                std::io::Error::other(format!("No default target for unknown SNI: {name}"))
+        let Some(target) = target else {
+            // When reject_unknown_sni is enabled and ECH uses an outer public_name not listed
+            // in server_names, drive the outer TLS 1.3 server flight if the ClientHello offers
+            // ECH (and failed decryption) targeting one of our configured ECH public_name values
+            // so the client receives EncryptedExtensions retry_configs without exposing any
+            // inner proxy protocol.
+            if !parsed_client_hello.acme_alpn
+                && ech_inner_sni.is_none()
+                && rustls::server::has_ech_outer_extension(&parsed_client_hello.client_hello_record)
+                && let Some(outer_sni) = name
+            {
+                let ech_rejection_config = self.sni_targets.values().find_map(|t| match t {
+                    TlsServerTarget::Tls {
+                        certificate_source,
+                        server_config,
+                        ..
+                    } => {
+                        let cfg = match certificate_source {
+                            Some(source) => source.snapshot(server_config),
+                            None => server_config.clone(),
+                        };
+                        if cfg
+                            .ech_configs
+                            .iter()
+                            .any(|ech| ech.public_name().eq_ignore_ascii_case(outer_sni))
+                        {
+                            Some(cfg)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                });
+                if let Some(config) = ech_rejection_config {
+                    let ParsedClientHello {
+                        client_hello_frame,
+                        client_reader,
+                        ..
+                    } = parsed_client_hello;
+                    let mut server_conn =
+                        rustls::ServerConnection::new(config).map_err(|e| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("Failed to create ECH rejection server connection: {e}"),
+                            )
+                        })?;
+                    if let Some(size) = self.tls_buffer_size {
+                        server_conn.set_buffer_limit(Some(size));
+                    }
+                    feed_rustls_server_connection(&mut server_conn, &client_hello_frame)?;
+                    server_conn.process_new_packets().map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("Failed to process ECH outer ClientHello: {e}"),
+                        )
+                    })?;
+                    let connection = TlsConnection::new(server_conn);
+                    if let Ok(Ok(mut tls_stream)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        CryptoTlsStream::handshake(
+                            server_stream,
+                            connection,
+                            TlsReadMode::Stream,
+                            client_reader.unparsed_data(),
+                        ),
+                    )
+                    .await
+                    {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            tokio::io::AsyncWriteExt::shutdown(&mut tls_stream),
+                        )
+                        .await;
+                    }
+                    return Err(std::io::Error::other(format!(
+                        "ECH rejected for outer SNI: {outer_sni}"
+                    )));
+                }
             }
-            None => std::io::Error::other("No default target for unspecified SNI"),
-        })?;
+            return Err(match ech_inner_sni.as_deref().or(name) {
+                Some(name) => {
+                    std::io::Error::other(format!("No default target for unknown SNI: {name}"))
+                }
+                None => std::io::Error::other("No default target for unspecified SNI"),
+            });
+        };
 
         match target {
             TlsServerTarget::Tls {
@@ -328,6 +433,7 @@ mod tests {
                     private_key: [1; 32],
                     short_ids: vec![[0; 8]],
                     dest: dest.clone(),
+                    xver: 0,
                     max_time_diff: None,
                     min_client_version: None,
                     max_client_version: None,

@@ -315,6 +315,7 @@ async fn incompatible_hellos_and_small_targets_forward_unchanged() {
             short_ids: sc.short_ids,
             dest: dest.clone(),
             max_time_diff: None,
+            xver: 0,
             min_client_version: None,
             max_client_version: None,
             cipher_suites: sc.cipher_suites,
@@ -459,6 +460,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
         private_key,
         short_ids: vec![[0; 8]],
         dest: dest.clone(),
+        xver: 0,
         max_time_diff: None,
         min_client_version: None,
         max_client_version: None,
@@ -538,6 +540,7 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
         private_key: sc.private_key,
         short_ids: sc.short_ids,
         dest,
+        xver: 0,
         max_time_diff: None,
         min_client_version: None,
         max_client_version: None,
@@ -767,5 +770,83 @@ async fn fallback_cleanup_is_bounded_after_copy_and_early_errors() {
             .expect("fallback cleanup retained the streams indefinitely");
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(seconds));
         assert_eq!(Arc::strong_count(&marker), 1);
+    }
+}
+
+#[tokio::test]
+async fn reality_xver_forwards_proxy_protocol_v1_and_v2_to_dest() {
+    use crate::client_proxy_chain::InitialHopEntry;
+    use crate::port_forward_handler::PortForwardServerHandler;
+    use crate::reality::CipherSuite;
+    use crate::reality::tests::reality_fixtures::configs;
+    use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+
+    let (cc, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
+    let mut client = cc.create_connection().unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+
+    for xver in [1u64, 2u64] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = listener.local_addr().unwrap();
+        let dest = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let target = RealityServerTarget {
+            mldsa65_key: None,
+            private_key: sc.private_key,
+            short_ids: sc.short_ids.clone(),
+            dest: dest.clone(),
+            xver: xver as u8,
+            max_time_diff: None,
+            min_client_version: None,
+            max_client_version: None,
+            cipher_suites: sc.cipher_suites.clone(),
+            effective_selector: selector.clone(),
+            inner_protocol: InnerProtocol::Normal(Box::new(PortForwardServerHandler::new(
+                vec![dest],
+                selector,
+            ))),
+            dest_client_chain: ClientProxyChain::new(
+                vec![InitialHopEntry::Direct(Arc::new(
+                    SocketConnectorImpl::from_config(
+                        &crate::config::ResolvedClientConfig::default(),
+                        None,
+                    )
+                    .unwrap(),
+                ))],
+                Vec::new(),
+            ),
+        };
+
+        let peer_ip: std::net::SocketAddr = "203.0.113.10:42424".parse().unwrap();
+        let (srv_io, mut cli_io) = tokio::io::duplex(4096);
+        cli_io.write_all(&hello).await.unwrap();
+        let mut srv_boxed: Box<dyn AsyncStream> = Box::new(
+            crate::tunnix::xff::PeerOverrideStream::new(Box::new(srv_io), Some(peer_ip)),
+        );
+        let parsed = crate::shadow_tls::read_client_hello(&mut srv_boxed)
+            .await
+            .unwrap();
+
+        let dest_fut = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (decoded_peer, mut unwrapped) =
+                crate::tcp::proxy_protocol::accept_proxy_protocol(Box::new(socket))
+                    .await
+                    .unwrap();
+            assert_eq!(decoded_peer, Some(peer_ip));
+            let mut got_hello = vec![0u8; hello.len()];
+            unwrapped.read_exact(&mut got_hello).await.unwrap();
+            assert_eq!(got_hello, hello);
+        };
+        let setup_fut = setup_reality_server_stream(srv_boxed, &target, parsed, &resolver);
+        let (setup_res, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(setup_fut, dest_fut)
+        })
+        .await
+        .unwrap();
+        // Dest accepted the PROXY header + ClientHello and closed cleanly; handler falls back cleanly
+        assert!(setup_res.is_ok());
     }
 }

@@ -58,11 +58,16 @@ impl Transport {
 pub struct TcpConfig {
     #[serde(default = "default_true")]
     pub no_delay: bool,
+    #[serde(default, skip_serializing_if = "super::common::is_false")]
+    pub accept_proxy_protocol: bool,
 }
 
 impl Default for TcpConfig {
     fn default() -> Self {
-        TcpConfig { no_delay: true }
+        TcpConfig {
+            no_delay: true,
+            accept_proxy_protocol: false,
+        }
     }
 }
 
@@ -87,6 +92,10 @@ pub struct ServerQuicConfig {
     pub client_ca_certs: NoneOrSome<String>,
     #[serde(alias = "client_fingerprint", default)]
     pub client_fingerprints: NoneOrSome<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_config: Option<String>,
     // num_endpoints of 0 will use the number of threads as the default value.
     #[serde(default)]
     pub num_endpoints: usize,

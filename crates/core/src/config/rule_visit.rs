@@ -55,6 +55,10 @@ fn protocol(
             }
         }
         ServerProxyConfig::Xhttp(config) => self::protocol(&mut config.protocol, visitor, group)?,
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => {
+            self::protocol(protocol, visitor, group)?
+        }
         _ => {}
     }
     Ok(())

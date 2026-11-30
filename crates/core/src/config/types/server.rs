@@ -1,6 +1,6 @@
 //! Server configuration types.
 
-use std::{collections::HashMap, net::SocketAddr};
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -334,6 +334,10 @@ pub struct RealityServerRecord<P, R, H> {
     /// Fallback destination (e.g., "example.com:443")
     pub dest: NetLocation,
 
+    /// PROXY protocol version sent when forwarding to dest (0, 1, or 2)
+    #[serde(default)]
+    pub xver: u8,
+
     /// Maximum timestamp difference in milliseconds (optional)
     #[serde(default = "default_reality_time_diff")]
     pub max_time_diff: Option<u64>,
@@ -423,6 +427,11 @@ pub struct TlsServerRecord<P, R> {
     #[serde(default)]
     pub vision: bool,
     pub protocol: P,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_config: Option<String>,
 
     #[serde(alias = "override_rule", default)]
     pub override_rules: NoneOrSome<R>,
@@ -657,8 +666,12 @@ impl serde::ser::Serialize for ShadowTlsServerHandshakeConfig {
 pub struct WebsocketServerRecord<P, R> {
     #[serde(default)]
     pub matching_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matching_host: Option<String>,
     #[serde(default)]
     pub matching_headers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_x_forwarded_for: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::websocket::is_zero")]
     pub max_early_data: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -825,6 +838,28 @@ pub enum ServerProxyConfig {
         #[serde(alias = "target")]
         targets: Box<OneOrSome<WebsocketServerConfig>>,
     },
+    #[serde(alias = "tcp_http_obfs")]
+    TcpHttpObfs {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        response_headers: BTreeMap<String, String>,
+        protocol: Box<ServerProxyConfig>,
+    },
+    #[serde(alias = "h2")]
+    Http2 {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        hosts: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trusted_x_forwarded_for: Vec<String>,
+        protocol: Box<ServerProxyConfig>,
+    },
     #[serde(alias = "forward")]
     PortForward {
         #[serde(alias = "target")]
@@ -834,6 +869,12 @@ pub enum ServerProxyConfig {
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
+        #[serde(default, skip_serializing_if = "super::common::is_zero_u64")]
+        up_mbps: u64,
+        #[serde(default, skip_serializing_if = "super::common::is_zero_u64")]
+        down_mbps: u64,
+        #[serde(default = "default_true", skip_serializing_if = "super::common::is_true")]
+        ignore_client_bandwidth: bool,
     },
     #[serde(alias = "tuic")]
     TuicV5 {
@@ -844,6 +885,8 @@ pub enum ServerProxyConfig {
         /// See: https://blog.cloudflare.com/even-faster-connection-establishment-with-quic-0-rtt-resumption/
         #[serde(default)]
         zero_rtt_handshake: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        congestion_control: Option<String>,
     },
     /// Mixed HTTP+SOCKS5 server (auto-detects protocol from first byte)
     /// Similar to mihomo's mixed-port feature.
@@ -915,6 +958,8 @@ impl std::fmt::Display for ServerProxyConfig {
             }
             Self::Vmess { .. } => write!(f, "Vmess"),
             Self::Websocket { .. } => write!(f, "Websocket"),
+            Self::TcpHttpObfs { .. } => write!(f, "TcpHttpObfs"),
+            Self::Http2 { .. } => write!(f, "Http2"),
             Self::Xhttp(..) => write!(f, "XHTTP"),
             Self::PortForward { .. } => write!(f, "Portforward"),
             Self::Hysteria2 { .. } => write!(f, "Hysteria2"),
@@ -992,17 +1037,38 @@ pub enum ResolvedServerProxyConfig {
     Websocket {
         targets: Box<OneOrSome<crate::config::resolved::ResolvedWebsocketServerConfig>>,
     },
+    TcpHttpObfs {
+        paths: Vec<String>,
+        host: Option<String>,
+        response_headers: BTreeMap<String, String>,
+        protocol: Box<ResolvedServerProxyConfig>,
+    },
+    Http2 {
+        path: String,
+        hosts: Vec<String>,
+        headers: BTreeMap<String, String>,
+        trusted_x_forwarded_for: Vec<String>,
+        protocol: Box<ResolvedServerProxyConfig>,
+    },
     PortForward {
         targets: OneOrSome<NetLocation>,
     },
     Hysteria2 {
         password: String,
         udp_enabled: bool,
+        #[serde(default, skip_serializing_if = "super::common::is_zero_u64")]
+        up_mbps: u64,
+        #[serde(default, skip_serializing_if = "super::common::is_zero_u64")]
+        down_mbps: u64,
+        #[serde(default = "default_true", skip_serializing_if = "super::common::is_true")]
+        ignore_client_bandwidth: bool,
     },
     TuicV5 {
         uuid: String,
         password: String,
         zero_rtt_handshake: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        congestion_control: Option<String>,
     },
     Mixed {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1058,6 +1124,8 @@ impl std::fmt::Display for ResolvedServerProxyConfig {
             }
             Self::Vmess { .. } => write!(f, "Vmess"),
             Self::Websocket { .. } => write!(f, "Websocket"),
+            Self::TcpHttpObfs { .. } => write!(f, "TcpHttpObfs"),
+            Self::Http2 { .. } => write!(f, "Http2"),
             Self::Xhttp(..) => write!(f, "XHTTP"),
             Self::PortForward { .. } => write!(f, "Portforward"),
             Self::Hysteria2 { .. } => write!(f, "Hysteria2"),

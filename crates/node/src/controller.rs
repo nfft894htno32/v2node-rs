@@ -380,7 +380,7 @@ impl NodeController {
         }
         self.salamander = next_salamander.clone();
 
-        let extra = crate::builder::extra_store_keys(&info);
+        let extra = crate::builder::extra_store_keys(&info, &self.placeholder);
         let mut prev_registry: Vec<(String, Option<Arc<UserStore>>)> =
             Vec::with_capacity(extra.len());
         for key in &extra {

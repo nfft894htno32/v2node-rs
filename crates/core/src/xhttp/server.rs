@@ -24,7 +24,7 @@ use super::{
 use crate::{
     async_stream::AsyncStream,
     client_proxy_selector::ClientProxySelector,
-    config::xhttp::{ResolvedXhttpServerConfig, XhttpVersion},
+    config::xhttp::{ResolvedXhttpServerConfig, XhttpVersion, XpaddingPlacement},
     resolver::Resolver,
     resources::{Budget, BudgetPermit},
     tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult},
@@ -614,8 +614,52 @@ impl State {
         let mut response = Response::builder()
             .header("cache-control", "no-store")
             .header("x-accel-buffering", "no")
-            .header("access-control-allow-origin", "*")
-            .header(
+            .header("access-control-allow-origin", "*");
+        let custom_padding_header = self.config.x_padding_header.to_ascii_lowercase();
+        for (k, v) in &self.config.headers {
+            let lower = k.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "host"
+                    | "referer"
+                    | "connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
+                    | "content-type"
+                    | "set-cookie"
+                    | "x-padding"
+                    | "cache-control"
+                    | "x-accel-buffering"
+                    | "access-control-allow-origin"
+            ) && lower != custom_padding_header
+                && let (Ok(name), Ok(val)) = (
+                    http::HeaderName::from_bytes(k.as_bytes()),
+                    http::HeaderValue::from_str(v),
+                )
+            {
+                response = response.header(name, val);
+            }
+        }
+        if self.config.x_padding_obfs_mode {
+            let pad = wire::generate_padding(&self.config);
+            match self.config.x_padding_placement {
+                XpaddingPlacement::Header => {
+                    response = response.header(self.config.x_padding_header.as_str(), pad);
+                }
+                XpaddingPlacement::QueryInHeader => {
+                    let val = format!("/?{}={}", self.config.x_padding_key, pad);
+                    response = response.header(self.config.x_padding_header.as_str(), val);
+                }
+                XpaddingPlacement::Cookie => {
+                    let cookie = format!("{}={}; Path=/", self.config.x_padding_key, pad);
+                    response = response.header(http::header::SET_COOKIE, cookie);
+                }
+                XpaddingPlacement::Query => {}
+            }
+        } else {
+            response = response.header(
                 "x-padding",
                 "X".repeat(wire::sample(
                     self.config
@@ -624,6 +668,7 @@ impl State {
                         .unwrap(),
                 ) as usize),
             );
+        }
         if downstream && !self.config.no_sse_header {
             response = response.header("content-type", "text/event-stream");
         }
@@ -668,15 +713,20 @@ impl State {
             log::debug!("XHTTP request rejected: headers do not match");
             return Err(StatusCode::NOT_FOUND.into());
         }
-        match wire::classify(&self.config, &self.path, request)? {
+        let (kind, obfs_padding_accepted) =
+            wire::classify_with_obfs(&self.config, &self.path, request)?;
+        let peer = crate::tunnix::xff::apply_trusted_x_forwarded_for(
+            request.headers(),
+            &self.config.trusted_x_forwarded_for,
+            request.extensions().get().copied(),
+        );
+        match kind {
             Kind::Options => Ok((Body::Empty, false)),
-            Kind::One => self
-                .stream_one(body, request.extensions().get().copied())
+            Kind::One => self.stream_one(body, peer).map_err(Into::into),
+            Kind::Download(id) => self.download(id, peer).map_err(Into::into),
+            Kind::Upload(id) => self
+                .stream_upload(request, body, id, obfs_padding_accepted)
                 .map_err(Into::into),
-            Kind::Download(id) => self
-                .download(id, request.extensions().get().copied())
-                .map_err(Into::into),
-            Kind::Upload(id) => self.stream_upload(request, body, id).map_err(Into::into),
             Kind::Packet(id, sequence) => self.packet(request, body, id, sequence).await,
         }
     }
@@ -754,14 +804,16 @@ impl State {
         request: &Request<()>,
         mut body: Reader,
         id: String,
+        obfs_padding_accepted: bool,
     ) -> Result<(Body, bool), StatusCode> {
         let session = self.session(&id)?;
         let mut writer = session.claim_stream_upload()?;
         let (mut padding_writer, padding_reader) = pipe(session.memory.clone());
-        let interval = if request
-            .headers()
-            .get("referer")
-            .is_some_and(|v| !v.is_empty())
+        let interval = if obfs_padding_accepted
+            || request
+                .headers()
+                .get("referer")
+                .is_some_and(|v| !v.is_empty())
         {
             self.config
                 .sc_stream_up_server_secs
@@ -1318,5 +1370,83 @@ impl State {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod m3_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct DummyHandler;
+
+    #[async_trait::async_trait]
+    impl TcpServerHandler for DummyHandler {
+        async fn setup_server_stream(
+            &self,
+            _stream: Box<dyn AsyncStream>,
+        ) -> std::io::Result<crate::tcp::tcp_handler::TcpServerSetupResult> {
+            Ok(crate::tcp::tcp_handler::TcpServerSetupResult::Session(Box::pin(async {})))
+        }
+    }
+
+    #[tokio::test]
+    async fn xhttp_obfs_mode_no_sse_header_and_stream_up_seconds_without_referer() {
+        let mut cfg: ResolvedXhttpServerConfig = crate::config::test_support::from_json(
+            serde_json::json!({
+                "path": "/xh",
+                "x_padding_obfs_mode": true,
+                "x_padding_placement": "cookie",
+                "x_padding_key": "xp",
+                "x_padding_method": "tokenish",
+                "x_padding_bytes": "40-80",
+                "no_sse_header": true,
+                "sc_stream_up_server_secs": "10-20",
+                "trusted_x_forwarded_for": ["127.0.0.1"],
+                "headers": {
+                    "X-Custom-Banner": "hello",
+                    "Host": "forged.example",
+                    "Content-Length": "999",
+                    "Set-Cookie": "forged=1"
+                },
+                "protocol": {"type": "socks"}
+            }),
+        )
+        .unwrap();
+        cfg.no_sse_header = true;
+        let path = wire::Path::new(&cfg.path).unwrap();
+        let pad = wire::generate_padding(&cfg);
+        let req = Request::builder()
+            .method("GET")
+            .uri("/xh/sess1")
+            .header("cookie", format!("xp={pad}"))
+            .header("x-forwarded-for", "203.0.113.50")
+            .body(())
+            .unwrap();
+        let (kind, obfs_accepted) = wire::classify_with_obfs(&cfg, &path, &req).unwrap();
+        assert_eq!(kind, wire::Kind::Download("sess1".into()));
+        assert!(obfs_accepted);
+
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let state = Arc::new(State {
+            path,
+            inner: Arc::new(DummyHandler),
+            resolver,
+            memory: Arc::new(Budget::new(cfg.limits.max_buffered_bytes)),
+            admission: Arc::new(Budget::new(cfg.limits.max_sessions)),
+            pending: Arc::new(Budget::new(cfg.limits.max_pending_sessions)),
+            requests: Arc::new(Budget::new(cfg.limits.max_requests)),
+            sessions: parking_lot::Mutex::new(HashMap::new()),
+            tasks: Tasks::new(),
+            config: cfg,
+        });
+
+        let resp = state.success_response(Body::Empty, true);
+        assert!(resp.headers().get("content-type").is_none(), "no_sse_header must omit text/event-stream");
+        assert_eq!(resp.headers()["x-custom-banner"], "hello");
+        assert!(resp.headers().get("host").is_none());
+        assert!(resp.headers().get("content-length").is_none());
+        let set_cookie = resp.headers()[http::header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.starts_with("xp="));
     }
 }

@@ -1,4 +1,5 @@
 pub(crate) mod client;
+pub(crate) mod inbound;
 pub(crate) mod server;
 pub(crate) mod stream;
 pub(crate) mod transport;

@@ -286,6 +286,7 @@ impl<S: AsyncStream> AsyncStream for WithPeer<S> {
 pub struct GrpcServerHandler {
     /// Service name (`Tun` path is `/<name>/Tun`), or a custom path starting with `/`.
     service: String,
+    trusted_x_forwarded_for: Vec<String>,
     inner: Arc<dyn TcpServerHandler>,
     resolver: Arc<dyn Resolver>,
 }
@@ -296,8 +297,18 @@ impl GrpcServerHandler {
         inner: Arc<dyn TcpServerHandler>,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
+        Self::with_trusted_xff(service, Vec::new(), inner, resolver)
+    }
+
+    pub fn with_trusted_xff(
+        service: Option<String>,
+        trusted_x_forwarded_for: Vec<String>,
+        inner: Arc<dyn TcpServerHandler>,
+        resolver: Arc<dyn Resolver>,
+    ) -> Self {
         Self {
             service: service.unwrap_or_default().trim().to_string(),
+            trusted_x_forwarded_for,
             inner,
             resolver,
         }
@@ -364,15 +375,20 @@ impl GrpcServerHandler {
                 Ok(send) => send,
                 Err(_) => continue,
             };
+            let effective_peer = super::xff::apply_trusted_x_forwarded_for(
+                request.headers(),
+                &self.trusted_x_forwarded_for,
+                peer,
+            );
             let body = request.into_body();
             let this = self.clone();
             tasks.spawn(async move {
                 let raw = WithPeer {
                     inner: crate::http2::stream::H2MultiStream::new(send, body),
-                    peer,
+                    peer: effective_peer,
                 };
                 let gun = GunStream::new(raw);
-                let meter = super::ConnMeter::new(peer);
+                let meter = super::ConnMeter::new(effective_peer);
                 let stream = super::MeteredStream::new(gun, meter.clone());
                 let result = super::meter::scope(
                     meter,
@@ -401,6 +417,7 @@ impl TcpServerHandler for GrpcServerHandler {
     ) -> io::Result<TcpServerSetupResult> {
         let this = Arc::new(Self {
             service: self.service.clone(),
+            trusted_x_forwarded_for: self.trusted_x_forwarded_for.clone(),
             inner: self.inner.clone(),
             resolver: self.resolver.clone(),
         });
@@ -448,6 +465,7 @@ mod tests {
             service: s.into(),
             inner: Arc::new(crate::tunnix::grpc::tests::Noop),
             resolver: Arc::new(crate::resolver::NativeResolver::new()),
+            trusted_x_forwarded_for: Vec::new(),
         };
         assert!(h("svc").path_matches("/svc/Tun"));
         assert!(h("svc").path_matches("/svc/TunMulti"));

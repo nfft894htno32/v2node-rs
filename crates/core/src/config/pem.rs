@@ -394,6 +394,10 @@ fn gather_pem_file_paths_from_server_proxy(
         ServerProxyConfig::Xhttp(config) => {
             gather_pem_file_paths_from_server_proxy(&mut config.protocol, visitor)?;
         }
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => {
+            gather_pem_file_paths_from_server_proxy(protocol, visitor)?;
+        }
         _ => {}
     }
     Ok(())

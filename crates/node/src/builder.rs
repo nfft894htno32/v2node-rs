@@ -59,11 +59,13 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
     let server = match info.protocol {
         Protocol::Hysteria2 | Protocol::Tuic => {
             let (cert, key) = certificate(info, ctx)?;
+            let mut quic_settings = json!({"cert": cert, "key": key, "alpn_protocols": ["h3"]});
+            attach_ech_settings(&mut quic_settings, info);
             json!({
                 "name": ctx.tag,
                 "address": address,
                 "transport": "quic",
-                "quic_settings": {"cert": cert, "key": key, "alpn_protocols": ["h3"]},
+                "quic_settings": quic_settings,
                 "protocol": inner,
                 "rules": rules,
             })
@@ -75,12 +77,13 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
                 Security::Reality => reality(info, transported, vision)?,
                 Security::Tls => {
                     let (cert, key) = certificate(info, ctx)?;
-                    let target = json!({
+                    let mut target = json!({
                         "cert": cert,
                         "key": key,
-                        "vision": vision && info.network == "tcp",
+                        "vision": vision && info.network == "tcp" && info.decryption.is_none(),
                         "protocol": transported,
                     });
+                    attach_ech_settings(&mut target, info);
                     if info.tls.reject_unknown_sni && !info.tls.server_names.is_empty() {
                         let targets: serde_json::Map<String, Value> = info
                             .tls
@@ -94,24 +97,51 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
                     }
                 }
             };
-            json!({
+            let mut entry = json!({
                 "name": ctx.tag,
                 "address": address,
                 "transport": "tcp",
                 "protocol": protocol,
                 "rules": rules,
-            })
+            });
+            if setting_bool(&info.network_settings, &["acceptProxyProtocol", "accept_proxy_protocol"]) {
+                entry["tcp_settings"] = json!({"accept_proxy_protocol": true});
+            }
+            entry
         }
     };
     let mut servers = vec![server];
-    // Shadowsocks clients send UDP natively on the same port.
-    if info.protocol == Protocol::Shadowsocks {
+    // Shadowsocks clients send UDP natively on the same port unless HTTP obfs is active.
+    if info.protocol == Protocol::Shadowsocks && ss_http_obfs(info).is_none() {
         let mut udp = servers[0].clone();
         udp["name"] = json!(format!("{}-udp", ctx.tag));
         udp["transport"] = json!("udp");
+        if let Some(obj) = udp.as_object_mut() {
+            obj.remove("tcp_settings");
+        }
         servers.push(udp);
     }
     Ok(servers)
+}
+
+fn attach_ech_settings(obj: &mut Value, info: &NodeInfo) {
+    let disabled = info.tls.ech.as_deref().is_some_and(|e| {
+        matches!(
+            e.trim().to_ascii_lowercase().as_str(),
+            "" | "false" | "0" | "off" | "none"
+        )
+    });
+    if disabled {
+        return;
+    }
+    if let Some(ech_key) = &info.tls.ech_key {
+        obj["ech_key"] = json!(ech_key);
+        if let Some(ech_config) = &info.tls.ech_config {
+            obj["ech_config"] = json!(ech_config);
+        }
+    } else if info.tls.ech.is_some() {
+        warn!("ECH enabled on node {} but tls_settings.ech_key is missing", info.port);
+    }
 }
 
 fn bind_address(listen_ip: &str, port: u16) -> String {
@@ -135,11 +165,7 @@ fn inner_protocol(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Value> {
             if let Some(decryption) = &info.decryption {
                 v["decryption"] = json!(decryption);
                 // With native encryption, Vision lives on the VLESS layer itself.
-                if info.flow.as_deref() == Some("xtls-rprx-vision")
-                    && info.security == Security::None
-                {
-                    v["vision"] = json!(true);
-                }
+                v["vision"] = json!(info.flow.as_deref() == Some("xtls-rprx-vision") && info.network == "tcp");
             }
             v
         }
@@ -149,19 +175,9 @@ fn inner_protocol(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Value> {
         Protocol::Trojan => json!({"type": "trojan", "password": p}),
         Protocol::Shadowsocks => {
             let cipher = ss_cipher(info.cipher.as_deref().unwrap_or("aes-128-gcm"))?;
-            let password = if cipher.starts_with("2022-") {
-                if cipher.contains("chacha20") {
-                    bail!(
-                        "multi-user {cipher} is not supported by Shadowsocks 2022 (use an AES cipher)"
-                    );
-                }
-                info.server_key
-                    .clone()
-                    .context("Shadowsocks 2022 node without server_key")?
-            } else {
-                p.to_string()
-            };
-            json!({"type": "shadowsocks", "cipher": cipher, "password": password, "udp_enabled": true})
+            let password = ss_server_password(info, cipher, p)?;
+            let udp_enabled = ss_http_obfs(info).is_none();
+            json!({"type": "shadowsocks", "cipher": cipher, "password": password, "udp_enabled": udp_enabled})
         }
         Protocol::Hysteria2 => {
             if let Some(obfs) = info
@@ -176,14 +192,32 @@ fn inner_protocol(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Value> {
                     bail!("Hysteria2 salamander obfs without a password");
                 }
             }
-            json!({"type": "hysteria2", "password": p, "udp_enabled": true})
+            json!({
+                "type": "hysteria2",
+                "password": p,
+                "udp_enabled": true,
+                "up_mbps": info.up_mbps,
+                "down_mbps": info.down_mbps,
+                "ignore_client_bandwidth": info.ignore_client_bandwidth,
+            })
         }
-        Protocol::Tuic => json!({
-            "type": "tuic",
-            "uuid": p,
-            "password": p,
-            "zero_rtt_handshake": info.zero_rtt_handshake,
-        }),
+        Protocol::Tuic => {
+            let mut v = json!({
+                "type": "tuic",
+                "uuid": p,
+                "password": p,
+                "zero_rtt_handshake": info.zero_rtt_handshake,
+            });
+            if let Some(cc) = info
+                .congestion_control
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                v["congestion_control"] = json!(cc);
+            }
+            v
+        }
         Protocol::AnyTls => {
             let mut v = json!({
                 "type": "anytls",
@@ -201,6 +235,7 @@ fn inner_protocol(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Value> {
 fn ss_cipher(name: &str) -> Result<&'static str> {
     Ok(match name.trim().to_ascii_lowercase().as_str() {
         "aes-128-gcm" | "aead_aes_128_gcm" => "aes-128-gcm",
+        "aes-192-gcm" | "aead_aes_192_gcm" => "aes-192-gcm",
         "aes-256-gcm" | "aead_aes_256_gcm" => "aes-256-gcm",
         "chacha20-poly1305" | "chacha20-ietf-poly1305" | "aead_chacha20_poly1305" => {
             "chacha20-ietf-poly1305"
@@ -210,6 +245,44 @@ fn ss_cipher(name: &str) -> Result<&'static str> {
         "2022-blake3-chacha20-poly1305" => "2022-blake3-chacha20-poly1305",
         other => bail!("Shadowsocks cipher {other:?} is not supported"),
     })
+}
+
+fn ss2022_expected_key_len(cipher: &str) -> Option<usize> {
+    match cipher {
+        "2022-blake3-aes-128-gcm" => Some(16),
+        "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => Some(32),
+        _ => None,
+    }
+}
+
+fn canonicalize_ss2022_key(raw: &str, expected_len: usize) -> Result<String> {
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 server_key is not valid base64"))?;
+    if decoded.len() != expected_len {
+        bail!("Shadowsocks 2022 server_key must decode to {expected_len} bytes");
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(decoded))
+}
+
+fn ss2022_chacha_placeholder_key(placeholder: &str) -> String {
+    use base64::Engine as _;
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, placeholder.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(hash.as_ref())
+}
+
+fn ss_server_password(info: &NodeInfo, cipher: &str, placeholder: &str) -> Result<String> {
+    let Some(expected_len) = ss2022_expected_key_len(cipher) else {
+        return Ok(placeholder.to_string());
+    };
+    if let Some(raw) = info.server_key.as_deref() {
+        return canonicalize_ss2022_key(raw, expected_len);
+    }
+    if cipher == "2022-blake3-chacha20-poly1305" {
+        return Ok(ss2022_chacha_placeholder_key(placeholder));
+    }
+    bail!("Shadowsocks 2022 node without server_key");
 }
 
 /// Hysteria2 Salamander obfuscation: (listen address, password).
@@ -222,36 +295,193 @@ pub fn salamander(info: &NodeInfo) -> Option<(std::net::SocketAddr, String)> {
 }
 
 /// Extra credentials the node must register its user store under.
-pub fn extra_store_keys(info: &NodeInfo) -> Vec<String> {
-    match (info.protocol, info.cipher.as_deref(), &info.server_key) {
-        (Protocol::Shadowsocks, Some(c), Some(key)) if c.starts_with("2022-") => vec![key.clone()],
+pub fn extra_store_keys(info: &NodeInfo, placeholder: &str) -> Vec<String> {
+    if info.protocol != Protocol::Shadowsocks {
+        return Vec::new();
+    }
+    let Some(raw_cipher) = info.cipher.as_deref() else {
+        return Vec::new();
+    };
+    let Ok(cipher) = ss_cipher(raw_cipher) else {
+        return Vec::new();
+    };
+    let Some(expected_len) = ss2022_expected_key_len(cipher) else {
+        return Vec::new();
+    };
+    match &info.server_key {
+        Some(key) => vec![
+            canonicalize_ss2022_key(key, expected_len).unwrap_or_else(|_| key.clone()),
+        ],
+        None if cipher == "2022-blake3-chacha20-poly1305" => {
+            vec![ss2022_chacha_placeholder_key(placeholder)]
+        }
+        None => Vec::new(),
+    }
+}
+
+fn map_str<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| map.get(*k))
+        .find_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn setting_str<'a>(info: &'a NodeInfo, keys: &[&str]) -> Option<&'a str> {
+    map_str(&info.network_settings, keys)
+}
+
+fn setting_bool(map: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter()
+        .filter_map(|k| map.get(*k))
+        .any(|v| match v {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_u64() == Some(1),
+            Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+            _ => false,
+        })
+}
+
+fn header_host_from_map(map: &serde_json::Map<String, Value>) -> Option<String> {
+    let headers = map.get("headers").and_then(Value::as_object)?;
+    for key in ["Host", "host"] {
+        if let Some(val) = headers.get(key) {
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+            if let Some(arr) = val.as_array()
+                && let Some(first) = arr.iter().find_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                return Some(first.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn string_or_array(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
         _ => Vec::new(),
     }
 }
 
-fn setting_str<'a>(info: &'a NodeInfo, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .filter_map(|k| info.network_settings.get(*k))
-        .find_map(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+fn string_map(v: &Value) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let Some(obj) = v.as_object() else {
+        return out;
+    };
+    for (k, val) in obj {
+        if let Some(s) = val.as_str() {
+            out.insert(k.clone(), json!(s));
+        } else if let Some(arr) = val.as_array() {
+            let joined = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !joined.is_empty() {
+                out.insert(k.clone(), json!(joined));
+            }
+        }
+    }
+    out
+}
+
+fn ss_http_obfs(info: &NodeInfo) -> Option<(Vec<String>, Option<String>)> {
+    if info.protocol != Protocol::Shadowsocks {
+        return None;
+    }
+    let ns_path = setting_str(info, &["path"]);
+    let ns_host = setting_str(info, &["Host", "host"])
+        .map(str::to_string)
+        .or_else(|| header_host_from_map(&info.network_settings));
+    let obfs_http = info.obfs.as_deref() == Some("http");
+    let obfs_path = map_str(&info.obfs_settings, &["path"]);
+    let obfs_host = map_str(&info.obfs_settings, &["Host", "host"])
+        .map(str::to_string)
+        .or_else(|| header_host_from_map(&info.obfs_settings));
+    let active = obfs_http || ns_path.is_some() || ns_host.is_some();
+    if !active {
+        return None;
+    }
+    let path = ns_path.or(obfs_path).unwrap_or("/").to_string();
+    let host = ns_host.or(obfs_host);
+    Some((vec![path], host))
 }
 
 fn wrap_transport(info: &NodeInfo, inner: Value) -> Result<Value> {
+    if let Some((paths, host)) = ss_http_obfs(info) {
+        let mut v = json!({
+            "type": "tcp_http_obfs",
+            "paths": paths,
+            "protocol": inner,
+        });
+        if let Some(host) = host {
+            v["host"] = json!(host);
+        }
+        return Ok(v);
+    }
     Ok(match info.network.as_str() {
         "tcp" | "raw" | "" => {
             if let Some(header) = info.network_settings.get("header")
-                && header
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t != "none")
+                && let Some(htype) = header.get("type").and_then(Value::as_str)
+                && htype != "none"
             {
-                bail!("TCP header obfuscation is not supported");
+                if htype != "http" {
+                    bail!("TCP header obfuscation type {htype:?} is not supported");
+                }
+                let req = header.get("request").and_then(Value::as_object);
+                let paths = req
+                    .and_then(|r| r.get("path"))
+                    .map(string_or_array)
+                    .unwrap_or_default();
+                let host = req.and_then(header_host_from_map);
+                let resp_headers = header
+                    .get("response")
+                    .and_then(Value::as_object)
+                    .and_then(|r| r.get("headers"))
+                    .map(string_map)
+                    .unwrap_or_default();
+                let mut v = json!({
+                    "type": "tcp_http_obfs",
+                    "paths": paths,
+                    "protocol": inner,
+                });
+                if let Some(host) = host {
+                    v["host"] = json!(host);
+                }
+                if !resp_headers.is_empty() {
+                    v["response_headers"] = Value::Object(resp_headers);
+                }
+                return Ok(v);
             }
             inner
         }
         "ws" | "websocket" | "httpupgrade" => {
             let (path, early) = split_early_data(setting_str(info, &["path"]).unwrap_or("/"));
             let mut target = json!({"matching_path": path, "protocol": inner});
+            if let Some(host) = setting_str(info, &["host", "Host"])
+                .map(str::to_string)
+                .or_else(|| header_host_from_map(&info.network_settings))
+            {
+                target["matching_host"] = json!(host);
+            }
+            if !info.trusted_x_forwarded_for.is_empty() {
+                target["trusted_x_forwarded_for"] = json!(info.trusted_x_forwarded_for);
+            }
             if info.network == "httpupgrade" {
                 target["mode"] = json!("httpupgrade");
             }
@@ -263,21 +493,106 @@ fn wrap_transport(info: &NodeInfo, inner: Value) -> Result<Value> {
         }
         "grpc" | "gun" => {
             let service = setting_str(info, &["serviceName", "service_name"]).unwrap_or("");
+            let mut target = json!({"matching_path": service, "mode": "grpc", "protocol": inner});
+            if !info.trusted_x_forwarded_for.is_empty() {
+                target["trusted_x_forwarded_for"] = json!(info.trusted_x_forwarded_for);
+            }
             json!({
                 "type": "websocket",
-                "targets": [{"matching_path": service, "mode": "grpc", "protocol": inner}],
+                "targets": [target],
             })
         }
-        "xhttp" | "splithttp" => {
+        "http" | "h2" => {
             let path = setting_str(info, &["path"]).unwrap_or("/");
-            let mut v = json!({"type": "xhttp", "path": path, "protocol": inner});
-            if let Some(mode) = setting_str(info, &["mode"]) {
-                v["mode"] = json!(mode);
+            let mut hosts = info
+                .network_settings
+                .get("host")
+                .or_else(|| info.network_settings.get("Host"))
+                .map(string_or_array)
+                .unwrap_or_default();
+            if hosts.is_empty()
+                && let Some(h) = header_host_from_map(&info.network_settings)
+            {
+                hosts.push(h);
+            }
+            let headers = info
+                .network_settings
+                .get("headers")
+                .map(string_map)
+                .unwrap_or_default();
+            let mut v = json!({
+                "type": "http2",
+                "path": path,
+                "hosts": hosts,
+                "protocol": inner,
+            });
+            if !headers.is_empty() {
+                v["headers"] = Value::Object(headers);
+            }
+            if !info.trusted_x_forwarded_for.is_empty() {
+                v["trusted_x_forwarded_for"] = json!(info.trusted_x_forwarded_for);
             }
             v
         }
+        "xhttp" | "splithttp" => build_xhttp_config(info, inner),
         other => bail!("transport {other:?} is not supported by this build yet"),
     })
+}
+
+fn build_xhttp_config(info: &NodeInfo, inner: Value) -> Value {
+    let extra = match info.network_settings.get("extra") {
+        Some(Value::Object(m)) => m.clone(),
+        Some(Value::String(s)) => serde_json::from_str::<serde_json::Map<String, Value>>(s).unwrap_or_default(),
+        _ => serde_json::Map::new(),
+    };
+    let path = setting_str(info, &["path"])
+        .or_else(|| map_str(&extra, &["path"]))
+        .unwrap_or("/");
+    let host = setting_str(info, &["host", "Host"])
+        .map(str::to_string)
+        .or_else(|| header_host_from_map(&info.network_settings))
+        .or_else(|| map_str(&extra, &["host", "Host"]).map(str::to_string))
+        .or_else(|| header_host_from_map(&extra));
+    let mode = setting_str(info, &["mode"]).or_else(|| map_str(&extra, &["mode"]));
+
+    let mut v = json!({"type": "xhttp", "path": path, "protocol": inner});
+    if let Some(host) = host {
+        v["host"] = json!(host);
+    }
+    if let Some(mode) = mode {
+        v["mode"] = json!(mode);
+    }
+    for (dst, keys) in [
+        ("x_padding_bytes", &["xPaddingBytes", "x_padding_bytes"][..]),
+        ("x_padding_obfs_mode", &["xPaddingObfsMode", "x_padding_obfs_mode"][..]),
+        ("x_padding_placement", &["xPaddingPlacement", "x_padding_placement"][..]),
+        ("x_padding_key", &["xPaddingKey", "x_padding_key"][..]),
+        ("x_padding_header", &["xPaddingHeader", "x_padding_header"][..]),
+        ("x_padding_method", &["xPaddingMethod", "x_padding_method"][..]),
+        ("no_sse_header", &["noSSEHeader", "no_sse_header"][..]),
+        ("no_grpc_header", &["noGRPCHeader", "no_grpc_header"][..]),
+        ("sc_max_each_post_bytes", &["scMaxEachPostBytes", "sc_max_each_post_bytes"][..]),
+        ("sc_max_buffered_posts", &["scMaxBufferedPosts", "sc_max_buffered_posts"][..]),
+        ("sc_min_posts_interval_ms", &["scMinPostsIntervalMs", "sc_min_posts_interval_ms"][..]),
+        ("sc_stream_up_server_secs", &["scStreamUpServerSecs", "sc_stream_up_server_secs"][..]),
+        ("server_max_header_bytes", &["serverMaxHeaderBytes", "server_max_header_bytes"][..]),
+        ("xmux", &["xmux"][..]),
+        ("download_settings", &["downloadSettings", "download_settings"][..]),
+    ] {
+        if let Some(val) = keys.iter().filter_map(|k| extra.get(*k)).find(|val| !val.is_null()) {
+            v[dst] = val.clone();
+        }
+    }
+    if let Some(headers) = extra.get("headers") {
+        let map = string_map(headers);
+        if !map.is_empty() {
+            v["headers"] = Value::Object(map);
+        }
+    }
+    if !info.trusted_x_forwarded_for.is_empty() {
+        v["trusted_x_forwarded_for"] = json!(info.trusted_x_forwarded_for);
+    }
+    v
 }
 
 /// Splits Xray's `/path?ed=2048` into the path and the early-data size.
@@ -300,8 +615,8 @@ fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
         .private_key
         .as_deref()
         .context("REALITY node without private_key")?;
-    if tls.xver != 0 {
-        warn!("REALITY xver (PROXY protocol to dest) is not supported; ignored");
+    if tls.xver > 2 {
+        bail!("REALITY xver must be 0, 1, or 2 (got {})", tls.xver);
     }
     let dest_host = tls
         .dest
@@ -325,9 +640,12 @@ fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
         "private_key": private_key,
         "short_ids": short_ids,
         "dest": dest,
-        "vision": vision && info.network == "tcp",
+        "vision": vision && info.network == "tcp" && info.decryption.is_none(),
         "protocol": protocol,
     });
+    if tls.xver > 0 {
+        target["xver"] = json!(tls.xver);
+    }
     if let Some(seed) = &tls.mldsa65_seed {
         target["mldsa65_seed"] = json!(seed);
     }
@@ -865,7 +1183,7 @@ mod tests {
         let ss = node(
             json!({"protocol": "shadowsocks", "server_port": 4, "cipher": "2022-blake3-aes-128-gcm", "server_key": "K"}),
         );
-        assert_eq!(extra_store_keys(&ss), vec!["K".to_string()]);
+        assert_eq!(extra_store_keys(&ss, "ph"), vec!["K".to_string()]);
         let hy = node(
             json!({"protocol": "hysteria2", "server_port": 5, "obfs": "salamander", "obfs_password": "x"}),
         );
@@ -1005,5 +1323,187 @@ mod tests {
         assert_eq!(block_any[1]["format"], "geosite_dat");
         assert_eq!(block_any[2]["format"], "geoip_dat");
         assert_eq!(block_any[2]["code"], "cn");
+    }
+
+    #[test]
+    fn m3_builder_parity_all_transports_and_protocols() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let validate_cfg = |name: &str, servers: &[Value]| {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string(servers).unwrap()).unwrap();
+            rt.block_on(shoes::tunnix::check_config(vec![
+                path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap();
+        };
+
+        // 1. R2.1 full xhttp extra (including camelCase, stringified extra, top-level precedence, headers, xmux, downloadSettings)
+        let xhttp_node = node(json!({
+            "protocol": "vless",
+            "server_port": 8443,
+            "tls": 1,
+            "network": "xhttp",
+            "trusted_x_forwarded_for": ["127.0.0.1"],
+            "tls_settings": {"server_name": "x.example.com"},
+            "network_settings": {
+                "path": "/top-path",
+                "host": "top.example.com",
+                "mode": "stream-up",
+                "acceptProxyProtocol": true,
+                "extra": serde_json::to_string(&json!({
+                    "path": "/ignored",
+                    "host": "ignored.example.com",
+                    "mode": "auto",
+                    "headers": {"Host": "hdr.example.com", "User-Agent": "custom", "Referer": "https://ref"},
+                    "xPaddingBytes": "100-500",
+                    "xPaddingObfsMode": true,
+                    "xPaddingPlacement": "cookie",
+                    "xPaddingKey": "pad",
+                    "xPaddingHeader": "X-Pad",
+                    "xPaddingMethod": "tokenish",
+                    "noGRPCHeader": true,
+                    "noSSEHeader": true,
+                    "scMaxEachPostBytes": 1000000,
+                    "scMinPostsIntervalMs": 30,
+                    "scMaxBufferedPosts": 30,
+                    "scStreamUpServerSecs": "20-40",
+                    "xmux": {
+                        "maxConcurrency": "16-32",
+                        "maxConnections": 0,
+                        "cMaxReuseTimes": 0,
+                        "hMaxRequestTimes": "600-900",
+                        "hMaxReusableSecs": "1800-3000",
+                        "hKeepAlivePeriod": 15
+                    },
+                    "downloadSettings": {
+                        "address": "dl.example.com",
+                        "port": 443,
+                        "network": "xhttp",
+                        "security": "tls"
+                    }
+                })).unwrap()
+            }
+        }));
+        let servers = build_servers(&xhttp_node, &ctx).unwrap();
+        assert_eq!(servers[0]["tcp_settings"]["accept_proxy_protocol"], true);
+        let xcfg = &servers[0]["protocol"]["default_tls_target"]["protocol"];
+        assert_eq!(xcfg["type"], "xhttp");
+        assert_eq!(xcfg["path"], "/top-path");
+        assert_eq!(xcfg["host"], "top.example.com");
+        assert_eq!(xcfg["mode"], "stream-up");
+        assert_eq!(xcfg["x_padding_obfs_mode"], true);
+        assert_eq!(xcfg["x_padding_placement"], "cookie");
+        assert_eq!(xcfg["x_padding_method"], "tokenish");
+        assert_eq!(xcfg["no_grpc_header"], true);
+        assert_eq!(xcfg["no_sse_header"], true);
+        assert_eq!(xcfg["sc_min_posts_interval_ms"], 30);
+        assert_eq!(xcfg["xmux"]["maxConcurrency"], "16-32");
+        assert_eq!(xcfg["download_settings"]["address"], "dl.example.com");
+        assert_eq!(xcfg["trusted_x_forwarded_for"], json!(["127.0.0.1"]));
+        validate_cfg("xhttp", &servers);
+
+        // 2. VLESS + mlkem768x25519plus 1rtt + vision on tcp: vision moves to VLESS layer, TLS vision is false
+        let pq_vless = node(json!({
+            "protocol": "vless",
+            "server_port": 8444,
+            "tls": 1,
+            "network": "tcp",
+            "flow": "xtls-rprx-vision",
+            "encryption": "mlkem768x25519plus",
+            "encryption_settings": {"rtt": "1rtt", "private_key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+            "tls_settings": {"server_name": "pq.example.com"}
+        }));
+        let pq_srv = build_servers(&pq_vless, &ctx).unwrap();
+        let tls_t = &pq_srv[0]["protocol"]["default_tls_target"];
+        assert_eq!(tls_t["vision"], false);
+        assert_eq!(tls_t["protocol"]["vision"], true);
+        assert_eq!(
+            tls_t["protocol"]["decryption"],
+            "mlkem768x25519plus.native.0s.CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        );
+        validate_cfg("pq_vless", &pq_srv);
+
+        // 3. Shadowsocks HTTP obfs suppresses UDP listener and wraps TCP in tcp_http_obfs; aes-192-gcm & 2022-blake3-chacha20-poly1305
+        let ss_obfs = node(json!({
+            "protocol": "shadowsocks",
+            "server_port": 8388,
+            "cipher": "aes-192-gcm",
+            "network": "tcp",
+            "network_settings": {"path": "/ss", "Host": "ss.example.com"}
+        }));
+        let ss_obfs_srv = build_servers(&ss_obfs, &ctx).unwrap();
+        assert_eq!(ss_obfs_srv.len(), 1, "HTTP obfs must suppress UDP listener");
+        assert_eq!(ss_obfs_srv[0]["protocol"]["type"], "tcp_http_obfs");
+        assert_eq!(ss_obfs_srv[0]["protocol"]["protocol"]["udp_enabled"], false);
+        validate_cfg("ss_obfs", &ss_obfs_srv);
+
+        // SS-2022 ChaCha20 without server_key derives deterministic 32-byte placeholder key, rejects invalid length
+        let ss22_auto = node(json!({
+            "protocol": "shadowsocks",
+            "server_port": 8389,
+            "cipher": "2022-blake3-chacha20-poly1305"
+        }));
+        let keys = extra_store_keys(&ss22_auto, "placeholder-secret");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(STANDARD.decode(&keys[0]).unwrap().len(), 32);
+        let ss22_srv = build_servers(&ss22_auto, &ctx).unwrap();
+        assert_eq!(ss22_srv.len(), 2);
+        validate_cfg("ss22", &ss22_srv);
+
+        let ss22_bad = node(json!({
+            "protocol": "shadowsocks",
+            "server_port": 8390,
+            "cipher": "2022-blake3-aes-256-gcm",
+            "server_key": "AAAAAAAAAAAAAAAAAAAAAA==" // 16 bytes instead of 32
+        }));
+        assert!(build_servers(&ss22_bad, &ctx).is_err());
+
+        // 4. H2 (network: "http"), WS matching_host + XFF, REALITY xver, Hysteria2 bandwidth, TUIC congestion_control
+        let h2_node = node(json!({
+            "protocol": "vmess",
+            "server_port": 8445,
+            "tls": 1,
+            "network": "http",
+            "trusted_x_forwarded_for": ["10.0.0.0/8"],
+            "tls_settings": {"server_name": "h2.example.com"},
+            "network_settings": {"path": "/h2", "host": ["h2.example.com", "alt.example.com"]}
+        }));
+        let h2_srv = build_servers(&h2_node, &ctx).unwrap();
+        assert_eq!(h2_srv[0]["protocol"]["default_tls_target"]["protocol"]["type"], "http2");
+        validate_cfg("h2", &h2_srv);
+
+        let hy2_node = node(json!({
+            "protocol": "hysteria2",
+            "server_port": 8446,
+            "up_mbps": 100,
+            "down_mbps": 0,
+            "ignore_client_bandwidth": true,
+            "tls_settings": {"server_name": "hy.example.com"}
+        }));
+        let hy2_srv = build_servers(&hy2_node, &ctx).unwrap();
+        assert_eq!(hy2_srv[0]["protocol"]["up_mbps"], 100);
+        assert_eq!(hy2_srv[0]["protocol"]["down_mbps"], 0);
+        assert_eq!(hy2_srv[0]["protocol"]["ignore_client_bandwidth"], true);
+        validate_cfg("hy2", &hy2_srv);
+
+        let tuic_node = node(json!({
+            "protocol": "tuic",
+            "server_port": 8447,
+            "congestion_control": "bbr",
+            "zero_rtt_handshake": true,
+            "tls_settings": {"server_name": "tuic.example.com"}
+        }));
+        let tuic_srv = build_servers(&tuic_node, &ctx).unwrap();
+        assert_eq!(tuic_srv[0]["protocol"]["congestion_control"], "bbr");
+        assert_eq!(tuic_srv[0]["protocol"]["zero_rtt_handshake"], true);
+        validate_cfg("tuic", &tuic_srv);
     }
 }

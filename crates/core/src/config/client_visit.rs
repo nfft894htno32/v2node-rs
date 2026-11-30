@@ -175,6 +175,8 @@ fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -
             }
         }
         ServerProxyConfig::Xhttp(config) => visit_protocol(&mut config.protocol, visitor)?,
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => visit_protocol(protocol, visitor)?,
         _ => {}
     }
     Ok(())

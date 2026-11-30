@@ -95,6 +95,12 @@ fn protocol(ranges: &[IpNetwork], config: &ResolvedServerProxyConfig) -> io::Res
             }
         }
         ResolvedServerProxyConfig::Xhttp(config) => protocol(ranges, &config.protocol)?,
+        ResolvedServerProxyConfig::TcpHttpObfs {
+            protocol: inner, ..
+        }
+        | ResolvedServerProxyConfig::Http2 {
+            protocol: inner, ..
+        } => protocol(ranges, inner)?,
         _ => {}
     }
     Ok(())

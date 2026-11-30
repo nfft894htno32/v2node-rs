@@ -1,8 +1,10 @@
 pub mod carrier_dialer;
 pub mod chain_builder;
+pub(crate) mod http_obfs;
 pub(crate) mod ingress;
 pub mod proxy_connector;
 pub mod proxy_connector_impl;
+pub mod proxy_protocol;
 pub mod socket_connector;
 pub mod socket_connector_impl;
 pub mod tcp_client_handler_factory;

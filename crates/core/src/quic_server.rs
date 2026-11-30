@@ -175,6 +175,8 @@ pub async fn start_quic_servers(
         client_ca_certs,
         alpn_protocols,
         client_fingerprints,
+        ech_key,
+        ech_config,
         num_endpoints,
     } = quic_settings.unwrap();
     if let ResolvedServerProxyConfig::TuicV5 {
@@ -209,6 +211,8 @@ pub async fn start_quic_servers(
         &key_exchange_groups,
         certificate_binding.as_ref(),
     )?;
+    server_config.ech_configs =
+        crate::certificates::ech::parse_server_ech_configs(ech_key.as_deref(), ech_config.as_deref())?;
     // QUIC manages early data separately; its TLS limit must be zero or u32::MAX.
     if !key_exchange_groups.requires_hybrid() {
         server_config.max_early_data_size = u32::MAX;
@@ -296,9 +300,17 @@ pub async fn start_quic_servers(
         ResolvedServerProxyConfig::Hysteria2 {
             password,
             udp_enabled,
+            up_mbps,
+            down_mbps,
+            ignore_client_bandwidth,
         } => {
             // TODO: hash password instead of passing directly
             let hysteria2_password: Arc<str> = password.into();
+            let bandwidth = crate::hysteria2_server::Hysteria2Bandwidth {
+                up_mbps,
+                down_mbps,
+                ignore_client_bandwidth,
+            };
 
             for bind_address in bind_addresses.into_iter() {
                 let quic_server_config = quic_server_config.clone();
@@ -312,6 +324,7 @@ pub async fn start_quic_servers(
                     resolver,
                     num_endpoints,
                     udp_enabled,
+                    bandwidth,
                 )
                 .await;
                 collect_started_listeners(&mut handles, result).await?;
@@ -321,6 +334,7 @@ pub async fn start_quic_servers(
             uuid,
             password,
             zero_rtt_handshake,
+            congestion_control,
         } => {
             let uuid: Arc<[u8]> = parse_uuid(&uuid)?.into();
             let password: Arc<str> = password.into();
@@ -337,6 +351,7 @@ pub async fn start_quic_servers(
                     resolver,
                     num_endpoints,
                     zero_rtt_handshake,
+                    congestion_control.clone(),
                 )
                 .await;
                 collect_started_listeners(&mut handles, result).await?;
@@ -444,6 +459,8 @@ mod tests {
                 alpn_protocols: NoneOrSome::One("h3".into()),
                 client_ca_certs: NoneOrSome::None,
                 client_fingerprints: NoneOrSome::None,
+                ech_key: None,
+                ech_config: None,
                 num_endpoints: 2,
             }),
             rules: NoneOrSome::One(rule),
@@ -471,6 +488,9 @@ mod tests {
         assert_partial_startup_cleanup(ResolvedServerProxyConfig::Hysteria2 {
             password: "password".into(),
             udp_enabled: true,
+            up_mbps: 0,
+            down_mbps: 0,
+            ignore_client_bandwidth: true,
         })
         .await;
     }
@@ -481,6 +501,7 @@ mod tests {
             uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
             password: "password".into(),
             zero_rtt_handshake: false,
+            congestion_control: None,
         })
         .await;
     }

@@ -362,13 +362,51 @@ fn create_handler(
                     ));
                 }
                 let target = server_targets.remove(0);
-                return Ok(Box::new(crate::tunnix::grpc::GrpcServerHandler::new(
+                return Ok(Box::new(crate::tunnix::grpc::GrpcServerHandler::with_trusted_xff(
                     target.matching_path,
+                    target.trusted_x_forwarded_for,
                     std::sync::Arc::from(target.handler),
                     resolver.clone(),
                 )));
             }
             Box::new(WebsocketTcpServerHandler::new(server_targets))
+        }
+        ResolvedServerProxyConfig::TcpHttpObfs {
+            paths,
+            host,
+            response_headers,
+            protocol,
+        } => {
+            let inner = create_handler(*protocol, client_proxy_selector, resolver, bind_ip, scope)?;
+            Box::new(crate::tcp::http_obfs::TcpHttpObfsServerHandler::new(
+                paths,
+                host,
+                response_headers,
+                inner,
+            ))
+        }
+        ResolvedServerProxyConfig::Http2 {
+            path,
+            hosts,
+            headers,
+            trusted_x_forwarded_for,
+            protocol,
+        } => {
+            let inner = Arc::from(create_handler(
+                *protocol,
+                client_proxy_selector,
+                resolver,
+                bind_ip,
+                scope,
+            )?);
+            Box::new(crate::http2::inbound::Http2StreamServerHandler::new(
+                path,
+                hosts,
+                headers,
+                trusted_x_forwarded_for,
+                inner,
+                resolver.clone(),
+            ))
         }
         ResolvedServerProxyConfig::PortForward { targets } => {
             let targets = targets.into_vec();
@@ -464,6 +502,8 @@ fn create_tls_server_target(
         client_fingerprints,
         vision,
         protocol,
+        ech_key,
+        ech_config,
         override_rules,
     } = tls_server_config;
     key_exchange_groups.validate_vision(vision)?;
@@ -498,21 +538,28 @@ fn create_tls_server_target(
         naive_alpn
     } else if let ResolvedServerProxyConfig::Xhttp(config) = &protocol {
         config.tls_alpn(&alpn_protocols)?
+    } else if matches!(protocol, ResolvedServerProxyConfig::Http2 { .. })
+        && alpn_protocols.is_unspecified()
+    {
+        vec!["h2".to_string()]
     } else {
         alpn_protocols.into_vec()
     };
 
-    let server_config = Arc::new(
-        crate::rustls_config_util::try_create_server_config_with_source(
-            &cert_bytes,
-            &key_bytes,
-            client_ca_certs,
-            &effective_alpn,
-            &client_fingerprints.into_vec(),
-            &key_exchange_groups,
-            certificate_binding.as_ref(),
-        )?,
-    );
+    let mut server_config = crate::rustls_config_util::try_create_server_config_with_source(
+        &cert_bytes,
+        &key_bytes,
+        client_ca_certs,
+        &effective_alpn,
+        &client_fingerprints.into_vec(),
+        &key_exchange_groups,
+        certificate_binding.as_ref(),
+    )?;
+    server_config.ech_configs = crate::certificates::ech::parse_server_ech_configs(
+        ech_key.as_deref(),
+        ech_config.as_deref(),
+    )?;
+    let server_config = Arc::new(server_config);
 
     let effective_selector = if !override_rules.is_empty() {
         create_override_selector(override_rules, client_proxy_selector, resolver)?
@@ -629,6 +676,7 @@ fn create_reality_server_target(
         private_key,
         short_ids,
         dest,
+        xver,
         max_time_diff,
         min_client_version,
         max_client_version,
@@ -713,6 +761,7 @@ fn create_reality_server_target(
         private_key: private_key_bytes,
         short_ids: short_id_bytes,
         dest,
+        xver,
         max_time_diff,
         min_client_version,
         max_client_version,
@@ -739,7 +788,9 @@ fn create_websocket_server_target(
     )?;
     let ResolvedWebsocketServerConfig {
         matching_path,
+        matching_host,
         matching_headers,
+        trusted_x_forwarded_for,
         max_early_data,
         early_data_header_name,
         ping_type,
@@ -767,7 +818,9 @@ fn create_websocket_server_target(
 
     Ok(WebsocketServerTarget {
         matching_path,
+        matching_host,
         matching_headers,
+        trusted_x_forwarded_for,
         early_data: crate::websocket::EarlyData::new(
             max_early_data,
             early_data_header_name.as_deref(),

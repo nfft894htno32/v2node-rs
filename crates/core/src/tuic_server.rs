@@ -1156,6 +1156,42 @@ fn configure_transport(
     (memory_bytes, settings)
 }
 
+pub(crate) fn apply_congestion_control(
+    transport: &mut quinn::TransportConfig,
+    congestion_control: Option<&str>,
+) -> std::io::Result<()> {
+    let Some(cc) = congestion_control
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    match cc.to_ascii_lowercase().as_str() {
+        "bbr" => {
+            transport.congestion_controller_factory(Arc::new(
+                quinn::congestion::BbrConfig::default(),
+            ));
+        }
+        "cubic" => {
+            transport.congestion_controller_factory(Arc::new(
+                quinn::congestion::CubicConfig::default(),
+            ));
+        }
+        "new_reno" | "newreno" => {
+            transport.congestion_controller_factory(Arc::new(
+                quinn::congestion::NewRenoConfig::default(),
+            ));
+        }
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Unsupported TUIC congestion_control: {other}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn start_tuic_server(
     bind_address: SocketAddr,
@@ -1166,12 +1202,17 @@ pub async fn start_tuic_server(
     resolver: Arc<dyn Resolver>,
     num_endpoints: usize,
     zero_rtt_handshake: bool,
+    congestion_control: Option<String>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
     let (memory_bytes, pre_auth_settings) =
         configure_transport(&mut server_config, crate::resources::limits());
+    apply_congestion_control(
+        Arc::get_mut(&mut server_config.transport).unwrap(),
+        congestion_control.as_deref(),
+    )?;
 
     for endpoint in crate::listener_tasks::QuicListener::bind_all(
         bind_address,
@@ -2227,5 +2268,15 @@ mod auth_tests {
                 .await
                 .unwrap();
             });
+    }
+
+    #[test]
+    fn tuic_congestion_control_configures_valid_controllers() {
+        for cc in [None, Some("bbr"), Some("CUBIC"), Some("new_reno"), Some("newreno")] {
+            let mut cfg = quinn::TransportConfig::default();
+            apply_congestion_control(&mut cfg, cc).unwrap();
+        }
+        let mut cfg = quinn::TransportConfig::default();
+        assert!(apply_congestion_control(&mut cfg, Some("invalid-cc")).is_err());
     }
 }

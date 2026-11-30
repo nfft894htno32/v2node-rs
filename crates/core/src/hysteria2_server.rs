@@ -24,7 +24,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_ERR_CODE_OK: u32 = 0x100; // HTTP3 ErrCodeNoError
 
 use crate::address::{Address, NetLocation};
-use crate::async_stream::AsyncStream;
+use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::quic_stream::QuicStream;
@@ -36,12 +36,222 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hysteria2Bandwidth {
+    pub up_mbps: u64,
+    pub down_mbps: u64,
+    pub ignore_client_bandwidth: bool,
+}
+
+#[derive(Debug)]
+struct RateBucket {
+    rate_bps: u64,
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
+impl RateBucket {
+    fn new(rate_bps: u64) -> Self {
+        Self {
+            rate_bps,
+            tokens: rate_bps as f64,
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    fn consume(&mut self, bytes: usize) -> Option<Duration> {
+        if self.rate_bps == 0 || bytes == 0 {
+            return None;
+        }
+        let rate_f = self.rate_bps as f64;
+        let now = tokio::time::Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * rate_f).min(rate_f);
+        self.tokens -= bytes as f64;
+        if self.tokens < 0.0 {
+            Some(Duration::from_secs_f64(-self.tokens / rate_f))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Hysteria2Limiter {
+    /// Server -> client (`up_mbps`, optionally capped by client `Hysteria-CC-RX`).
+    tx: Option<parking_lot::Mutex<RateBucket>>,
+    /// Client -> server (`down_mbps`).
+    rx: Option<parking_lot::Mutex<RateBucket>>,
+}
+
+impl Hysteria2Limiter {
+    fn new(bw: Hysteria2Bandwidth, client_cc_rx: Option<u64>) -> Self {
+        if bw.ignore_client_bandwidth {
+            return Self::default();
+        }
+        let tx_bps = match (
+            bw.up_mbps.checked_mul(125_000).filter(|r| *r > 0),
+            client_cc_rx.filter(|r| *r > 0),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, _) => a,
+        };
+        let rx_bps = bw.down_mbps.checked_mul(125_000).filter(|r| *r > 0);
+        Self {
+            tx: tx_bps.map(|r| parking_lot::Mutex::new(RateBucket::new(r))),
+            rx: rx_bps.map(|r| parking_lot::Mutex::new(RateBucket::new(r))),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.tx.is_some() || self.rx.is_some()
+    }
+
+    async fn wait_rx(&self, bytes: usize) {
+        let wait = self.rx.as_ref().and_then(|b| b.lock().consume(bytes));
+        if let Some(d) = wait {
+            tokio::time::sleep(d).await;
+        }
+    }
+
+    async fn wait_tx(&self, bytes: usize) {
+        let wait = self.tx.as_ref().and_then(|b| b.lock().consume(bytes));
+        if let Some(d) = wait {
+            tokio::time::sleep(d).await;
+        }
+    }
+}
+
+pub(crate) fn cc_rx_header_value(bw: Hysteria2Bandwidth) -> String {
+    if bw.ignore_client_bandwidth || bw.down_mbps == 0 {
+        "auto".to_string()
+    } else {
+        bw.down_mbps.saturating_mul(125_000).to_string()
+    }
+}
+
+struct BandwidthStream {
+    inner: Box<dyn AsyncStream>,
+    limiter: Arc<Hysteria2Limiter>,
+    read_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    write_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl BandwidthStream {
+    fn wrap(inner: Box<dyn AsyncStream>, limiter: &Arc<Hysteria2Limiter>) -> Box<dyn AsyncStream> {
+        if !limiter.is_active() {
+            return inner;
+        }
+        Box::new(Self {
+            inner,
+            limiter: limiter.clone(),
+            read_delay: None,
+            write_delay: None,
+        })
+    }
+}
+
+impl tokio::io::AsyncRead for BandwidthStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future as _;
+        let this = self.get_mut();
+        if let Some(sleep) = this.read_delay.as_mut() {
+            std::task::ready!(sleep.as_mut().poll(cx));
+            this.read_delay = None;
+        }
+        let before = buf.filled().len();
+        std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        let n = buf.filled().len() - before;
+        if n > 0
+            && let Some(bucket) = &this.limiter.rx
+            && let Some(wait) = bucket.lock().consume(n)
+        {
+            this.read_delay = Some(Box::pin(tokio::time::sleep(wait)));
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for BandwidthStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::future::Future as _;
+        let this = self.get_mut();
+        if let Some(sleep) = this.write_delay.as_mut() {
+            std::task::ready!(sleep.as_mut().poll(cx));
+            this.write_delay = None;
+        }
+        let n = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_write(cx, buf))?;
+        if n > 0
+            && let Some(bucket) = &this.limiter.tx
+            && let Some(wait) = bucket.lock().consume(n)
+        {
+            this.write_delay = Some(Box::pin(tokio::time::sleep(wait)));
+        }
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncPing for BandwidthStream {
+    fn supports_ping(&self) -> bool {
+        self.inner.supports_ping()
+    }
+
+    fn poll_write_ping(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<bool>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write_ping(cx)
+    }
+}
+
+impl AsyncStream for BandwidthStream {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.inner.peer_addr()
+    }
+
+    fn flow(&self) -> Option<&Arc<crate::control::flows::FlowEntry>> {
+        self.inner.flow()
+    }
+
+    fn preferred_write_size(&self) -> Option<std::num::NonZeroUsize> {
+        self.inner.preferred_write_size()
+    }
+}
+
 async fn process_connection(
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     password: Arc<str>,
     conn: quinn::Connecting,
     udp_enabled: bool,
+    bandwidth: Hysteria2Bandwidth,
 ) -> std::io::Result<()> {
     let connection = conn.await?;
     // tunnix: per-connection meter, bound to the user at auth.
@@ -67,13 +277,13 @@ async fn process_connection(
             .map_err(|e| std::io::Error::other(format!("H3 connection setup failed: {e}")))?;
 
     // Per sing-box reference, authentication timeout is 3 seconds
-    match timeout(
+    let limiter = match timeout(
         AUTH_TIMEOUT,
-        auth_connection(&mut h3_conn, &password, udp_enabled, &meter),
+        auth_connection(&mut h3_conn, &password, udp_enabled, bandwidth, &meter),
     )
     .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(limiter)) => Arc::new(limiter),
         Ok(Err(e)) => {
             connection.close(CLOSE_ERR_CODE_OK.into(), b"auth failed");
             return Err(e);
@@ -86,12 +296,13 @@ async fn process_connection(
                 "authentication timeout",
             ));
         }
-    }
+    };
 
     let udp_connection = connection.clone();
     let udp_client_proxy_selector = client_proxy_selector.clone();
     let udp_resolver = resolver.clone();
     let udp_cancel_token = cancel_token.clone();
+    let udp_limiter = limiter.clone();
 
     let uni_connection = connection.clone();
 
@@ -104,6 +315,7 @@ async fn process_connection(
                 udp_client_proxy_selector,
                 udp_resolver,
                 udp_cancel_token,
+                udp_limiter,
             )
             .await
         } else {
@@ -131,7 +343,7 @@ async fn process_connection(
     };
 
     let tcp_connection = connection.clone();
-    let tcp_loop = run_tcp_loop(tcp_connection, client_proxy_selector, resolver);
+    let tcp_loop = run_tcp_loop(tcp_connection, client_proxy_selector, resolver, limiter);
     let revoke_loop = async {
         crate::tunnix::meter::watch_quic_revocation(connection.clone(), meter.clone()).await;
         Ok::<(), std::io::Error>(())
@@ -217,8 +429,9 @@ async fn auth_connection(
     h3_conn: &mut h3::server::Connection<h3_quinn::Connection, bytes::Bytes>,
     password: &str,
     udp_enabled: bool,
+    bandwidth: Hysteria2Bandwidth,
     meter: &Arc<crate::tunnix::ConnMeter>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Hysteria2Limiter> {
     loop {
         match h3_conn
             .accept()
@@ -229,12 +442,19 @@ async fn auth_connection(
                 let (req, mut stream) = resolver.resolve_request().await.map_err(|err| {
                     std::io::Error::other(format!("Failed to resolve request: {err}"))
                 })?;
+                let client_cc_rx = req
+                    .headers()
+                    .get("hysteria-cc-rx")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|v| *v > 0);
                 match check_auth_request(req, password, meter) {
                     Ok(()) => {
+                        let cc_rx = cc_rx_header_value(bandwidth);
                         let resp = http::Response::builder()
                             .status(http::status::StatusCode::from_u16(233).unwrap())
                             .header("Hysteria-UDP", if udp_enabled { "true" } else { "false" })
-                            .header("Hysteria-CC-RX", "auto")
+                            .header("Hysteria-CC-RX", cc_rx)
                             .header("Hysteria-Padding", generate_ascii_string())
                             .body(())
                             .unwrap();
@@ -247,7 +467,7 @@ async fn auth_connection(
                             std::io::Error::other(format!("failed to finish auth stream: {e}"))
                         })?;
 
-                        return Ok(());
+                        return Ok(Hysteria2Limiter::new(bandwidth, client_cc_rx));
                     }
                     Err(e) => {
                         error!("Received non-hysteria2 auth http3 request: {e}");
@@ -294,6 +514,7 @@ impl UdpSession {
         connection: quinn::Connection,
         client_socket: Arc<UdpRelay>,
         parent_cancel_token: &CancellationToken,
+        limiter: Arc<Hysteria2Limiter>,
     ) -> Self {
         // Create a child token so this session is cancelled when the parent (connection) is cancelled
         let session_cancel_token = parent_cancel_token.child_token();
@@ -306,6 +527,7 @@ impl UdpSession {
                 connection,
                 client_socket,
                 session_cancel_token,
+                limiter,
             )
             .await
             {
@@ -327,6 +549,7 @@ async fn run_udp_remote_to_local_loop(
     connection: quinn::Connection,
     socket: Arc<UdpRelay>,
     cancel_token: CancellationToken,
+    limiter: Arc<Hysteria2Limiter>,
 ) -> std::io::Result<()> {
     let max_datagram_size = connection
         .max_datagram_size()
@@ -342,6 +565,7 @@ async fn run_udp_remote_to_local_loop(
             result = socket.recv() => result?,
         };
         let payload_len = payload.len();
+        limiter.wait_tx(payload_len).await;
         if let Some(meter) = &meter {
             meter.count_down(payload_len);
         }
@@ -457,6 +681,7 @@ async fn run_udp_local_to_remote_loop(
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     cancel_token: CancellationToken,
+    limiter: Arc<Hysteria2Limiter>,
 ) -> std::io::Result<()> {
     let mut sessions: FxHashMap<u32, UdpSession> = FxHashMap::default();
     let mut fragments = UdpFragments::new();
@@ -481,6 +706,7 @@ async fn run_udp_local_to_remote_loop(
                 continue;
             }
         };
+        limiter.wait_rx(packet.payload.len()).await;
         if let Some(meter) = &meter {
             meter.count_up(packet.payload.len());
         }
@@ -523,6 +749,7 @@ async fn run_udp_local_to_remote_loop(
                     connection.clone(),
                     Arc::new(client_socket),
                     &cancel_token,
+                    limiter.clone(),
                 );
                 entry.insert(session)
             }
@@ -543,6 +770,7 @@ async fn run_tcp_loop(
     connection: quinn::Connection,
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    limiter: Arc<Hysteria2Limiter>,
 ) -> std::io::Result<()> {
     let mut tasks = JoinSet::new();
     loop {
@@ -578,6 +806,7 @@ async fn run_tcp_loop(
         let resolver = resolver.clone();
         let peer = connection.remote_address();
         let meter = crate::tunnix::meter::quic_meter(connection.stable_id());
+        let limiter = limiter.clone();
         crate::network_tasks::spawn_in(&mut tasks, async move {
             let _permit = permit;
             if let Err(e) = process_tcp_stream(
@@ -587,6 +816,7 @@ async fn run_tcp_loop(
                 recv_stream,
                 peer,
                 meter,
+                limiter,
             )
             .await
             {
@@ -720,6 +950,7 @@ async fn process_tcp_stream(
     mut recv: quinn::RecvStream,
     peer: std::net::SocketAddr,
     meter: Option<Arc<crate::tunnix::ConnMeter>>,
+    limiter: Arc<Hysteria2Limiter>,
 ) -> std::io::Result<()> {
     let (remote_location, stream_reader) =
         match timeout_stream_setup(handle_tcp_header(&mut recv)).await {
@@ -730,11 +961,10 @@ async fn process_tcp_stream(
             }
         };
 
+    let quic_stream: Box<dyn AsyncStream> = Box::new(QuicStream::from(send, recv).with_peer(peer));
+    let limited_stream = BandwidthStream::wrap(quic_stream, &limiter);
     relay_tcp_stream(
-        crate::tunnix::meter::wrap_stream(
-            Box::new(QuicStream::from(send, recv).with_peer(peer)),
-            meter.as_ref(),
-        ),
+        crate::tunnix::meter::wrap_stream(limited_stream, meter.as_ref()),
         remote_location,
         stream_reader.into_unparsed_data(),
         client_proxy_selector,
@@ -869,6 +1099,7 @@ async fn read_varint(
     Ok(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_hysteria2_server(
     bind_address: SocketAddr,
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
@@ -877,13 +1108,14 @@ pub async fn start_hysteria2_server(
     resolver: Arc<dyn Resolver>,
     num_endpoints: usize,
     udp_enabled: bool,
+    bandwidth: Hysteria2Bandwidth,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
     let memory_bytes = crate::resources::configure_quic(&mut server_config, 4096, 1024);
-    Arc::get_mut(&mut server_config.transport)
-        .unwrap()
+    let transport = Arc::get_mut(&mut server_config.transport).unwrap();
+    transport
         // HTTP/3 control and QPACK streams are independent of application stream limits.
         .max_concurrent_uni_streams(1024u32.into())
         .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
@@ -897,6 +1129,9 @@ pub async fn start_hysteria2_server(
         .enable_segmentation_offload(true)
         // Lower initial RTT estimate for faster initial window growth
         .initial_rtt(Duration::from_millis(100));
+    if !bandwidth.ignore_client_bandwidth && (bandwidth.up_mbps > 0 || bandwidth.down_mbps > 0) {
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
 
     for endpoint in crate::listener_tasks::QuicListener::bind_all(
         bind_address,
@@ -939,6 +1174,7 @@ pub async fn start_hysteria2_server(
                         hysteria2_password,
                         conn,
                         udp_enabled,
+                        bandwidth,
                     )
                     .await
                     {
@@ -1215,7 +1451,15 @@ mod auth_tests {
             let cancel = token.clone();
             let task = tokio::spawn(async move {
                 let connection = server.accept().await.unwrap().await.unwrap();
-                run_udp_local_to_remote_loop(connection, selector, resolver, cancel).await.unwrap();
+                run_udp_local_to_remote_loop(
+                    connection,
+                    selector,
+                    resolver,
+                    cancel,
+                    Arc::new(Hysteria2Limiter::new(Hysteria2Bandwidth::default(), None)),
+                )
+                .await
+                .unwrap();
             });
             let connection = client.connect(address, "localhost").unwrap().await.unwrap();
             let targets = [
@@ -1303,6 +1547,7 @@ mod auth_tests {
                     "secret".into(),
                     incoming.accept().unwrap(),
                     true,
+                    Hysteria2Bandwidth::default(),
                 )
                 .await
             });
@@ -1334,5 +1579,44 @@ mod auth_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn hysteria2_cc_rx_header_and_single_sided_zero_bandwidth() {
+        assert_eq!(
+            cc_rx_header_value(Hysteria2Bandwidth {
+                up_mbps: 100,
+                down_mbps: 200,
+                ignore_client_bandwidth: false,
+            }),
+            "25000000"
+        );
+        assert_eq!(
+            cc_rx_header_value(Hysteria2Bandwidth {
+                up_mbps: 100,
+                down_mbps: 200,
+                ignore_client_bandwidth: true,
+            }),
+            "auto"
+        );
+        assert_eq!(
+            cc_rx_header_value(Hysteria2Bandwidth {
+                up_mbps: 100,
+                down_mbps: 0,
+                ignore_client_bandwidth: false,
+            }),
+            "auto"
+        );
+        // Single-sided 0 must leave the 0 direction unbounded without failing auth
+        let up_only = Hysteria2Limiter::new(
+            Hysteria2Bandwidth {
+                up_mbps: 100,
+                down_mbps: 0,
+                ignore_client_bandwidth: false,
+            },
+            None,
+        );
+        assert!(up_only.tx.is_some());
+        assert!(up_only.rx.is_none());
     }
 }

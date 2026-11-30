@@ -28,12 +28,24 @@ use crate::tcp::tcp_handler::{
 #[derive(Debug)]
 pub struct WebsocketServerTarget {
     pub matching_path: Option<String>,
+    pub matching_host: Option<String>,
     pub matching_headers: Option<FxHashMap<String, String>>,
+    pub trusted_x_forwarded_for: Vec<String>,
     pub early_data: EarlyData,
     pub ping_type: WebsocketPingType,
     // tunnix: websocket or httpupgrade (grpc uses its own handler)
     pub mode: crate::config::WebsocketMode,
     pub handler: Box<dyn TcpServerHandler>,
+}
+
+fn host_matches(expected: &str, actual: &str) -> bool {
+    let Ok(exp) = expected.parse::<http::uri::Authority>() else {
+        return expected.eq_ignore_ascii_case(actual);
+    };
+    let Ok(act) = actual.parse::<http::uri::Authority>() else {
+        return false;
+    };
+    exp.host().eq_ignore_ascii_case(act.host())
 }
 
 #[derive(Debug)]
@@ -190,7 +202,9 @@ mod request_tests {
         let handler = WebsocketTcpServerHandler::new(vec![WebsocketServerTarget {
             early_data: EarlyData::default(),
             matching_path: None,
+            matching_host: None,
             matching_headers: None,
+            trusted_x_forwarded_for: Vec::new(),
             ping_type: WebsocketPingType::Disabled,
             mode: Default::default(),
             // SOCKS reads the client's greeting before writing anything.
@@ -318,7 +332,17 @@ impl TcpServerHandler for WebsocketTcpServerHandler {
                     Some(path) => path == request_path,
                     None => true,
                 };
+                let host_ok = target
+                    .matching_host
+                    .as_deref()
+                    .filter(|h| !h.is_empty())
+                    .is_none_or(|expected| {
+                        request_headers
+                            .get("host")
+                            .is_some_and(|actual| host_matches(expected, actual))
+                    });
                 path_matches
+                    && host_ok
                     && target.matching_headers.as_ref().is_none_or(|headers| {
                         headers
                             .iter()
@@ -405,13 +429,40 @@ impl TcpServerHandler for WebsocketTcpServerHandler {
             String::new()
         };
 
+        let effective_peer = crate::tunnix::xff::apply_trusted_x_forwarded_for_map(
+            &request_headers,
+            &server_target.trusted_x_forwarded_for,
+            server_stream.peer_addr(),
+        );
+        let peer_overridden = effective_peer != server_stream.peer_addr();
+        if let Some(addr) = effective_peer
+            && peer_overridden
+            && let Some(meter) = crate::tunnix::meter::current()
+        {
+            meter.set_peer(addr);
+        }
+        let wrap_peer = |s: Box<dyn AsyncStream>| -> Box<dyn AsyncStream> {
+            if peer_overridden {
+                Box::new(crate::tunnix::xff::PeerOverrideStream::new(s, effective_peer))
+            } else {
+                s
+            }
+        };
+
         if *mode == crate::config::WebsocketMode::Httpupgrade {
             // tunnix: HTTPUpgrade (Xray): 101 then raw bytes, no WebSocket framing.
-            server_stream
-                .write_all(
-                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            let accept_hdr = if !websocket_key.is_empty() {
+                format!(
+                    "Sec-WebSocket-Accept: {}\r\n",
+                    create_websocket_key_response(websocket_key)
                 )
-                .await?;
+            } else {
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{accept_hdr}\r\n"
+            );
+            server_stream.write_all(response.as_bytes()).await?;
             server_stream.flush().await?;
             let mut initial = prefix;
             initial.extend_from_slice(stream_reader.unparsed_data());
@@ -420,7 +471,7 @@ impl TcpServerHandler for WebsocketTcpServerHandler {
             } else {
                 Box::new(PrependStream::new(server_stream, Some(initial.into_boxed_slice())))
             };
-            let mut result = handler.setup_server_stream(stream).await?;
+            let mut result = handler.setup_server_stream(wrap_peer(stream)).await?;
             result.set_need_initial_flush(true);
             return Ok(result);
         }
@@ -458,7 +509,7 @@ impl TcpServerHandler for WebsocketTcpServerHandler {
             ))
         };
 
-        let mut result = handler.setup_server_stream(websocket_stream).await?;
+        let mut result = handler.setup_server_stream(wrap_peer(websocket_stream)).await?;
         result.set_need_initial_flush(true);
         Ok(result)
     }

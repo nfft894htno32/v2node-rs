@@ -44,7 +44,10 @@ async fn run_tcp_server(
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
 ) -> std::io::Result<()> {
-    let TcpConfig { no_delay } = tcp_config;
+    let TcpConfig {
+        no_delay,
+        accept_proxy_protocol,
+    } = tcp_config;
 
     let mut tasks = crate::listener_tasks::ListenerTasks::new();
 
@@ -79,11 +82,27 @@ async fn run_tcp_server(
 
         let cloned_resolver = resolver.clone();
         let cloned_handler = server_handler.clone();
-        // tunnix: meter every accepted connection; handlers bind the user after auth.
-        let meter = crate::tunnix::ConnMeter::new(Some(addr));
-        let stream = crate::tunnix::MeteredStream::new(stream, meter.clone());
         tasks.spawn(async move {
             let _permit = permit;
+            let (effective_addr, wrapped_stream): (SocketAddr, Box<dyn AsyncStream>) =
+                if accept_proxy_protocol {
+                    match super::proxy_protocol::accept_proxy_protocol(stream).await {
+                        Ok((parsed, wrapped)) => (parsed.unwrap_or(addr), wrapped),
+                        Err(e) => {
+                            if crate::tunnix::is_client_gone(&e) {
+                                debug!("{}:{} closed during PROXY header: {}", addr.ip(), addr.port(), e);
+                            } else {
+                                warn!("{}:{} invalid PROXY protocol header: {}", addr.ip(), addr.port(), e);
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    (addr, Box::new(stream))
+                };
+            // tunnix: meter every accepted connection; handlers bind the user after auth.
+            let meter = crate::tunnix::ConnMeter::new(Some(effective_addr));
+            let stream = crate::tunnix::MeteredStream::new(wrapped_stream, meter.clone());
             let result = crate::tunnix::meter::scope(
                 meter,
                 process_stream(stream, cloned_handler, cloned_resolver),
@@ -92,12 +111,12 @@ async fn run_tcp_server(
             // tunnix: routine client disconnects at debug level, other failures as warnings.
             if let Err(e) = result {
                 if crate::tunnix::is_client_gone(&e) {
-                    debug!("{}:{} closed by client: {}", addr.ip(), addr.port(), e);
+                    debug!("{}:{} closed by client: {}", effective_addr.ip(), effective_addr.port(), e);
                 } else {
-                    warn!("{}:{} finished with error: {}", addr.ip(), addr.port(), e);
+                    warn!("{}:{} finished with error: {}", effective_addr.ip(), effective_addr.port(), e);
                 }
             } else {
-                debug!("{}:{} finished successfully", addr.ip(), addr.port());
+                debug!("{}:{} finished successfully", effective_addr.ip(), effective_addr.port());
             }
         });
     }
@@ -220,7 +239,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                         remote_location.clone(),
                         initial_remote_data.map_or_else(Vec::new, |data| data.into_vec()),
                     )?
-                    .with_source(source);
+                    .with_source(server_stream.peer_addr().or(source));
                     if prepared.needs_sniff_read() {
                         crate::util::timeout_stream_setup(async {
                             let response = connection_success_response.take();
@@ -353,6 +372,9 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                     .await?;
                     server_need_initial_flush = false;
                 }
+                let source = crate::tunnix::meter::current()
+                    .and_then(|m| m.peer())
+                    .or(source);
                 prepared
                     .route(&mut server_stream, &proxy_selector, &resolver)
                     .await?

@@ -27,6 +27,7 @@ pub struct RealityServerTarget {
     pub private_key: [u8; 32],
     pub short_ids: Vec<[u8; 8]>,
     pub dest: NetLocation,
+    pub xver: u8,
     pub max_time_diff: Option<u64>, // in milliseconds
     pub min_client_version: Option<[u8; 3]>,
     pub max_client_version: Option<[u8; 3]>,
@@ -93,6 +94,20 @@ pub async fn setup_reality_server_stream(
         target.dest,
         client_hello_frame.len()
     );
+
+    if target.xver == 1 {
+        let pp = crate::tcp::proxy_protocol::encode_proxy_protocol_v1(
+            server_stream.peer_addr(),
+            server_stream.local_addr(),
+        );
+        write_all(&mut dest_stream, &pp).await?;
+    } else if target.xver == 2 {
+        let pp = crate::tcp::proxy_protocol::encode_proxy_protocol_v2(
+            server_stream.peer_addr(),
+            server_stream.local_addr(),
+        );
+        write_all(&mut dest_stream, &pp).await?;
+    }
 
     write_all(&mut dest_stream, client_hello_frame).await?;
     dest_stream.flush().await?;

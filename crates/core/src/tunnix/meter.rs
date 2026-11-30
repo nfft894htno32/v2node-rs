@@ -22,7 +22,7 @@ use crate::async_stream::{AsyncPing, AsyncStream};
 
 #[derive(Debug)]
 pub struct ConnMeter {
-    peer: Option<SocketAddr>,
+    peer: parking_lot::RwLock<Option<SocketAddr>>,
     user: OnceLock<Arc<User>>,
     /// Traffic is counted on the outbound side (payload), like Xray; the inbound
     /// wrapper then only enforces limits.
@@ -32,10 +32,18 @@ pub struct ConnMeter {
 impl ConnMeter {
     pub fn new(peer: Option<SocketAddr>) -> Arc<Self> {
         Arc::new(Self {
-            peer,
+            peer: parking_lot::RwLock::new(peer),
             user: OnceLock::new(),
             payload_only: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub fn set_peer(&self, peer: SocketAddr) {
+        *self.peer.write() = Some(peer);
+    }
+
+    pub fn peer(&self) -> Option<SocketAddr> {
+        *self.peer.read()
     }
 
     pub fn user(&self) -> Option<&Arc<User>> {
@@ -65,6 +73,11 @@ impl ConnMeter {
     fn payload_only(&self) -> bool {
         self.payload_only.load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// The current connection's meter (whether or not a user is bound yet).
+pub fn current() -> Option<Arc<ConnMeter>> {
+    METER.try_with(Arc::clone).ok()
 }
 
 /// The current connection's meter when a user is bound to it.
@@ -234,7 +247,7 @@ pub fn bind_user_to(
             "user removed",
         ));
     }
-    let ip = meter.and_then(|m| m.peer).map(|addr| addr.ip());
+    let ip = meter.and_then(|m| m.peer()).map(|addr| addr.ip());
     if !store.admit(user, ip) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

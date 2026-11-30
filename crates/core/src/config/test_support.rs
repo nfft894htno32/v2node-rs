@@ -141,6 +141,30 @@ impl Inline for ResolvedServerProxyConfig {
             ServerProxyConfig::Websocket { targets } => Self::Websocket {
                 targets: Box::new(one(*targets, ResolvedWebsocketServerConfig::inline)),
             },
+            ServerProxyConfig::TcpHttpObfs {
+                paths,
+                host,
+                response_headers,
+                protocol,
+            } => Self::TcpHttpObfs {
+                paths,
+                host,
+                response_headers,
+                protocol: Box::new(Self::inline(*protocol)),
+            },
+            ServerProxyConfig::Http2 {
+                path,
+                hosts,
+                headers,
+                trusted_x_forwarded_for,
+                protocol,
+            } => Self::Http2 {
+                path,
+                hosts,
+                headers,
+                trusted_x_forwarded_for,
+                protocol: Box::new(Self::inline(*protocol)),
+            },
             ServerProxyConfig::Http { username, password } => Self::Http { username, password },
             ServerProxyConfig::Socks {
                 username,
@@ -206,18 +230,26 @@ impl Inline for ResolvedServerProxyConfig {
             ServerProxyConfig::Hysteria2 {
                 password,
                 udp_enabled,
+                up_mbps,
+                down_mbps,
+                ignore_client_bandwidth,
             } => Self::Hysteria2 {
                 password,
                 udp_enabled,
+                up_mbps,
+                down_mbps,
+                ignore_client_bandwidth,
             },
             ServerProxyConfig::TuicV5 {
                 uuid,
                 password,
                 zero_rtt_handshake,
+                congestion_control,
             } => Self::TuicV5 {
                 uuid,
                 password,
                 zero_rtt_handshake,
+                congestion_control,
             },
             ServerProxyConfig::Mixed {
                 username,
@@ -274,6 +306,8 @@ impl Inline for ResolvedTlsServerConfig {
             client_fingerprints: source.client_fingerprints,
             vision: source.vision,
             protocol: ResolvedServerProxyConfig::inline(source.protocol),
+            ech_key: source.ech_key,
+            ech_config: source.ech_config,
             override_rules: rules(source.override_rules),
         }
     }
@@ -284,7 +318,9 @@ impl Inline for ResolvedWebsocketServerConfig {
     fn inline(source: Self::Source) -> Self {
         Self {
             matching_path: source.matching_path,
+            matching_host: source.matching_host,
             matching_headers: source.matching_headers,
+            trusted_x_forwarded_for: source.trusted_x_forwarded_for,
             max_early_data: source.max_early_data,
             early_data_header_name: source.early_data_header_name,
             protocol: ResolvedServerProxyConfig::inline(source.protocol),
@@ -327,6 +363,7 @@ impl Inline for ResolvedRealityServerConfig {
             private_key: source.private_key,
             short_ids: source.short_ids,
             dest: source.dest,
+            xver: source.xver,
             max_time_diff: source.max_time_diff,
             min_client_version: source.min_client_version,
             max_client_version: source.max_client_version,
@@ -371,11 +408,22 @@ impl Inline for ResolvedXhttpServerConfig {
             mode: source.mode,
             http_version: source.http_version,
             x_padding_bytes: source.x_padding_bytes,
+            x_padding_obfs_mode: source.x_padding_obfs_mode,
+            x_padding_placement: source.x_padding_placement,
+            x_padding_key: source.x_padding_key,
+            x_padding_header: source.x_padding_header,
+            x_padding_method: source.x_padding_method,
             sc_max_each_post_bytes: source.sc_max_each_post_bytes,
             sc_max_buffered_posts: source.sc_max_buffered_posts,
+            sc_min_posts_interval_ms: source.sc_min_posts_interval_ms,
             sc_stream_up_server_secs: source.sc_stream_up_server_secs,
             server_max_header_bytes: source.server_max_header_bytes,
             no_sse_header: source.no_sse_header,
+            no_grpc_header: source.no_grpc_header,
+            headers: source.headers,
+            xmux: source.xmux,
+            download_settings: source.download_settings,
+            trusted_x_forwarded_for: source.trusted_x_forwarded_for,
             limits: source.limits,
             protocol: Box::new(ResolvedServerProxyConfig::inline(*source.protocol)),
         }

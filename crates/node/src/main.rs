@@ -129,6 +129,7 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
         .with_context(|| format!("create {}", config.data_dir.display()))?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()?;
     let result = runtime.block_on(async move {
@@ -171,14 +172,18 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
             }
         }
         info!("core config ready at {}", core.path().display());
-        let served = shoes::tunnix::run_server(vec![core.path().display().to_string()]).await;
+        let core_path = core.path().display().to_string();
+        let served = tokio::spawn(async move { shoes::tunnix::run_server(vec![core_path]).await })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|res| res.map_err(anyhow::Error::from));
 
         // Core stopped (signal or fatal error): flush traffic before exiting.
         let _ = shutdown_tx.send(true);
         for t in tasks {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(10), t).await;
         }
-        served.map_err(anyhow::Error::from)
+        served
     });
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
     result

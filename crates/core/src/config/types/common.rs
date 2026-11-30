@@ -20,6 +20,10 @@ pub fn is_true(b: &bool) -> bool {
     *b
 }
 
+pub fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 pub fn default_reality_client_short_id() -> String {
     DEFAULT_REALITY_SHORT_ID.to_string()
 }

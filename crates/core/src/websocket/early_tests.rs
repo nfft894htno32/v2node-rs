@@ -228,7 +228,9 @@ impl TcpServerHandler for PassThrough {
 fn target(path: &str, max: usize, header: Option<&str>) -> WebsocketServerTarget {
     WebsocketServerTarget {
         matching_path: Some(path.into()),
+        matching_host: None,
         matching_headers: None,
+        trusted_x_forwarded_for: Vec::new(),
         early_data: EarlyData::new(max, header),
         ping_type: WebsocketPingType::Disabled,
         mode: Default::default(),
@@ -1621,4 +1623,55 @@ async fn transport_metadata_survives_upgrade_and_prefix_wrapping() {
         ws,
         Some(Box::from(b"prefix".as_slice())),
     ));
+}
+
+#[tokio::test]
+async fn websocket_and_httpupgrade_host_matching_accept_header_and_xff() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut t = target("/ws", 0, None);
+    t.matching_host = Some("ws.example.com".to_string());
+    t.trusted_x_forwarded_for = vec!["127.0.0.1".to_string()];
+    let handler = WebsocketTcpServerHandler::new(vec![t]);
+
+    // 1. Mismatched Host rejected
+    let (srv, mut cli) = tokio::io::duplex(2048);
+    cli.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: evil.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert!(handler.setup_server_stream(Box::new(srv)).await.is_err());
+
+    // 2. HTTPUpgrade with Sec-WebSocket-Key returns Sec-WebSocket-Accept + preserves XFF peer
+    let mut up_t = target("/up", 0, None);
+    up_t.mode = crate::config::WebsocketMode::Httpupgrade;
+    up_t.matching_host = Some("up.example.com".to_string());
+    up_t.trusted_x_forwarded_for = vec!["127.0.0.1".to_string()];
+    let up_handler = WebsocketTcpServerHandler::new(vec![up_t]);
+
+    let (srv, mut cli) = tokio::io::duplex(4096);
+    let trusted: std::net::SocketAddr = "127.0.0.1:44444".parse().unwrap();
+    let srv_wrapped = Box::new(crate::tunnix::xff::PeerOverrideStream::new(
+        Box::new(srv),
+        Some(trusted),
+    ));
+    let task = tokio::spawn(async move { up_handler.setup_server_stream(srv_wrapped).await });
+    cli.write_all(
+        b"GET /up HTTP/1.1\r\nHost: UP.EXAMPLE.COM:443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Forwarded-For: 198.51.100.42\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp = vec![0u8; 512];
+    let n = cli.read(&mut resp).await.unwrap();
+    let s = String::from_utf8_lossy(&resp[..n]);
+    assert!(s.contains("101 Switching Protocols"));
+    assert!(s.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    let TcpServerSetupResult::TcpForward { stream, .. } = task.await.unwrap().unwrap() else {
+        panic!("expected TcpForward");
+    };
+    assert_eq!(
+        stream.peer_addr(),
+        Some("198.51.100.42:44444".parse().unwrap())
+    );
 }

@@ -1082,9 +1082,15 @@ fn resolve_server_config(
             Some(ServerQuicConfig {
                 ref mut client_fingerprints,
                 ref mut num_endpoints,
+                ref ech_key,
+                ref ech_config,
                 ..
             }) => {
                 normalize_fingerprints(client_fingerprints, "Client")?;
+                crate::certificates::ech::parse_server_ech_configs(
+                    ech_key.as_deref(),
+                    ech_config.as_deref(),
+                )?;
 
                 if *num_endpoints == 0 {
                     *num_endpoints = get_num_threads();
@@ -1776,8 +1782,23 @@ fn validate_server_proxy_scalars(
             parse_uuid(user_id)?;
             validate_vmess_cipher(cipher)?;
         }
-        ServerProxyConfig::TuicV5 { uuid, .. } => {
+        ServerProxyConfig::TuicV5 {
+            uuid,
+            congestion_control,
+            ..
+        } => {
             parse_uuid(uuid)?;
+            if let Some(cc) = congestion_control.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !matches!(
+                    cc.to_ascii_lowercase().as_str(),
+                    "bbr" | "cubic" | "new_reno" | "newreno"
+                )
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Unsupported TUIC congestion_control: {cc}"),
+                ));
+            }
         }
         ServerProxyConfig::Trojan { shadowsocks, .. } => {
             if matches!(shadowsocks, Some(ShadowsocksConfig::Aead2022 { .. })) {
@@ -1818,11 +1839,22 @@ fn resolve_server_proxy_config(
                 mode: config.mode,
                 http_version: config.http_version,
                 x_padding_bytes: config.x_padding_bytes,
+                x_padding_obfs_mode: config.x_padding_obfs_mode,
+                x_padding_placement: config.x_padding_placement,
+                x_padding_key: config.x_padding_key,
+                x_padding_header: config.x_padding_header,
+                x_padding_method: config.x_padding_method,
                 sc_max_each_post_bytes: config.sc_max_each_post_bytes,
                 sc_max_buffered_posts: config.sc_max_buffered_posts,
+                sc_min_posts_interval_ms: config.sc_min_posts_interval_ms,
                 sc_stream_up_server_secs: config.sc_stream_up_server_secs,
                 server_max_header_bytes: config.server_max_header_bytes,
                 no_sse_header: config.no_sse_header,
+                no_grpc_header: config.no_grpc_header,
+                headers: config.headers,
+                xmux: config.xmux,
+                download_settings: config.download_settings,
+                trusted_x_forwarded_for: config.trusted_x_forwarded_for,
                 limits: config.limits,
                 protocol,
             })
@@ -1848,7 +1880,9 @@ fn resolve_server_proxy_config(
                     resolve_rules(config.override_rules, groups, rules, pems, limits)?;
                 Ok::<_, std::io::Error>(ResolvedWebsocketServerConfig {
                     matching_path: config.matching_path,
+                    matching_host: config.matching_host,
                     matching_headers: config.matching_headers,
+                    trusted_x_forwarded_for: config.trusted_x_forwarded_for,
                     max_early_data: config.max_early_data,
                     early_data_header_name: config.early_data_header_name,
                     protocol,
@@ -1859,6 +1893,50 @@ fn resolve_server_proxy_config(
             })?;
             ResolvedServerProxyConfig::Websocket {
                 targets: Box::new(targets),
+            }
+        }
+        ServerProxyConfig::TcpHttpObfs {
+            paths,
+            host,
+            response_headers,
+            protocol,
+        } => {
+            let protocol = Box::new(resolve_server_proxy_config(
+                *protocol,
+                groups,
+                rules,
+                pems,
+                limits,
+                ServerProtocolContext::Stream,
+            )?);
+            ResolvedServerProxyConfig::TcpHttpObfs {
+                paths,
+                host,
+                response_headers,
+                protocol,
+            }
+        }
+        ServerProxyConfig::Http2 {
+            path,
+            hosts,
+            headers,
+            trusted_x_forwarded_for,
+            protocol,
+        } => {
+            let protocol = Box::new(resolve_server_proxy_config(
+                *protocol,
+                groups,
+                rules,
+                pems,
+                limits,
+                ServerProtocolContext::Stream,
+            )?);
+            ResolvedServerProxyConfig::Http2 {
+                path,
+                hosts,
+                headers,
+                trusted_x_forwarded_for,
+                protocol,
             }
         }
         ServerProxyConfig::Tls {
@@ -1996,6 +2074,12 @@ fn resolve_server_proxy_config(
                 )?;
                 let override_rules =
                     resolve_rules(config.override_rules, groups, rules, pems, limits)?;
+                if config.xver > 2 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("REALITY xver must be 0, 1, or 2 (got {})", config.xver),
+                    ));
+                }
                 reality.insert(
                     name,
                     ResolvedRealityServerConfig {
@@ -2003,6 +2087,7 @@ fn resolve_server_proxy_config(
                         private_key: config.private_key,
                         short_ids: config.short_ids,
                         dest: config.dest,
+                        xver: config.xver,
                         max_time_diff: config.max_time_diff,
                         min_client_version: config.min_client_version,
                         max_client_version: config.max_client_version,
@@ -2099,18 +2184,26 @@ fn resolve_server_proxy_config(
         ServerProxyConfig::Hysteria2 {
             password,
             udp_enabled,
+            up_mbps,
+            down_mbps,
+            ignore_client_bandwidth,
         } => ResolvedServerProxyConfig::Hysteria2 {
             password,
             udp_enabled,
+            up_mbps,
+            down_mbps,
+            ignore_client_bandwidth,
         },
         ServerProxyConfig::TuicV5 {
             uuid,
             password,
             zero_rtt_handshake,
+            congestion_control,
         } => ResolvedServerProxyConfig::TuicV5 {
             uuid,
             password,
             zero_rtt_handshake,
+            congestion_control,
         },
         ServerProxyConfig::Mixed {
             username,
@@ -2156,6 +2249,10 @@ fn resolve_tls_server(
         config.certificate_binding.as_ref(),
     )?;
     normalize_fingerprints(&mut config.client_fingerprints, "Client")?;
+    crate::certificates::ech::parse_server_ech_configs(
+        config.ech_key.as_deref(),
+        config.ech_config.as_deref(),
+    )?;
     let protocol = resolve_server_proxy_config(
         config.protocol,
         groups,
@@ -2176,6 +2273,8 @@ fn resolve_tls_server(
         client_fingerprints: config.client_fingerprints,
         vision: config.vision,
         protocol,
+        ech_key: config.ech_key,
+        ech_config: config.ech_config,
         override_rules,
     })
 }

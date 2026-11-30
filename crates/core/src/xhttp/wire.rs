@@ -4,7 +4,93 @@ use base64::Engine;
 use http::{HeaderMap, Method, Request, StatusCode};
 use subtle::ConstantTimeEq;
 
-use crate::config::xhttp::{ResolvedXhttpClientConfig, ResolvedXhttpServerConfig, XhttpMode};
+use crate::config::xhttp::{
+    ResolvedXhttpClientConfig, ResolvedXhttpServerConfig, XhttpMode, XpaddingMethod,
+    XpaddingPlacement,
+};
+
+/// RFC 7541 Appendix B HPACK static Huffman code bit lengths (indexed by byte 0..=255).
+const HPACK_HUFFMAN_BIT_LENGTHS: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
+    5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
+    6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
+    23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
+    21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
+    22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
+    21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
+    22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
+
+/// Exact RFC 7541 Appendix B HPACK Huffman encoded byte length (`ceil(sum_bits / 8)`).
+pub fn hpack_huffman_encoded_len(value: &str) -> usize {
+    let bits: usize = value
+        .as_bytes()
+        .iter()
+        .map(|&b| usize::from(HPACK_HUFFMAN_BIT_LENGTHS[usize::from(b)]))
+        .sum();
+    bits.div_ceil(8)
+}
+
+pub fn generate_tokenish_padding(target_huffman_bytes: usize) -> String {
+    if target_huffman_bytes == 0 {
+        return String::new();
+    }
+    const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    const TOLERANCE: isize = 2;
+    let initial_len = ((target_huffman_bytes as f64) / 0.8).ceil().max(1.0) as usize;
+    let mut s = String::with_capacity(initial_len + 16);
+    for _ in 0..initial_len {
+        let idx = rand::random_range(0..BASE62.len());
+        s.push(BASE62[idx] as char);
+    }
+    let mut adjust = 'X';
+    let max_iters = target_huffman_bytes.max(150);
+    for _ in 0..max_iters {
+        let cur = hpack_huffman_encoded_len(&s) as isize;
+        let diff = cur - (target_huffman_bytes as isize);
+        if diff.abs() <= TOLERANCE {
+            return s;
+        }
+        if diff < 0 {
+            let step = (-diff) as usize;
+            if step > 16 {
+                for _ in 0..step {
+                    s.push(adjust);
+                    adjust = if adjust == 'X' { 'Z' } else { 'X' };
+                }
+            } else {
+                s.push(adjust);
+                adjust = if adjust == 'X' { 'Z' } else { 'X' };
+            }
+        } else if s.len() > 1 {
+            let step = (diff as usize).min(s.len() - 1);
+            if step > 16 {
+                s.truncate(s.len() - step);
+            } else {
+                s.pop();
+            }
+        } else {
+            return s;
+        }
+    }
+    s
+}
+
+pub fn generate_padding(config: &ResolvedXhttpServerConfig) -> String {
+    let len = sample(config.x_padding_bytes.bounds((100, 1000), false).unwrap()) as usize;
+    if config.x_padding_obfs_mode && config.x_padding_method == XpaddingMethod::Tokenish {
+        let p = generate_tokenish_padding(len);
+        if p.is_empty() {
+            "X".repeat(len)
+        } else {
+            p
+        }
+    } else {
+        "X".repeat(len)
+    }
+}
 
 const PATH_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
@@ -123,10 +209,82 @@ pub fn has_matching_headers(config: &ResolvedXhttpServerConfig, headers: &Header
     })
 }
 
-fn query_padding(query: &str) -> Option<String> {
+fn query_padding_key(query: &str, key: &str) -> Option<String> {
     url::form_urlencoded::parse(query.as_bytes())
-        .find(|(name, _)| name == "x_padding")
+        .find(|(name, _)| name == key)
         .map(|(_, value)| value.into_owned())
+}
+
+fn cookie_padding_key(headers: &HeaderMap, key: &str) -> Option<String> {
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|v| v.trim().split_once('='))
+        .find(|(name, _)| name.trim() == key)
+        .map(|(_, val)| val.trim().trim_matches('"').to_string())
+        .filter(|val| !val.is_empty())
+}
+
+fn extract_xpadding_obfs(config: &ResolvedXhttpServerConfig, request: &Request<()>) -> Option<String> {
+    let key = config.x_padding_key.as_str();
+    let check_cookie = || cookie_padding_key(request.headers(), key);
+    let check_header = || {
+        request
+            .headers()
+            .get(config.x_padding_header.as_str())
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let check_query_in_header = || {
+        if let Some(header_val) = request
+            .headers()
+            .get(config.x_padding_header.as_str())
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            && let Some(query_val) = url::Url::parse("http://localhost/")
+                .ok()
+                .and_then(|base| base.join(header_val).ok())
+                .and_then(|u| query_padding_key(u.query().unwrap_or(""), key))
+                .filter(|v| !v.is_empty())
+        {
+            return Some(query_val);
+        }
+        if let Some(referer_val) = request
+            .headers()
+            .get(http::header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            && let Some(query_val) = url::Url::parse("http://localhost/")
+                .ok()
+                .and_then(|base| base.join(referer_val).ok())
+                .and_then(|u| query_padding_key(u.query().unwrap_or(""), key))
+                .filter(|v| !v.is_empty())
+        {
+            return Some(query_val);
+        }
+        None
+    };
+    let check_query = || {
+        query_padding_key(request.uri().query().unwrap_or(""), key).filter(|v| !v.is_empty())
+    };
+
+    // Check configured placement first so unrelated headers/cookies cannot shadow it.
+    let primary = match config.x_padding_placement {
+        XpaddingPlacement::Cookie => check_cookie(),
+        XpaddingPlacement::Header => check_header(),
+        XpaddingPlacement::QueryInHeader => check_query_in_header(),
+        XpaddingPlacement::Query => check_query(),
+    };
+    if primary.is_some() {
+        return primary;
+    }
+
+    check_cookie()
+        .or_else(check_query_in_header)
+        .or_else(check_query)
 }
 
 pub fn classify(
@@ -134,6 +292,14 @@ pub fn classify(
     path: &Path,
     request: &Request<()>,
 ) -> Result<Kind, StatusCode> {
+    classify_with_obfs(config, path, request).map(|(kind, _)| kind)
+}
+
+pub fn classify_with_obfs(
+    config: &ResolvedXhttpServerConfig,
+    path: &Path,
+    request: &Request<()>,
+) -> Result<(Kind, bool), StatusCode> {
     if let Some(host) = config.host.as_ref().filter(|host| !host.is_empty()) {
         let actual = request
             .uri()
@@ -163,24 +329,39 @@ pub fn classify(
         return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
     }
     if request.method() == Method::OPTIONS {
-        return Ok(Kind::Options);
+        return Ok((Kind::Options, false));
     }
-    let padding = match request.headers().get("referer").filter(|v| !v.is_empty()) {
-        Some(referer) => referer
-            .to_str()
-            .ok()
-            .and_then(|v| url::Url::parse("http://localhost/").ok()?.join(v).ok())
-            .and_then(|u| query_padding(u.query().unwrap_or(""))),
-        None => query_padding(request.uri().query().unwrap_or("")),
+    let padding = if config.x_padding_obfs_mode {
+        extract_xpadding_obfs(config, request)
+    } else {
+        match request.headers().get("referer").filter(|v| !v.is_empty()) {
+            Some(referer) => referer
+                .to_str()
+                .ok()
+                .and_then(|v| url::Url::parse("http://localhost/").ok()?.join(v).ok())
+                .and_then(|u| query_padding_key(u.query().unwrap_or(""), "x_padding")),
+            None => query_padding_key(request.uri().query().unwrap_or(""), "x_padding"),
+        }
     }
     .ok_or(StatusCode::BAD_REQUEST)?;
     let (min, max) = config
         .x_padding_bytes
         .bounds((100, 1000), false)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if padding.is_empty() || padding.len() < min as usize || padding.len() > max as usize {
+    if padding.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if config.x_padding_obfs_mode && config.x_padding_method == XpaddingMethod::Tokenish {
+        let enc_len = hpack_huffman_encoded_len(&padding);
+        let min_tol = (min as usize).saturating_sub(2);
+        let max_tol = (max as usize).saturating_add(2);
+        if enc_len < min_tol || enc_len > max_tol {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    } else if padding.len() < min as usize || padding.len() > max as usize {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let obfs_padding_accepted = config.x_padding_obfs_mode;
     let mut segments = suffix.split('/');
     let session = segments.next().unwrap_or("");
     let sequence = segments.next().unwrap_or("");
@@ -199,7 +380,7 @@ pub fn classify(
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        return Ok(Kind::One);
+        return Ok((Kind::One, obfs_padding_accepted));
     }
     if !sequence.is_empty() {
         if !(auto || mode == XhttpMode::PacketUp) {
@@ -211,16 +392,19 @@ pub fn classify(
         if !sequence.bytes().all(|c| c.is_ascii_digit()) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        return Ok(Kind::Packet(
-            session.into(),
-            sequence.parse().map_err(|_| StatusCode::BAD_REQUEST)?,
+        return Ok((
+            Kind::Packet(
+                session.into(),
+                sequence.parse().map_err(|_| StatusCode::BAD_REQUEST)?,
+            ),
+            obfs_padding_accepted,
         ));
     }
     if request.method() == Method::GET && mode != XhttpMode::StreamOne {
-        return Ok(Kind::Download(session.into()));
+        return Ok((Kind::Download(session.into()), obfs_padding_accepted));
     }
     if request.method() == Method::POST && (auto || mode == XhttpMode::StreamUp) {
-        return Ok(Kind::Upload(session.into()));
+        return Ok((Kind::Upload(session.into()), obfs_padding_accepted));
     }
     Err(StatusCode::BAD_REQUEST)
 }
@@ -539,5 +723,119 @@ mod tests {
         assert_eq!(header_payload(&headers).unwrap(), b"abcdef");
         headers.insert("x-data-0", "**".parse().unwrap());
         assert!(header_payload(&headers).is_err());
+    }
+
+    #[test]
+    fn xpadding_obfs_mode_tokenish_huffman_and_four_placements() {
+        use super::{XpaddingMethod, XpaddingPlacement};
+
+        // Exact RFC 7541 Huffman length check: '0' is 5 bits, 4x '0' = 20 bits -> ceil(20/8) = 3 bytes
+        assert_eq!(hpack_huffman_encoded_len("0000"), 3);
+        let tok = generate_tokenish_padding(64);
+        let h_len = hpack_huffman_encoded_len(&tok);
+        assert!((62..=66).contains(&h_len), "tokenish Huffman len {h_len}");
+
+        for placement in [
+            XpaddingPlacement::QueryInHeader,
+            XpaddingPlacement::Header,
+            XpaddingPlacement::Cookie,
+            XpaddingPlacement::Query,
+        ] {
+            let mut server: ResolvedXhttpServerConfig = crate::config::test_support::from_json(
+                serde_json::json!({"path": "/x", "protocol": {"type": "socks"}}),
+            )
+            .unwrap();
+            server.x_padding_obfs_mode = true;
+            server.x_padding_placement = placement;
+            server.x_padding_key = "x_pad".to_string();
+            server.x_padding_header = "X-Pad".to_string();
+            server.x_padding_method = XpaddingMethod::Tokenish;
+            server.x_padding_bytes = crate::config::xhttp::XhttpRange::Range("40-80".to_string());
+
+            let path = Path::new(&server.path).unwrap();
+            let valid_pad = generate_tokenish_padding(60);
+            let mut builder = Request::builder().method("GET").uri("/x/sess");
+            match placement {
+                XpaddingPlacement::QueryInHeader => {
+                    builder = builder.header("referer", format!("https://example.com/?x_pad={valid_pad}"));
+                }
+                XpaddingPlacement::Header => {
+                    builder = builder.header("x-pad", valid_pad.as_str());
+                }
+                XpaddingPlacement::Cookie => {
+                    builder = builder.header("cookie", format!("a=1; x_pad={valid_pad}"));
+                }
+                XpaddingPlacement::Query => {
+                    builder = builder.uri(format!("/x/sess?x_pad={valid_pad}"));
+                }
+            }
+            let req = builder.body(()).unwrap();
+            let (kind, obfs_accepted) = classify_with_obfs(&server, &path, &req).unwrap();
+            assert_eq!(kind, Kind::Download("sess".into()));
+            assert!(obfs_accepted);
+
+            // Too-short Huffman length (beyond ±2 tolerance) rejected cleanly
+            let bad_req = match placement {
+                XpaddingPlacement::QueryInHeader => Request::builder()
+                    .method("GET")
+                    .uri("/x/sess")
+                    .header("referer", "https://example.com/?x_pad=0000")
+                    .body(())
+                    .unwrap(),
+                XpaddingPlacement::Header => Request::builder()
+                    .method("GET")
+                    .uri("/x/sess")
+                    .header("x-pad", "0000")
+                    .body(())
+                    .unwrap(),
+                XpaddingPlacement::Cookie => Request::builder()
+                    .method("GET")
+                    .uri("/x/sess")
+                    .header("cookie", "x_pad=0000")
+                    .body(())
+                    .unwrap(),
+                XpaddingPlacement::Query => Request::builder()
+                    .method("GET")
+                    .uri("/x/sess?x_pad=0000")
+                    .body(())
+                    .unwrap(),
+            };
+            assert_eq!(
+                classify_with_obfs(&server, &path, &bad_req),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+
+        // Large tokenish target (>8KB) converges within ±2 bytes
+        let large_tok = generate_tokenish_padding(10_000);
+        let large_len = hpack_huffman_encoded_len(&large_tok);
+        assert!(
+            (9998..=10_002).contains(&large_len),
+            "large tokenish Huffman len {large_len}"
+        );
+
+        // Configured placement takes precedence over unrelated cookie with same key name
+        let mut hdr_server: ResolvedXhttpServerConfig = crate::config::test_support::from_json(
+            serde_json::json!({"path": "/x", "protocol": {"type": "socks"}}),
+        )
+        .unwrap();
+        hdr_server.x_padding_obfs_mode = true;
+        hdr_server.x_padding_placement = XpaddingPlacement::Header;
+        hdr_server.x_padding_key = "x_pad".to_string();
+        hdr_server.x_padding_header = "X-Pad".to_string();
+        hdr_server.x_padding_method = XpaddingMethod::Tokenish;
+        hdr_server.x_padding_bytes = crate::config::xhttp::XhttpRange::Range("40-80".to_string());
+        let valid_pad = generate_tokenish_padding(60);
+        let req_both = Request::builder()
+            .method("GET")
+            .uri("/x/sess")
+            .header("cookie", "x_pad=0000")
+            .header("x-pad", valid_pad.as_str())
+            .body(())
+            .unwrap();
+        assert_eq!(
+            classify_with_obfs(&hdr_server, &Path::new("/x").unwrap(), &req_both),
+            Ok((Kind::Download("sess".into()), true))
+        );
     }
 }

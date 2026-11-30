@@ -150,6 +150,9 @@ impl ShadowsocksTcpHandler {
 fn ss_legacy_key16(user: &crate::tunnix::User) -> Option<Vec<u8>> {
     Some(super::default_key::get_key_bytes(&user.uuid, 16).into_vec())
 }
+fn ss_legacy_key24(user: &crate::tunnix::User) -> Option<Vec<u8>> {
+    Some(super::default_key::get_key_bytes(&user.uuid, 24).into_vec())
+}
 fn ss_legacy_key32(user: &crate::tunnix::User) -> Option<Vec<u8>> {
     Some(super::default_key::get_key_bytes(&user.uuid, 32).into_vec())
 }
@@ -162,6 +165,10 @@ fn ss2022_hash16(user: &crate::tunnix::User) -> Option<Vec<u8>> {
 fn ss2022_hash32(user: &crate::tunnix::User) -> Option<Vec<u8>> {
     let psk = user.uuid.as_bytes().get(..32)?;
     Some(blake3::hash(psk).as_bytes()[..16].to_vec())
+}
+/// For 2022-blake3-chacha20-poly1305 (no EIH), store raw 32-byte uPSK for trial decryption.
+fn ss2022_psk32(user: &crate::tunnix::User) -> Option<Vec<u8>> {
+    Some(user.uuid.as_bytes().get(..32)?.to_vec())
 }
 
 impl ShadowsocksTcpHandler {
@@ -177,6 +184,43 @@ impl ShadowsocksTcpHandler {
         let key_len = self.cipher.algorithm().key_len();
         let denied = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unknown shadowsocks user");
         if self.aead2022 {
+            if self.cipher.name() == "chacha20-ietf-poly1305" {
+                use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
+                let algorithm = self.cipher.algorithm();
+                let tag_len = algorithm.tag_len();
+                // 2022-blake3-chacha20-poly1305 has no EIH: salt(32) + fixed header(11 + tag).
+                let mut head = vec![0u8; salt_len + 11 + tag_len];
+                stream.read_exact(&mut head).await?;
+                let (salt, chunk) = head.split_at(salt_len);
+                let index = store.derived("ss2022-chacha-32", ss2022_psk32);
+                let mut buf = [0u8; 64];
+                for (upsk, user) in index.list.iter() {
+                    let key = Blake3Key::new(upsk.clone().into_boxed_slice(), 32);
+                    let session = key.create_session_key(salt);
+                    let Ok(unbound) = UnboundKey::new(algorithm, &session) else {
+                        continue;
+                    };
+                    let opener = LessSafeKey::new(unbound);
+                    let probe = &mut buf[..chunk.len()];
+                    probe.copy_from_slice(chunk);
+                    if let Ok(plain) = opener.open_in_place(
+                        Nonce::assume_unique_for_key([0; 12]),
+                        Aad::empty(),
+                        probe,
+                    ) && plain.first() == Some(&0)
+                    {
+                        crate::tunnix::bind_user(store, user)?;
+                        let stream: Box<dyn AsyncStream> =
+                            Box::new(crate::prepend_stream::PrependStream::new(
+                                stream,
+                                Some(head.into_boxed_slice()),
+                            ));
+                        return Ok((stream, Arc::new(Box::new(key))));
+                    }
+                }
+                return Err(denied());
+            }
+
             use aws_lc_rs::cipher::{AES_128, AES_256, DecryptingKey, DecryptionContext, UnboundCipherKey};
             let psk = self.psk.as_ref().ok_or_else(denied)?;
             let mut head = vec![0u8; salt_len + 16];
@@ -186,7 +230,11 @@ impl ShadowsocksTcpHandler {
             hasher.update(psk);
             hasher.update(salt);
             let subkey = hasher.finalize();
-            let algorithm = if key_len == 16 { &AES_128 } else { &AES_256 };
+            let algorithm = match key_len {
+                16 => &AES_128,
+                32 => &AES_256,
+                _ => return Err(denied()),
+            };
             let key = UnboundCipherKey::new(algorithm, &subkey.as_bytes()[..key_len])
                 .and_then(DecryptingKey::ecb)
                 .map_err(|_| std::io::Error::other("identity cipher"))?;
@@ -200,8 +248,8 @@ impl ShadowsocksTcpHandler {
                 store.derived("ss2022-32", ss2022_hash32)
             };
             let user = index.map.get(&block[..]).ok_or_else(denied)?.clone();
+            let upsk = user.uuid.as_bytes().get(..key_len).ok_or_else(denied)?;
             crate::tunnix::bind_user(store, &user)?;
-            let upsk = &user.uuid.as_bytes()[..key_len];
             let user_key: Arc<Box<dyn ShadowsocksKey>> =
                 Arc::new(Box::new(Blake3Key::new(upsk.into(), key_len)));
             let stream: Box<dyn AsyncStream> = Box::new(crate::prepend_stream::PrependStream::new(
@@ -216,10 +264,11 @@ impl ShadowsocksTcpHandler {
         let mut head = vec![0u8; salt_len + 2 + tag_len];
         stream.read_exact(&mut head).await?;
         let (salt, chunk) = head.split_at(salt_len);
-        let index = if key_len == 16 {
-            store.derived("ss-legacy-16", ss_legacy_key16)
-        } else {
-            store.derived("ss-legacy-32", ss_legacy_key32)
+        let index = match key_len {
+            16 => store.derived("ss-legacy-16", ss_legacy_key16),
+            24 => store.derived("ss-legacy-24", ss_legacy_key24),
+            32 => store.derived("ss-legacy-32", ss_legacy_key32),
+            _ => return Err(denied()),
         };
         let mut buf = [0u8; 64];
         for (key_bytes, user) in index.list.iter() {
@@ -574,5 +623,101 @@ mod replay_tests {
                 assert!(result.is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_aes192_gcm_and_2022_chacha20_single_and_multi_user_roundtrip() {
+        use std::str::FromStr;
+        use crate::client_proxy_selector::ClientProxySelector;
+        use crate::resolver::NativeResolver;
+        use crate::tcp::tcp_handler::TcpClientHandler;
+
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+
+        // 1. aes-192-gcm legacy single-key TCP client -> server
+        let c192 = ShadowsocksCipher::try_from("aes-192-gcm").unwrap();
+        let srv192 = ShadowsocksTcpHandler::new_server(
+            c192,
+            "pw-192",
+            false,
+            selector.clone(),
+            resolver.clone(),
+        );
+        let cli192 = ShadowsocksTcpHandler::new_client(c192, "pw-192", false);
+        let (s_io, c_io) = tokio::io::duplex(4096);
+        let target_loc = NetLocation::from_str("example.com:80", None).unwrap();
+        let (cli_res, srv_res) = tokio::join!(
+            cli192.setup_client_tcp_stream(Box::new(c_io), target_loc.clone().into()),
+            srv192.setup_server_stream(Box::new(s_io)),
+        );
+        let mut cli_stream = cli_res.unwrap().client_stream;
+        let TcpServerSetupResult::TcpForward {
+            remote_location,
+            stream: mut srv_stream,
+            ..
+        } = srv_res.unwrap()
+        else {
+            panic!("expected TcpForward");
+        };
+        assert_eq!(remote_location, target_loc);
+        cli_stream.write_all(b"aes192").await.unwrap();
+        cli_stream.flush().await.unwrap();
+        let mut out = [0u8; 6];
+        srv_stream.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"aes192");
+
+        // 2. 2022-blake3-chacha20-poly1305 TCP client -> multi-user server (no 16B EIH; safe short-UUID index)
+        let c22 = ShadowsocksCipher::try_from("chacha20-ietf-poly1305").unwrap();
+        let srv_psk = [0x42u8; 32];
+        use base64::Engine as _;
+        let srv_key_b64 = base64::engine::general_purpose::STANDARD.encode(srv_psk);
+        let store = crate::tunnix::UserStore::new("ss2022-chacha-test");
+        store.sync(&[
+            // Short UUID (<32 bytes) must be safely skipped instead of panicking
+            crate::tunnix::UserSpec {
+                uid: 1,
+                uuid: "short-uuid".into(),
+                speed_limit: 0,
+                device_limit: 0,
+            },
+            crate::tunnix::UserSpec {
+                uid: 2,
+                uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+                speed_limit: 0,
+                device_limit: 0,
+            },
+        ]);
+        crate::tunnix::register_store(&srv_key_b64, store);
+
+        let srv22 = ShadowsocksTcpHandler::new_aead2022_server(
+            c22,
+            &srv_psk,
+            false,
+            selector,
+            resolver,
+        );
+        let user_psk = &b"550e8400-e29b-41d4-a716-446655440000"[..32];
+        let cli22 = ShadowsocksTcpHandler::new_aead2022_client(c22, user_psk, vec![], false);
+        let (s_io, c_io) = tokio::io::duplex(4096);
+        let (cli_res, srv_res) = tokio::join!(
+            cli22.setup_client_tcp_stream(Box::new(c_io), target_loc.clone().into()),
+            srv22.setup_server_stream(Box::new(s_io)),
+        );
+        let mut cli_stream = cli_res.unwrap().client_stream;
+        let TcpServerSetupResult::TcpForward {
+            remote_location,
+            stream: mut srv_stream,
+            ..
+        } = srv_res.unwrap()
+        else {
+            panic!("expected TcpForward");
+        };
+        assert_eq!(remote_location, target_loc);
+        cli_stream.write_all(b"ss2022chacha").await.unwrap();
+        cli_stream.flush().await.unwrap();
+        let mut out = [0u8; 12];
+        srv_stream.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"ss2022chacha");
     }
 }

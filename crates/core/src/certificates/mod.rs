@@ -1,5 +1,6 @@
 mod acme;
 mod challenge;
+pub(crate) mod ech;
 mod quic;
 mod runtime;
 #[cfg(test)]
@@ -523,6 +524,8 @@ fn visit_proxy(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> i
             }
         }
         ServerProxyConfig::Xhttp(target) => visit_proxy(&mut target.protocol, visitor)?,
+        ServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | ServerProxyConfig::Http2 { protocol, .. } => visit_proxy(protocol, visitor)?,
         _ => {}
     }
     Ok(())
@@ -590,6 +593,10 @@ fn visit_resolved_proxy(
         }
         crate::config::ResolvedServerProxyConfig::Xhttp(target) => {
             visit_resolved_proxy(&mut target.protocol, visitor)?
+        }
+        crate::config::ResolvedServerProxyConfig::TcpHttpObfs { protocol, .. }
+        | crate::config::ResolvedServerProxyConfig::Http2 { protocol, .. } => {
+            visit_resolved_proxy(protocol, visitor)?
         }
         _ => {}
     }
