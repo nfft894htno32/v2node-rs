@@ -17,6 +17,7 @@ use subtle::ConstantTimeEq;
 pub use meter::{ConnMeter, MeteredStream, bind_user};
 pub use users::{
     SyncStats, Traffic, User, UserSpec, UserStore, lookup_store, register_store, unregister_store,
+    unregister_store_if_same,
 };
 
 /// UUID credential check used by VLESS handlers: either the single configured UUID

@@ -2,14 +2,24 @@
 //! and normalisation of their node config payloads into [`NodeInfo`].
 
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use aws_lc_rs::digest::{SHA256, digest};
+use bytes::Bytes;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use shoes::tunnix::UserSpec;
 
 use crate::config::{NodeConfig, PanelType};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserSyncResult {
+    Unchanged,
+    Updated(Vec<UserSpec>),
+}
 
 pub struct PanelClient {
     http: reqwest::Client,
@@ -18,7 +28,8 @@ pub struct PanelClient {
     node_id: i64,
     token: String,
     node_type: String,
-    last_config: Option<Vec<u8>>,
+    config_etag: Option<String>,
+    config_sha256: Option<[u8; 32]>,
     user_etag: Option<String>,
 }
 
@@ -26,7 +37,7 @@ impl PanelClient {
     pub fn new(cfg: &NodeConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(cfg.timeout.max(1)))
-            .user_agent(concat!("TunnixNode/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("v2node-rs/", env!("CARGO_PKG_VERSION")))
             .build()?;
         let node_type = match cfg.panel_type {
             PanelType::Xiaoboard | PanelType::Xboard => "v2node".to_string(),
@@ -39,7 +50,8 @@ impl PanelClient {
             node_id: cfg.node_id,
             token: cfg.api_key.clone(),
             node_type,
-            last_config: None,
+            config_etag: None,
+            config_sha256: None,
             user_etag: None,
         })
     }
@@ -58,7 +70,8 @@ impl PanelClient {
 
     /// Forgets cached config/user state so the next poll returns full data.
     pub fn reset_cache(&mut self) {
-        self.last_config = None;
+        self.config_etag = None;
+        self.config_sha256 = None;
         self.user_etag = None;
     }
 
@@ -68,40 +81,8 @@ impl PanelClient {
             PanelType::Xiaoboard | PanelType::Xboard => "/api/v2/server/config",
             PanelType::V2board => "/api/v1/server/UniProxy/config",
         };
-        let resp = self.request(reqwest::Method::GET, path).send().await?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_MODIFIED {
-            return Ok(None);
-        }
-        let body = resp.bytes().await?;
-        if !status.is_success() {
-            bail!("config: HTTP {status}: {}", snippet(&body));
-        }
-        if self.last_config.as_deref() == Some(&body[..]) {
-            return Ok(None);
-        }
-        let value: Value = serde_json::from_slice(&body)
-            .with_context(|| format!("config is not JSON: {}", snippet(&body)))?;
-        if value.get("status").and_then(Value::as_str) == Some("fail") {
-            bail!(
-                "config rejected by panel: {}",
-                value.get("message").and_then(Value::as_str).unwrap_or("?")
-            );
-        }
-        // Xboard wraps nothing, XiaoBoard wraps nothing; tolerate {"data": {...}} anyway.
-        let value = match value.get("data") {
-            Some(inner @ Value::Object(_)) if value.get("server_port").is_none() => inner.clone(),
-            _ => value,
-        };
-        let info = NodeInfo::parse(&value, self.kind, &self.node_type)?;
-        self.last_config = Some(body.to_vec());
-        Ok(Some(info))
-    }
-
-    /// Returns `None` when the user list did not change (HTTP 304).
-    pub async fn get_users(&mut self) -> Result<Option<Vec<UserSpec>>> {
-        let mut req = self.request(reqwest::Method::GET, "/api/v1/server/UniProxy/user");
-        if let Some(etag) = &self.user_etag {
+        let mut req = self.request(reqwest::Method::GET, path);
+        if let Some(etag) = &self.config_etag {
             req = req.header("If-None-Match", etag);
         }
         let resp = req.send().await?;
@@ -111,41 +92,110 @@ impl PanelClient {
         }
         let etag = resp
             .headers()
-            .get("ETag")
+            .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+            .and_then(normalize_etag);
         let body = resp.bytes().await?;
         if !status.is_success() {
+            bail!("config: HTTP {status}: {}", snippet(&body));
+        }
+        let sha = sha256_bytes(&body);
+        if self.config_sha256 == Some(sha) {
+            if let Some(etag) = etag {
+                self.config_etag = Some(etag);
+            }
+            return Ok(None);
+        }
+        let value: Value = serde_json::from_slice(&body)
+            .with_context(|| format!("config is not JSON: {}", snippet(&body)))?;
+        check_panel_fail(&value, "config")?;
+        // Xboard wraps nothing, XiaoBoard wraps nothing; tolerate {"data": {...}} anyway.
+        let value = match value.get("data") {
+            Some(inner @ Value::Object(_)) if value.get("server_port").is_none() => inner.clone(),
+            _ => value,
+        };
+        let info = NodeInfo::parse(&value, self.kind, &self.node_type)?;
+        self.config_sha256 = Some(sha);
+        self.config_etag = etag;
+        Ok(Some(info))
+    }
+
+    /// Returns [`UserSyncResult::Unchanged`] on HTTP 304, or [`UserSyncResult::Updated`]
+    /// with the full decoded user list (including `vec![]` when all users were cleared).
+    pub async fn get_users(&mut self) -> Result<UserSyncResult> {
+        let mut req = self
+            .request(reqwest::Method::GET, "/api/v1/server/UniProxy/user")
+            .header("X-Response-Format", "msgpack")
+            .header("Accept", "application/x-msgpack, application/json");
+        if let Some(etag) = &self.user_etag {
+            req = req.header("If-None-Match", etag);
+        }
+        let mut resp = req.send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(UserSyncResult::Unchanged);
+        }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .and_then(normalize_etag);
+        let is_msgpack = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("msgpack"));
+        if !status.is_success() {
+            let body = resp.bytes().await.unwrap_or_default();
             bail!("user: HTTP {status}: {}", snippet(&body));
         }
-        #[derive(Deserialize)]
-        struct RawUser {
-            id: i64,
-            uuid: String,
-            #[serde(default)]
-            speed_limit: Option<Value>,
-            #[serde(default)]
-            device_limit: Option<Value>,
+
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<std::result::Result<Bytes, reqwest::Error>>(4);
+        let decode_task = tokio::task::spawn_blocking(move || -> Result<UserPayload> {
+            let mut reader = std::io::BufReader::with_capacity(
+                16 * 1024,
+                ChunkReader {
+                    rx,
+                    current: Bytes::new(),
+                    pos: 0,
+                },
+            );
+            if is_msgpack {
+                rmp_serde::from_read(&mut reader).context("user list is not valid msgpack")
+            } else {
+                serde_json::from_reader(&mut reader).context("user list is not valid JSON")
+            }
+        });
+
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
         }
-        #[derive(Deserialize)]
-        struct Body {
-            users: Vec<RawUser>,
+        drop(tx);
+
+        let payload = decode_task.await.context("user decode task failed")??;
+        if payload.status.as_deref() == Some("fail") {
+            bail!(
+                "user rejected by panel: {}",
+                payload.message.as_deref().unwrap_or("?")
+            );
         }
-        let parsed: Body = serde_json::from_slice(&body)
-            .with_context(|| format!("user list is not JSON: {}", snippet(&body)))?;
+        let users = payload
+            .users
+            .ok_or_else(|| anyhow!("user response missing 'users' field"))?;
         self.user_etag = etag;
-        Ok(Some(
-            parsed
-                .users
-                .into_iter()
-                .map(|u| UserSpec {
-                    uid: u.id,
-                    uuid: u.uuid,
-                    speed_limit: u.speed_limit.as_ref().and_then(value_u64).unwrap_or(0) as u32,
-                    device_limit: u.device_limit.as_ref().and_then(value_u64).unwrap_or(0) as u32,
-                })
-                .collect(),
-        ))
+        Ok(UserSyncResult::Updated(users))
     }
 
     pub fn supports_device_limit(&self) -> bool {
@@ -158,10 +208,14 @@ impl PanelClient {
             .request(reqwest::Method::GET, "/api/v1/server/UniProxy/alivelist")
             .send()
             .await?;
-        if !resp.status().is_success() {
-            return Ok(HashMap::new());
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("alivelist: HTTP {status}: {}", snippet(&body));
         }
-        let value: Value = resp.json().await.unwrap_or(Value::Null);
+        let value: Value = serde_json::from_slice(&body)
+            .with_context(|| format!("alivelist is not JSON: {}", snippet(&body)))?;
+        check_panel_fail(&value, "alivelist")?;
         let mut out = HashMap::new();
         if let Some(map) = value.get("alive").and_then(Value::as_object) {
             for (uid, n) in map {
@@ -219,13 +273,323 @@ impl PanelClient {
     }
 }
 
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    digest(&SHA256, data)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes")
+}
+
+fn normalize_etag(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let s = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")).unwrap_or(s);
+    let s = s.trim().trim_matches('"').trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn check_panel_fail(value: &Value, what: &str) -> Result<()> {
+    if value.get("status").and_then(Value::as_str) == Some("fail") {
+        bail!(
+            "{what} rejected by panel: {}",
+            value.get("message").and_then(Value::as_str).unwrap_or("?")
+        );
+    }
+    Ok(())
+}
+
 async fn check_ok(resp: reqwest::Response, what: &str) -> Result<()> {
     let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
     let body = resp.bytes().await.unwrap_or_default();
-    Err(anyhow!("{what}: HTTP {status}: {}", snippet(&body)))
+    if !status.is_success() {
+        bail!("{what}: HTTP {status}: {}", snippet(&body));
+    }
+    if !body.is_empty()
+        && let Ok(value) = serde_json::from_slice::<Value>(&body)
+    {
+        check_panel_fail(&value, what)?;
+    }
+    Ok(())
+}
+
+struct ChunkReader {
+    rx: tokio::sync::mpsc::Receiver<std::result::Result<Bytes, reqwest::Error>>,
+    current: Bytes,
+    pos: usize,
+}
+
+impl std::io::Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pos >= self.current.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.current = chunk;
+                    self.pos = 0;
+                }
+                Some(Err(e)) => {
+                    return Err(std::io::Error::other(e));
+                }
+                None => return Ok(0),
+            }
+        }
+        let avail = &self.current[self.pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        if self.pos >= self.current.len() {
+            self.current = Bytes::new();
+            self.pos = 0;
+        }
+        Ok(n)
+    }
+}
+
+#[derive(Deserialize)]
+struct UserPayload {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_users")]
+    users: Option<Vec<UserSpec>>,
+}
+
+fn deserialize_opt_users<'de, D>(deserializer: D) -> std::result::Result<Option<Vec<UserSpec>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptUsersVisitor;
+    impl<'de> Visitor<'de> for OptUsersVisitor {
+        type Value = Option<Vec<UserSpec>>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("optional sequence of user records")
+        }
+        fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> std::result::Result<Self::Value, D2::Error> {
+            d.deserialize_seq(UsersSeqVisitor).map(Some)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+            UsersSeqVisitor.visit_seq(seq).map(Some)
+        }
+    }
+    struct UsersSeqVisitor;
+    impl<'de> Visitor<'de> for UsersSeqVisitor {
+        type Value = Vec<UserSpec>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("sequence of user records")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(65_536));
+            while let Some(DirectUserSpec(spec)) = seq.next_element()? {
+                out.push(spec);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_option(OptUsersVisitor)
+}
+
+struct DirectUserSpec(UserSpec);
+
+enum UserField {
+    Id,
+    Uuid,
+    SpeedLimit,
+    DeviceLimit,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for UserField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FieldVisitor;
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = UserField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("user field key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(match v {
+                    "id" => UserField::Id,
+                    "uuid" => UserField::Uuid,
+                    "speed_limit" => UserField::SpeedLimit,
+                    "device_limit" => UserField::DeviceLimit,
+                    _ => UserField::Ignore,
+                })
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+                Ok(match v {
+                    b"id" => UserField::Id,
+                    b"uuid" => UserField::Uuid,
+                    b"speed_limit" => UserField::SpeedLimit,
+                    b"device_limit" => UserField::DeviceLimit,
+                    _ => UserField::Ignore,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for DirectUserSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct UserMapVisitor;
+        impl<'de> Visitor<'de> for UserMapVisitor {
+            type Value = DirectUserSpec;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("user object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self::Value, M::Error> {
+                let mut uid: Option<i64> = None;
+                let mut uuid: Option<String> = None;
+                let mut speed_limit: u32 = 0;
+                let mut device_limit: u32 = 0;
+                while let Some(key) = map.next_key::<UserField>()? {
+                    match key {
+                        UserField::Id => uid = Some(map.next_value::<FlexibleI64>()?.0),
+                        UserField::Uuid => uuid = Some(map.next_value::<FlexibleString>()?.0),
+                        UserField::SpeedLimit => speed_limit = map.next_value::<FlexibleOptU32>()?.0,
+                        UserField::DeviceLimit => device_limit = map.next_value::<FlexibleOptU32>()?.0,
+                        UserField::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let uid = uid.ok_or_else(|| de::Error::missing_field("id"))?;
+                let uuid = uuid.ok_or_else(|| de::Error::missing_field("uuid"))?;
+                Ok(DirectUserSpec(UserSpec {
+                    uid,
+                    uuid,
+                    speed_limit,
+                    device_limit,
+                }))
+            }
+        }
+        deserializer.deserialize_map(UserMapVisitor)
+    }
+}
+
+struct FlexibleI64(i64);
+
+impl<'de> Deserialize<'de> for FlexibleI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleI64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("integer or numeric string id")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleI64(v))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                i64::try_from(v)
+                    .map(FlexibleI64)
+                    .map_err(|_| E::custom("id overflows i64"))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleI64(v as i64))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Self::Value, E> {
+                s.trim()
+                    .parse::<i64>()
+                    .map(FlexibleI64)
+                    .map_err(|_| E::custom("invalid numeric id string"))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct FlexibleString(String);
+
+impl<'de> Deserialize<'de> for FlexibleString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("string uuid/password")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleString(v.to_string()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleString(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleString(v.to_string()))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleString(v.to_string()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct FlexibleOptU32(u32);
+
+impl<'de> Deserialize<'de> for FlexibleOptU32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleOptU32;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("nullable u32/string/bool limit")
+            }
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleOptU32(0))
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleOptU32(0))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> std::result::Result<Self::Value, D2::Error> {
+                d.deserialize_any(Self)
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleOptU32(v.min(u64::from(u32::MAX)) as u32))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                if v <= 0 {
+                    Ok(FlexibleOptU32(0))
+                } else {
+                    Ok(FlexibleOptU32((v as u64).min(u64::from(u32::MAX)) as u32))
+                }
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                if v <= 0.0 || !v.is_finite() {
+                    Ok(FlexibleOptU32(0))
+                } else {
+                    Ok(FlexibleOptU32(v.min(f64::from(u32::MAX)) as u32))
+                }
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleOptU32(u32::from(v)))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Self::Value, E> {
+                let s = s.trim();
+                if s.is_empty() {
+                    return Ok(FlexibleOptU32(0));
+                }
+                Ok(FlexibleOptU32(s.parse::<u32>().unwrap_or(0)))
+            }
+        }
+        deserializer.deserialize_option(V)
+    }
 }
 
 fn snippet(body: &[u8]) -> String {
@@ -634,5 +998,271 @@ mod tests {
             n.decryption.as_deref(),
             Some("mlkem768x25519plus.xorpub.0s.PRIV")
         );
+    }
+
+    async fn spawn_mock_panel<F, Fut>(
+        handler: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String, HashMap<String, String>, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = std::sync::Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut headers = HashMap::new();
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vt = v.trim().to_string();
+                            if kl == "content-length" {
+                                content_len = vt.parse().unwrap_or(0);
+                            }
+                            headers.insert(kl, vt);
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_len].to_vec();
+                    let (status, resp_headers, resp_body) = handler(method, path, headers, body).await;
+                    let reason = match status {
+                        200 => "OK",
+                        304 => "Not Modified",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp_body.len()
+                    );
+                    for (k, v) in resp_headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    if !resp_body.is_empty() {
+                        let _ = stream.write_all(&resp_body).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    fn test_node_cfg(base: String) -> NodeConfig {
+        NodeConfig {
+            panel_type: PanelType::Xiaoboard,
+            api_host: base,
+            node_id: 1,
+            api_key: "secret".into(),
+            node_type: None,
+            timeout: 5,
+            speed_limit: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn panel_client_ua_etag_sha256_and_msgpack_streaming() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cfg_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let user_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let cfg_calls_c = cfg_calls.clone();
+        let user_calls_c = user_calls.clone();
+
+        let (base, task) = spawn_mock_panel(move |_method, path, headers, _body| {
+            let cfg_calls = cfg_calls_c.clone();
+            let user_calls = user_calls_c.clone();
+            async move {
+                let ua = headers.get("user-agent").cloned().unwrap_or_default();
+                assert!(ua.starts_with("v2node-rs/"), "unexpected UA: {ua}");
+                assert!(!ua.contains("python-requests"));
+
+                if path.starts_with("/api/v2/server/config") {
+                    let n = cfg_calls.fetch_add(1, Ordering::SeqCst);
+                    let inm = headers.get("if-none-match").cloned();
+                    let cfg_json = serde_json::to_vec(&json!({
+                        "protocol": "vless",
+                        "server_port": 443,
+                        "network": "tcp",
+                        "tls": 0
+                    }))
+                    .unwrap();
+                    match n {
+                        0 => (
+                            200,
+                            vec![("ETag".into(), "\"cfg-tag-1\"".into())],
+                            cfg_json,
+                        ),
+                        1 => {
+                            assert_eq!(inm.as_deref(), Some("cfg-tag-1"));
+                            // Return 200 with identical body -> SHA-256 deduplicates to Ok(None).
+                            (
+                                200,
+                                vec![("ETag".into(), "\"cfg-tag-2\"".into())],
+                                cfg_json,
+                            )
+                        }
+                        _ => {
+                            assert_eq!(inm.as_deref(), Some("cfg-tag-2"));
+                            (304, vec![], vec![])
+                        }
+                    }
+                } else if path.starts_with("/api/v1/server/UniProxy/user") {
+                    assert_eq!(
+                        headers.get("x-response-format").map(String::as_str),
+                        Some("msgpack")
+                    );
+                    let n = user_calls.fetch_add(1, Ordering::SeqCst);
+                    let inm = headers.get("if-none-match").cloned();
+                    match n {
+                        0 => {
+                            // Omitted speed_limit/device_limit (PHP array_filter), null, string "50", int 3.
+                            let payload = rmp_serde::to_vec(&json!({
+                                "users": [
+                                    {"id": 1, "uuid": "u-1"},
+                                    {"id": 2, "uuid": "u-2", "speed_limit": null, "device_limit": "3"},
+                                    {"id": "3", "uuid": "u-3", "speed_limit": "50", "device_limit": 2}
+                                ]
+                            }))
+                            .unwrap();
+                            (
+                                200,
+                                vec![
+                                    ("Content-Type".into(), "application/x-msgpack".into()),
+                                    ("ETag".into(), "\"usr-1\"".into()),
+                                ],
+                                payload,
+                            )
+                        }
+                        1 => {
+                            assert_eq!(inm.as_deref(), Some("usr-1"));
+                            (304, vec![], vec![])
+                        }
+                        _ => {
+                            assert_eq!(inm.as_deref(), Some("usr-1"));
+                            (
+                                200,
+                                vec![
+                                    ("Content-Type".into(), "application/json".into()),
+                                    ("ETag".into(), "\"usr-empty\"".into()),
+                                ],
+                                br#"{"users":[]}"#.to_vec(),
+                            )
+                        }
+                    }
+                } else {
+                    (404, vec![], vec![])
+                }
+            }
+        })
+        .await;
+
+        let mut client = PanelClient::new(&test_node_cfg(base)).unwrap();
+        assert!(client.get_config().await.unwrap().is_some());
+        assert!(client.get_config().await.unwrap().is_none());
+        assert!(client.get_config().await.unwrap().is_none());
+
+        match client.get_users().await.unwrap() {
+            UserSyncResult::Updated(users) => {
+                assert_eq!(users.len(), 3);
+                assert_eq!(users[0], UserSpec { uid: 1, uuid: "u-1".into(), speed_limit: 0, device_limit: 0 });
+                assert_eq!(users[1], UserSpec { uid: 2, uuid: "u-2".into(), speed_limit: 0, device_limit: 3 });
+                assert_eq!(users[2], UserSpec { uid: 3, uuid: "u-3".into(), speed_limit: 50, device_limit: 2 });
+            }
+            UserSyncResult::Unchanged => panic!("expected Updated"),
+        }
+        assert_eq!(client.get_users().await.unwrap(), UserSyncResult::Unchanged);
+        assert_eq!(
+            client.get_users().await.unwrap(),
+            UserSyncResult::Updated(vec![])
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn panel_client_rejects_http_errors_and_status_fail_across_all_endpoints() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fail_200 = std::sync::Arc::new(AtomicBool::new(true));
+        let fail_200_c = fail_200.clone();
+
+        let (base, task) = spawn_mock_panel(move |_method, _path, _headers, _body| {
+            let mode_200 = fail_200_c.load(Ordering::SeqCst);
+            async move {
+                if mode_200 {
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"status":"fail","message":"token is error"}"#.to_vec(),
+                    )
+                } else {
+                    (500, vec![], b"server boom".to_vec())
+                }
+            }
+        })
+        .await;
+
+        let mut cfg = test_node_cfg(base);
+        cfg.panel_type = PanelType::Xboard;
+        let mut client = PanelClient::new(&cfg).unwrap();
+
+        for mode in [true, false] {
+            fail_200.store(mode, Ordering::SeqCst);
+            assert!(client.get_config().await.is_err());
+            assert!(client.get_users().await.is_err());
+            assert!(client.get_alive_list().await.is_err());
+            assert!(
+                client
+                    .push_traffic(&[shoes::tunnix::Traffic {
+                        uid: 1,
+                        up: 10,
+                        down: 20
+                    }])
+                    .await
+                    .is_err()
+            );
+            assert!(
+                client
+                    .push_alive(&HashMap::from([(1, vec!["1.1.1.1".to_string()])]))
+                    .await
+                    .is_err()
+            );
+            assert!(client.push_status(&json!({"cpu": 1})).await.is_err());
+        }
+        task.abort();
     }
 }

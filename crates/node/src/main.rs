@@ -139,6 +139,12 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
         let core = controller::CoreConfig::new(&config.data_dir);
         let acme = acme::AcmeManager::new(&config.data_dir, config.acme_email.clone())?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let geo = controller::GeoPaths {
+            data_dir: Some(config.data_dir.clone()),
+            asset_dir: config.asset_dir.clone(),
+            geoip_path: config.geoip_path.clone(),
+            geosite_path: config.geosite_path.clone(),
+        };
         let mut tasks = Vec::new();
         for node in config.nodes.clone() {
             let ctl = controller::NodeController::new(
@@ -146,6 +152,7 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
                 core.clone(),
                 &config.data_dir,
                 acme.clone(),
+                geo.clone(),
             )?;
             tasks.push(tokio::spawn(ctl.run(shutdown_rx.clone())));
         }

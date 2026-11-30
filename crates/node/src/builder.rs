@@ -37,6 +37,10 @@ pub struct BuildContext<'a> {
     pub cert_dir: &'a Path,
     /// Certificate obtained by ACME for cert_mode http/dns: (cert, key).
     pub acme: Option<(String, String)>,
+    pub data_dir: Option<&'a Path>,
+    pub asset_dir: Option<&'a Path>,
+    pub geoip_path: Option<&'a Path>,
+    pub geosite_path: Option<&'a Path>,
 }
 
 /// Returns the server entries for one panel node.
@@ -49,7 +53,7 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
     if vision && info.protocol != Protocol::Vless {
         bail!("flow xtls-rprx-vision requires VLESS");
     }
-    let rules = rules(info);
+    let rules = rules(info, ctx);
     let address = bind_address(&info.listen_ip, info.port);
 
     let server = match info.protocol {
@@ -346,11 +350,12 @@ fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
 /// Resolves the certificate files for a TLS/QUIC inbound.
 fn certificate(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<(String, String)> {
     let tls = &info.tls;
-    let name = tls
-        .server_names
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "localhost".into());
+    let names: Vec<String> = if tls.server_names.is_empty() {
+        vec!["localhost".into()]
+    } else {
+        tls.server_names.clone()
+    };
+    let name = &names[0];
     let default_paths = || -> (PathBuf, PathBuf) {
         (
             ctx.cert_dir.join(format!("{}.crt", ctx.tag)),
@@ -384,7 +389,7 @@ fn certificate(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<(String, Strin
         }
         "self" | "none" | "" => {
             let (c, k) = default_paths();
-            self_signed(&name, &c, &k)?;
+            self_signed(&names, &c, &k)?;
             Ok((c.display().to_string(), k.display().to_string()))
         }
         "http" | "dns" | "tls" if ctx.acme.is_some() => Ok(ctx.acme.clone().unwrap()),
@@ -396,25 +401,26 @@ fn certificate(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<(String, Strin
                 ctx.tag
             );
             let (c, k) = default_paths();
-            self_signed(&name, &c, &k)?;
+            self_signed(&names, &c, &k)?;
             Ok((c.display().to_string(), k.display().to_string()))
         }
     }
 }
 
-fn self_signed(name: &str, cert_path: &Path, key_path: &Path) -> Result<()> {
+fn self_signed(names: &[String], cert_path: &Path, key_path: &Path) -> Result<()> {
+    let marker_value = names.join(",");
     let marker = cert_path.with_extension("name");
     if cert_path.exists()
         && key_path.exists()
-        && std::fs::read_to_string(&marker).is_ok_and(|n| n == name)
+        && std::fs::read_to_string(&marker).is_ok_and(|n| n == marker_value)
     {
         return Ok(());
     }
-    let generated = rcgen::generate_simple_self_signed(vec![name.to_string()])
+    let generated = rcgen::generate_simple_self_signed(names.to_vec())
         .context("generate self-signed certificate")?;
     write_if_changed(cert_path, &generated.cert.pem())?;
     write_private(key_path, &generated.signing_key.serialize_pem())?;
-    std::fs::write(&marker, name)?;
+    std::fs::write(&marker, &marker_value)?;
     Ok(())
 }
 
@@ -441,7 +447,7 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn rules(info: &NodeInfo) -> Value {
+fn rules(info: &NodeInfo, ctx: &BuildContext<'_>) -> Value {
     // TUNNIX_ALLOW_PRIVATE=1 lifts the private-range block (local testing only).
     let allow_private = std::env::var("TUNNIX_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
     let mut rules = if allow_private {
@@ -449,7 +455,7 @@ fn rules(info: &NodeInfo) -> Value {
     } else {
         vec![json!({"masks": BLOCKED_RANGES, "action": "block"})]
     };
-    let block = block_conditions(&info.routes);
+    let block = block_conditions(&info.routes, ctx);
     if !block.is_empty() {
         rules.push(json!({"conditions": {"any": block}, "action": "block"}));
     }
@@ -461,12 +467,120 @@ fn rules(info: &NodeInfo) -> Value {
     Value::Array(rules)
 }
 
+fn resolve_geo_path(filename: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> PathBuf {
+    if is_geoip
+        && filename == "geoip.dat"
+        && let Some(p) = ctx.geoip_path
+    {
+        return p.to_path_buf();
+    }
+    if !is_geoip
+        && filename == "geosite.dat"
+        && let Some(p) = ctx.geosite_path
+    {
+        return p.to_path_buf();
+    }
+    let req_path = Path::new(filename);
+    if req_path.is_absolute() {
+        return req_path.to_path_buf();
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = ctx.asset_dir {
+        candidates.push(dir.join(filename));
+    }
+    for env_key in [
+        "TUNNIX_ASSET_DIR",
+        "XRAY_LOCATION_ASSET",
+        "V2RAY_LOCATION_ASSET",
+    ] {
+        if let Some(dir) = std::env::var_os(env_key).filter(|d| !d.is_empty()) {
+            candidates.push(PathBuf::from(dir).join(filename));
+        }
+    }
+    if let Some(dir) = ctx.data_dir {
+        candidates.push(dir.join(filename));
+    }
+    for dir in [
+        "/etc/tunnix-node",
+        "/etc/v2node",
+        "/usr/local/share/xray",
+        "/usr/share/xray",
+    ] {
+        candidates.push(Path::new(dir).join(filename));
+    }
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from(filename))
+}
+
+/// Translates `geosite:<tag>[@attr...]`, `geoip:<tag>`, or `ext:<file>:<tag>[@attr...]`
+/// into a streaming `RuleSource` condition validated against the `.dat` file on disk.
+fn parse_geo_match(m: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> Option<Value> {
+    let (file, raw_tag) = if !is_geoip && let Some(rest) = m.strip_prefix("geosite:") {
+        ("geosite.dat", rest)
+    } else if is_geoip && let Some(rest) = m.strip_prefix("geoip:") {
+        ("geoip.dat", rest)
+    } else if let Some(rest) = m.strip_prefix("ext:") {
+        let (file, tag) = rest.split_once(':')?;
+        if file.trim().is_empty() {
+            return None;
+        }
+        (file.trim(), tag)
+    } else {
+        return None;
+    };
+
+    let raw_tag = raw_tag.trim();
+    let (negate, tag_spec) = if let Some(stripped) = raw_tag.strip_prefix('!') {
+        (true, stripped)
+    } else {
+        (false, raw_tag)
+    };
+    if tag_spec.is_empty() {
+        return None;
+    }
+
+    let (code, attrs): (&str, Vec<&str>) = if is_geoip {
+        if tag_spec.contains('@') {
+            return None;
+        }
+        (tag_spec, Vec::new())
+    } else {
+        let mut parts = tag_spec.split('@');
+        let code = parts.next()?.trim();
+        let attrs: Vec<&str> = parts.map(str::trim).filter(|a| !a.is_empty()).collect();
+        (code, attrs)
+    };
+    if code.is_empty() {
+        return None;
+    }
+
+    let path = resolve_geo_path(file, is_geoip, ctx);
+    let mut src = json!({
+        "path": path.display().to_string(),
+        "format": if is_geoip { "geoip_dat" } else { "geosite_dat" },
+        "code": code,
+    });
+    if !attrs.is_empty() {
+        src["attributes"] = json!(attrs);
+    }
+    let expr = if negate { json!({"not": src}) } else { src };
+    shoes::tunnix::is_valid_condition(&expr).then_some(expr)
+}
+
 /// Translates panel block routes into core rule conditions, following Xray semantics as v2node
 /// does: `block` matches domains, `block_ip` addresses, `block_port` ports and `protocol`
 /// sniffed protocols. Entries the core cannot express are skipped with a warning, so an
 /// unsupported rule never prevents the node from starting.
-fn block_conditions(routes: &[crate::panel::Route]) -> Vec<Value> {
+fn block_conditions(routes: &[crate::panel::Route], ctx: &BuildContext<'_>) -> Vec<Value> {
     let mut lists: std::collections::BTreeMap<&'static str, Vec<Value>> = Default::default();
+    let mut extra_conditions: Vec<Value> = Vec::new();
     let skip = |action: &str, m: &str| {
         warn!("route rule ({action}) match {m:?} is not supported; skipped");
     };
@@ -488,19 +602,36 @@ fn block_conditions(routes: &[crate::panel::Route]) -> Vec<Value> {
                         Some(("domain_keyword", json!(v)))
                     } else if let Some(v) = m.strip_prefix("regexp:") {
                         Some(("domain_regex", json!(v)))
+                    } else if m.starts_with("geosite:") || m.starts_with("ext:") {
+                        if let Some(expr) = parse_geo_match(m, false, ctx) {
+                            extra_conditions.push(expr);
+                        } else {
+                            skip(action, m);
+                        }
+                        continue;
                     } else if m.contains(':') {
-                        None // geosite:, ext:, ...
+                        None
                     } else {
                         // Xray treats a bare string as a substring match.
                         Some(("domain_keyword", json!(m)))
                     }
                 }
                 "block_ip" => {
-                    if m.contains(':')
+                    if (m.starts_with("geoip:") || m.starts_with("ext:"))
                         && m.parse::<std::net::Ipv6Addr>().is_err()
                         && !m.contains('/')
                     {
-                        None // geoip:, ext:, ...
+                        if let Some(expr) = parse_geo_match(m, true, ctx) {
+                            extra_conditions.push(expr);
+                        } else {
+                            skip(action, m);
+                        }
+                        continue;
+                    } else if m.contains(':')
+                        && m.parse::<std::net::Ipv6Addr>().is_err()
+                        && !m.contains('/')
+                    {
+                        None
                     } else if let Ok(ip) = m.parse::<std::net::IpAddr>() {
                         let bits = if ip.is_ipv4() { 32 } else { 128 };
                         Some(("ip_cidr", json!(format!("{ip}/{bits}"))))
@@ -560,6 +691,7 @@ fn block_conditions(routes: &[crate::panel::Route]) -> Vec<Value> {
             conditions.push(json!({ key: values }));
         }
     }
+    conditions.extend(extra_conditions);
     conditions
 }
 
@@ -598,6 +730,10 @@ mod tests {
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: &dir,
             acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
         };
         let s = &build_servers(&info, &ctx).unwrap()[0];
         assert_eq!(s["address"], "0.0.0.0:443");
@@ -626,7 +762,7 @@ mod tests {
             {"id": 6, "action": "default_out", "match": []},
             {"id": 7, "action": "dns", "match": ["example.com"], "action_value": "1.1.1.1"},
         ]}));
-        let r = rules(&info);
+        let r = rules(&info, &ctx(&std::env::temp_dir()));
         let block = r
             .as_array()
             .unwrap()
@@ -668,7 +804,7 @@ mod tests {
     fn no_routes_adds_no_block_rule() {
         let info =
             node(json!({"protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp"}));
-        assert!(block_conditions(&info.routes).is_empty());
+        assert!(block_conditions(&info.routes, &ctx(&std::env::temp_dir())).is_empty());
     }
 
     fn ctx(dir: &Path) -> BuildContext<'_> {
@@ -677,6 +813,10 @@ mod tests {
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: dir,
             acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
         }
     }
 
@@ -751,6 +891,10 @@ mod tests {
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: &dir,
             acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
         };
         let s = &build_servers(&info, &ctx).unwrap()[0];
         assert_eq!(s["address"], "[::]:8443");
@@ -758,5 +902,108 @@ mod tests {
         assert_eq!(t["protocol"]["type"], "websocket");
         assert!(Path::new(t["cert"].as_str().unwrap()).exists());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn geo_rules_unconfigured_loads_zero_bytes_and_configured_streams() {
+        // Without geo rules, even pointing asset_dir at a nonexistent dir succeeds and reads 0 bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_geo = dir.path().join("nonexistent_geo");
+        let info_no_geo = node(json!({
+            "protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp",
+            "routes": [{"id": 1, "action": "block", "match": ["domain:ads.example"]}]
+        }));
+        let ctx_no_geo = BuildContext {
+            tag: "node-nogeo",
+            placeholder: "11111111-1111-1111-1111-111111111111",
+            cert_dir: dir.path(),
+            acme: None,
+            data_dir: Some(&missing_geo),
+            asset_dir: Some(&missing_geo),
+            geoip_path: None,
+            geosite_path: None,
+        };
+        let s = build_servers(&info_no_geo, &ctx_no_geo).unwrap();
+        assert!(!s[0]["rules"].to_string().contains("geosite_dat"));
+        assert!(!s[0]["rules"].to_string().contains("geoip_dat"));
+
+        // With real minimal .dat files, geosite:<tag>@<attr>, geoip:<tag>, and ext:<file>:<tag> wire cleanly.
+        // Encode minimal protobuf GeoSiteList { entry: [GeoSite { country_code: "ADS", domain: [Domain { type: 2, value: "ad.example", attribute: [{key: "cn", bool_value: true}] }] }] }
+        fn encode_len(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+            let key = ((tag as u64) << 3) | 2;
+            encode_varint(key, out);
+            encode_varint(payload.len() as u64, out);
+            out.extend_from_slice(payload);
+        }
+        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        let mut attr = Vec::new();
+        encode_len(1, b"cn", &mut attr);
+        encode_varint((2 << 3) | 0, &mut attr);
+        encode_varint(1, &mut attr);
+
+        let mut dom = Vec::new();
+        encode_varint((1 << 3) | 0, &mut dom);
+        encode_varint(2, &mut dom); // DomainSuffix
+        encode_len(2, b"ad.example", &mut dom);
+        encode_len(3, &attr, &mut dom);
+
+        let mut site = Vec::new();
+        encode_len(1, b"ADS", &mut site);
+        encode_len(2, &dom, &mut site);
+
+        let mut sites = Vec::new();
+        encode_len(1, &site, &mut sites);
+        std::fs::write(dir.path().join("geosite.dat"), &sites).unwrap();
+
+        let mut cidr = Vec::new();
+        encode_len(1, &[203, 0, 113, 0], &mut cidr);
+        encode_varint((2 << 3) | 0, &mut cidr);
+        encode_varint(24, &mut cidr);
+        let mut geoip = Vec::new();
+        encode_len(1, b"CN", &mut geoip);
+        encode_len(2, &cidr, &mut geoip);
+        let mut geoips = Vec::new();
+        encode_len(1, &geoip, &mut geoips);
+        std::fs::write(dir.path().join("geoip.dat"), &geoips).unwrap();
+        std::fs::write(dir.path().join("custom.dat"), &sites).unwrap();
+
+        let info_geo = node(json!({
+            "protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp",
+            "routes": [
+                {"id": 1, "action": "block", "match": ["geosite:ads@cn", "ext:custom.dat:ads"]},
+                {"id": 2, "action": "block_ip", "match": ["geoip:cn"]}
+            ]
+        }));
+        let ctx_geo = BuildContext {
+            tag: "node-geo",
+            placeholder: "11111111-1111-1111-1111-111111111111",
+            cert_dir: dir.path(),
+            acme: None,
+            data_dir: Some(dir.path()),
+            asset_dir: Some(dir.path()),
+            geoip_path: None,
+            geosite_path: None,
+        };
+        let servers = build_servers(&info_geo, &ctx_geo).unwrap();
+        let block_any = servers[0]["rules"][1]["conditions"]["any"]
+            .as_array()
+            .unwrap();
+        assert_eq!(block_any.len(), 3);
+        assert_eq!(block_any[0]["format"], "geosite_dat");
+        assert_eq!(block_any[0]["code"], "ads");
+        assert_eq!(block_any[0]["attributes"], json!(["cn"]));
+        assert_eq!(block_any[1]["format"], "geosite_dat");
+        assert_eq!(block_any[2]["format"], "geoip_dat");
+        assert_eq!(block_any[2]["code"], "cn");
     }
 }

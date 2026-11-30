@@ -21,6 +21,7 @@ optional-peer-tests = ["integration-tests"]
 [dependencies]
 aho-corasick = "1.1.5"
 anyhow = "1.0.105"
+arc-swap = "1.9.5"
 async-trait = "0.1.92"
 aws-lc-rs = { version = "1.19.0", default-features = false }
 base64 = "0.23.1"

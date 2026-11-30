@@ -808,6 +808,40 @@ fn read_data<C>(
     }
     let predicate = compiler
         .source(|compiler| {
+            if matches!(format, Format::GeositeDat | Format::GeoipDat) {
+                let code = source
+                    .code
+                    .as_deref()
+                    .ok_or_else(|| invalid("DAT sources require an explicit code"))?;
+                let geoip = format == Format::GeoipDat;
+                return match input {
+                    SourceInput::Memory(bytes) => {
+                        compiler.charge(size.saturating_mul(2).saturating_add(64), 0)?;
+                        geodata::decode(bytes, geoip, code, &source.attributes, compiler)
+                    }
+                    SourceInput::File(mut file) => {
+                        compiler.charge(64 * 1024 + 64, 0)?;
+                        let mut reader = io::BufReader::with_capacity(64 * 1024, &mut file);
+                        let expr = geodata::decode_reader(
+                            &mut reader,
+                            size as u64,
+                            geoip,
+                            code,
+                            &source.attributes,
+                            compiler,
+                        )?;
+                        let end_pos = reader.stream_position()?;
+                        drop(reader);
+                        let actual_len = file.metadata()?.len();
+                        if actual_len != size as u64 || end_pos != size as u64 {
+                            return Err(invalid(
+                                "rule source changed while reading; retry with an atomic file replacement",
+                            ));
+                        }
+                        Ok(expr)
+                    }
+                };
+            }
             // JSON may retain doubled escape scratch alongside an owned map key.
             let factor = if format == Format::SingboxJson { 4 } else { 2 };
             compiler.charge(size.saturating_mul(factor).saturating_add(64), 0)?;
@@ -834,16 +868,7 @@ fn read_data<C>(
                     compiler,
                 ),
                 Format::Mrs => mrs::decode(&bytes, source.behavior, compiler),
-                Format::GeositeDat | Format::GeoipDat => geodata::decode(
-                    &bytes,
-                    format == Format::GeoipDat,
-                    source
-                        .code
-                        .as_deref()
-                        .ok_or_else(|| invalid("DAT sources require an explicit code"))?,
-                    &source.attributes,
-                    compiler,
-                ),
+                Format::GeositeDat | Format::GeoipDat => unreachable!(),
             }
         })
         .map_err(|error| {

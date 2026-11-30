@@ -435,3 +435,160 @@ fn cidr_reverse_family_and_strict_wire_validation() {
     .encode_to_vec();
     assert!(cidr(&malformed, &mut IpRanges::default()).is_err());
 }
+
+#[test]
+fn streaming_large_dat_uses_constant_buffer_under_tight_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let geosite_path = dir.path().join("geosite.dat");
+    let geoip_path = dir.path().join("geoip.dat");
+
+    // Build >10 MiB geosite.dat with unselected bulk categories + small TARGET at the end.
+    let mut dummy_domains = Vec::with_capacity(550);
+    let big_value = "a".repeat(20_000);
+    for _ in 0..550 {
+        dummy_domains.push(Domain {
+            kind: 2,
+            value: big_value.clone(),
+            attributes: vec![],
+        });
+    }
+    let sites = Sites {
+        entries: vec![
+            Site {
+                code: "BULK".into(),
+                domains: dummy_domains,
+            },
+            Site {
+                code: "TARGET".into(),
+                domains: vec![Domain {
+                    kind: 3,
+                    value: "target.example.com".into(),
+                    attributes: vec![],
+                }],
+            },
+        ],
+    }
+    .encode_to_vec();
+    assert!(sites.len() > 10 * 1024 * 1024);
+    std::fs::write(&geosite_path, &sites).unwrap();
+
+    // Charge 511 MiB so <1 MiB budget remains; old size*2 (~20 MiB) would exceed 512 MiB!
+    let mut compiler = Compiler::default();
+    compiler.charge(511 * 1024 * 1024, 0).unwrap();
+    let site_source = RuleSource {
+        format: Some(Format::GeositeDat),
+        code: Some("target".into()),
+        ..RuleSource::from_path(geosite_path)
+    };
+    let pred = load_source(&site_source, &mut compiler).unwrap();
+    assert_eq!(
+        pred.evaluate(Some("target.example.com"), None, 80),
+        Outcome::Match
+    );
+    assert_eq!(
+        pred.evaluate(Some("other.example.com"), None, 80),
+        Outcome::Miss
+    );
+
+    // Same for >10 MiB geoip.dat
+    let mut dummy_cidrs = Vec::with_capacity(550_000);
+    let mut ip16 = [0u8; 16];
+    for i in 0..550_000u32 {
+        ip16[12..16].copy_from_slice(&i.to_be_bytes());
+        dummy_cidrs.push(Cidr {
+            ip: ip16.to_vec(),
+            prefix: 128,
+        });
+    }
+    let geoips = GeoIps {
+        entries: vec![
+            GeoIp {
+                code: "BULK".into(),
+                reverse: false,
+                cidrs: dummy_cidrs,
+            },
+            GeoIp {
+                code: "TARGETIP".into(),
+                reverse: false,
+                cidrs: vec![Cidr {
+                    ip: vec![203, 0, 113, 0],
+                    prefix: 24,
+                }],
+            },
+        ],
+    }
+    .encode_to_vec();
+    assert!(geoips.len() > 10 * 1024 * 1024);
+    std::fs::write(&geoip_path, &geoips).unwrap();
+
+    let mut compiler2 = Compiler::default();
+    compiler2.charge(511 * 1024 * 1024, 0).unwrap();
+    let ip_source = RuleSource {
+        format: Some(Format::GeoipDat),
+        code: Some("targetip".into()),
+        ..RuleSource::from_path(geoip_path)
+    };
+    let ip_pred = load_source(&ip_source, &mut compiler2).unwrap();
+    assert_eq!(
+        ip_pred.evaluate(None, Some("203.0.113.42".parse().unwrap()), 80),
+        Outcome::Match
+    );
+    assert_eq!(
+        ip_pred.evaluate(None, Some("198.51.100.1".parse().unwrap()), 80),
+        Outcome::Miss
+    );
+}
+
+#[test]
+fn streaming_out_of_order_fields_and_truncation() {
+    // Craft category where tag 2 (Domain) precedes tag 1 (code) and tag 3 (reverse) on GeoIP.
+    let cidr_bytes = Cidr {
+        ip: vec![198, 51, 100, 0],
+        prefix: 24,
+    }
+    .encode_to_vec();
+    let mut cat = Vec::new();
+    prost::encoding::encode_key(2, WireType::LengthDelimited, &mut cat);
+    prost::encoding::encode_varint(cidr_bytes.len() as u64, &mut cat);
+    cat.extend_from_slice(&cidr_bytes);
+    prost::encoding::encode_key(3, WireType::Varint, &mut cat);
+    prost::encoding::encode_varint(1, &mut cat);
+    prost::encoding::encode_key(1, WireType::LengthDelimited, &mut cat);
+    prost::encoding::encode_varint(4, &mut cat);
+    cat.extend_from_slice(b"LATE");
+
+    let mut file_bytes = Vec::new();
+    prost::encoding::encode_key(1, WireType::LengthDelimited, &mut file_bytes);
+    prost::encoding::encode_varint(cat.len() as u64, &mut file_bytes);
+    file_bytes.extend_from_slice(&cat);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geoip.dat");
+    std::fs::write(&path, &file_bytes).unwrap();
+
+    let source = RuleSource {
+        format: Some(Format::GeoipDat),
+        code: Some("late".into()),
+        ..RuleSource::from_path(path)
+    };
+    let pred = load_source(&source, &mut Compiler::default()).unwrap();
+    // reverse=true -> 198.51.100.1 misses, 203.0.113.1 matches.
+    assert_eq!(
+        pred.evaluate(None, Some("198.51.100.1".parse().unwrap()), 80),
+        Outcome::Miss
+    );
+    assert_eq!(
+        pred.evaluate(None, Some("203.0.113.1".parse().unwrap()), 80),
+        Outcome::Match
+    );
+
+    // Truncated stream fails with truncated DAT field.
+    let trunc_path = dir.path().join("trunc.dat");
+    std::fs::write(&trunc_path, &file_bytes[..file_bytes.len() - 2]).unwrap();
+    let trunc_source = RuleSource {
+        format: Some(Format::GeoipDat),
+        code: Some("late".into()),
+        ..RuleSource::from_path(trunc_path)
+    };
+    assert!(load_source(&trunc_source, &mut Compiler::default()).is_err());
+}

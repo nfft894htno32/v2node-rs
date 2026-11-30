@@ -7,10 +7,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 
 /// One panel user as served by this node.
@@ -37,7 +38,9 @@ pub struct User {
     down: AtomicU64,
     /// Effective rate in bytes per second, 0 = unlimited.
     rate: AtomicU64,
-    device_limit: AtomicU64,
+    /// Per-user speed limit from panel spec (Mbps, 0 = unlimited).
+    spec_speed_limit: AtomicU32,
+    device_limit: AtomicU32,
     revoked: AtomicBool,
     bucket: Mutex<Bucket>,
     online: Mutex<HashSet<IpAddr>>,
@@ -58,7 +61,8 @@ impl User {
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
             rate: AtomicU64::new(0),
-            device_limit: AtomicU64::new(0),
+            spec_speed_limit: AtomicU32::new(spec.speed_limit),
+            device_limit: AtomicU32::new(spec.device_limit),
             revoked: AtomicBool::new(false),
             bucket: Mutex::new(Bucket {
                 tokens: 0.0,
@@ -71,7 +75,16 @@ impl User {
     }
 
     fn apply(&self, spec: &UserSpec, node_limit: u32) {
-        let mbps = effective_limit(node_limit, spec.speed_limit);
+        self.spec_speed_limit
+            .store(spec.speed_limit, Ordering::Relaxed);
+        self.device_limit
+            .store(spec.device_limit, Ordering::Relaxed);
+        self.apply_node_limit(node_limit);
+    }
+
+    fn apply_node_limit(&self, node_limit: u32) {
+        let user_limit = self.spec_speed_limit.load(Ordering::Relaxed);
+        let mbps = effective_limit(node_limit, user_limit);
         let rate = u64::from(mbps) * 1_000_000 / 8;
         if self.rate.swap(rate, Ordering::Relaxed) != rate {
             // One second of burst, like v2node's token bucket.
@@ -79,8 +92,21 @@ impl User {
             bucket.tokens = rate as f64;
             bucket.last = Instant::now();
         }
-        self.device_limit
-            .store(u64::from(spec.device_limit), Ordering::Relaxed);
+    }
+
+    fn matches_spec(&self, spec: &UserSpec) -> bool {
+        self.uid == spec.uid
+            && self.spec_speed_limit.load(Ordering::Relaxed) == spec.speed_limit
+            && self.device_limit.load(Ordering::Relaxed) == spec.device_limit
+    }
+
+    fn to_spec(&self) -> UserSpec {
+        UserSpec {
+            uid: self.uid,
+            uuid: self.uuid.clone(),
+            speed_limit: self.spec_speed_limit.load(Ordering::Relaxed),
+            device_limit: self.device_limit.load(Ordering::Relaxed),
+        }
     }
 
     pub fn uuid_bytes(&self) -> Option<[u8; 16]> {
@@ -138,20 +164,39 @@ fn effective_limit(node: u32, user: u32) -> u32 {
 }
 
 fn parse_uuid_bytes(s: &str) -> Option<[u8; 16]> {
-    let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
+    let mut hex = [0u8; 32];
+    let mut len = 0usize;
+    for b in s.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        if !b.is_ascii_hexdigit() || len >= 32 {
+            return None;
+        }
+        hex[len] = b;
+        len += 1;
+    }
+    if len != 32 {
         return None;
     }
+    let hex_val = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => unreachable!(),
+        }
+    };
     let mut out = [0u8; 16];
     for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        *byte = (hex_val(hex[i * 2]) << 4) | hex_val(hex[i * 2 + 1]);
     }
     Some(out)
 }
 
 #[derive(Debug, Default)]
 struct Index {
-    by_uuid: HashMap<String, Arc<User>>,
+    by_uuid: HashMap<Box<str>, Arc<User>>,
     by_bytes: HashMap<[u8; 16], Arc<User>>,
 }
 
@@ -195,9 +240,10 @@ pub struct UserStore {
     generation: AtomicU64,
     derived: Mutex<HashMap<&'static str, (u64, Arc<DerivedIndex>)>>,
     pub tag: String,
-    node_speed_limit: RwLock<u32>,
-    index: RwLock<Arc<Index>>,
-    specs: Mutex<HashMap<String, UserSpec>>,
+    node_speed_limit: AtomicU32,
+    index: ArcSwap<Index>,
+    /// Serializes mutations to `index` (`sync`, `kick`, `revoke_all`, `set_node_speed_limit`).
+    sync_lock: Mutex<()>,
     /// Removed users whose traffic is not reported yet.
     retired: Mutex<Vec<Arc<User>>>,
     /// Panel-wide online IP count per uid (from `alivelist`).
@@ -212,9 +258,9 @@ impl UserStore {
             generation: AtomicU64::new(0),
             derived: Mutex::new(HashMap::new()),
             tag: tag.into(),
-            node_speed_limit: RwLock::new(0),
-            index: RwLock::new(Arc::new(Index::default())),
-            specs: Mutex::new(HashMap::new()),
+            node_speed_limit: AtomicU32::new(0),
+            index: ArcSwap::from_pointee(Index::default()),
+            sync_lock: Mutex::new(()),
             retired: Mutex::new(Vec::new()),
             alive: RwLock::new(HashMap::new()),
             previous_online: Mutex::new(HashMap::new()),
@@ -222,32 +268,33 @@ impl UserStore {
     }
 
     pub fn set_node_speed_limit(&self, mbps: u32) {
-        *self.node_speed_limit.write() = mbps;
-        let specs = self.specs.lock();
-        let index = self.index.read().clone();
-        for (uuid, spec) in specs.iter() {
-            if let Some(user) = index.by_uuid.get(uuid) {
-                user.apply(spec, mbps);
-            }
+        let _guard = self.sync_lock.lock();
+        self.node_speed_limit.store(mbps, Ordering::Relaxed);
+        let index = self.index.load();
+        for user in index.by_uuid.values() {
+            user.apply_node_limit(mbps);
         }
     }
 
     /// Replaces the user list. Existing users keep their counters and live
     /// connections; removed users are revoked, which closes their connections.
     pub fn sync(&self, users: &[UserSpec]) -> SyncStats {
-        let node_limit = *self.node_speed_limit.read();
-        let mut specs = self.specs.lock();
-        let old = self.index.read().clone();
-        let mut next = Index::default();
+        let _guard = self.sync_lock.lock();
+        let node_limit = self.node_speed_limit.load(Ordering::Relaxed);
+        let old = self.index.load();
+        let mut next = Index {
+            by_uuid: HashMap::with_capacity(users.len()),
+            by_bytes: HashMap::with_capacity(users.len()),
+        };
         let mut stats = SyncStats::default();
         let mut seen = HashSet::with_capacity(users.len());
         for spec in users {
             if !seen.insert(spec.uuid.as_str()) {
                 continue;
             }
-            let user = match old.by_uuid.get(&spec.uuid) {
+            let user = match old.by_uuid.get(spec.uuid.as_str()) {
                 Some(existing) if existing.uid == spec.uid => {
-                    if specs.get(&spec.uuid) != Some(spec) {
+                    if !existing.matches_spec(spec) {
                         existing.apply(spec, node_limit);
                         stats.modified += 1;
                     }
@@ -261,23 +308,26 @@ impl UserStore {
             if let Some(bytes) = user.uuid_bytes {
                 next.by_bytes.insert(bytes, user.clone());
             }
-            next.by_uuid.insert(spec.uuid.clone(), user);
+            next.by_uuid
+                .insert(spec.uuid.clone().into_boxed_str(), user);
         }
         let mut retired = Vec::new();
         for (uuid, user) in old.by_uuid.iter() {
-            let kept = next.by_uuid.get(uuid).is_some_and(|u| Arc::ptr_eq(u, user));
+            let kept = next
+                .by_uuid
+                .get(uuid.as_ref())
+                .is_some_and(|u| Arc::ptr_eq(u, user));
             if !kept {
                 user.revoked.store(true, Ordering::Relaxed);
                 retired.push(user.clone());
-                if !next.by_uuid.contains_key(uuid) {
+                if !next.by_uuid.contains_key(uuid.as_ref()) {
                     stats.removed += 1;
                 }
             }
         }
-        *specs = users.iter().map(|s| (s.uuid.clone(), s.clone())).collect();
-        *self.index.write() = Arc::new(next);
+        self.index.store(Arc::new(next));
         self.generation.fetch_add(1, Ordering::Release);
-        drop(specs);
+        drop(_guard);
         if !retired.is_empty() {
             self.retired.lock().extend(retired);
         }
@@ -294,7 +344,7 @@ impl UserStore {
         {
             return index.clone();
         }
-        let users = self.index.read().clone();
+        let users = self.index.load();
         let mut index = DerivedIndex::default();
         for user in users.by_uuid.values() {
             if let Some(key) = derive(user) {
@@ -308,7 +358,7 @@ impl UserStore {
     }
 
     pub fn len(&self) -> usize {
-        self.index.read().by_uuid.len()
+        self.index.load().by_uuid.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -317,16 +367,16 @@ impl UserStore {
 
     pub fn find_by_uuid_bytes(&self, id: &[u8]) -> Option<Arc<User>> {
         let key: [u8; 16] = id.try_into().ok()?;
-        self.index.read().by_bytes.get(&key).cloned()
+        self.index.load().by_bytes.get(&key).cloned()
     }
 
     pub fn find_by_password(&self, password: &str) -> Option<Arc<User>> {
-        self.index.read().by_uuid.get(password).cloned()
+        self.index.load().by_uuid.get(password).cloned()
     }
 
     /// Visits every user; used by protocols that must try each key (VMess, SS).
     pub fn for_each(&self, mut f: impl FnMut(&Arc<User>) -> bool) {
-        let index = self.index.read().clone();
+        let index = self.index.load();
         for user in index.by_uuid.values() {
             if !f(user) {
                 break;
@@ -355,7 +405,7 @@ impl UserStore {
                 return true;
             }
         }
-        let limit = user.device_limit.load(Ordering::Relaxed);
+        let limit = u64::from(user.device_limit.load(Ordering::Relaxed));
         if limit > 0 {
             let alive = u64::from(self.alive.read().get(&user.uid).copied().unwrap_or(0));
             if limit <= alive {
@@ -383,7 +433,7 @@ impl UserStore {
                 down,
             });
         };
-        let index = self.index.read().clone();
+        let index = self.index.load();
         for user in index.by_uuid.values() {
             take(user, false);
         }
@@ -397,7 +447,7 @@ impl UserStore {
     /// Puts back traffic that could not be delivered to the panel, so it is
     /// reported on the next push instead of being lost.
     pub fn restore_traffic(&self, traffic: &[Traffic]) {
-        let index = self.index.read().clone();
+        let index = self.index.load();
         let mut by_uid: HashMap<i64, &Arc<User>> = HashMap::with_capacity(index.by_uuid.len());
         for user in index.by_uuid.values() {
             by_uid.insert(user.uid, user);
@@ -434,7 +484,7 @@ impl UserStore {
 
     /// Drains the IPs seen since the last call: uid -> ips.
     pub fn take_online(&self) -> HashMap<i64, Vec<String>> {
-        let index = self.index.read().clone();
+        let index = self.index.load();
         let mut out: HashMap<i64, Vec<String>> = HashMap::new();
         let mut previous = HashMap::new();
         for user in index.by_uuid.values() {
@@ -450,41 +500,49 @@ impl UserStore {
 
     /// Closes the live connections of `uid` while keeping the user (fresh counters object).
     pub fn kick(&self, uid: i64) -> bool {
-        let node_limit = *self.node_speed_limit.read();
-        let specs = self.specs.lock();
-        let mut index = (**self.index.read()).clone_shallow();
-        let mut kicked = false;
-        for (uuid, user) in index.by_uuid.iter_mut() {
+        let _guard = self.sync_lock.lock();
+        let node_limit = self.node_speed_limit.load(Ordering::Relaxed);
+        let old = self.index.load();
+        if !old.by_uuid.values().any(|u| u.uid == uid) {
+            return false;
+        }
+        let mut index = old.clone_shallow();
+        let mut retired = Vec::new();
+        for user in index.by_uuid.values_mut() {
             if user.uid != uid {
                 continue;
             }
-            if let Some(spec) = specs.get(uuid) {
-                user.revoked.store(true, Ordering::Relaxed);
-                self.retired.lock().push(user.clone());
-                let fresh = Arc::new(User::new(spec, node_limit));
-                if let Some(bytes) = fresh.uuid_bytes {
-                    index.by_bytes.insert(bytes, fresh.clone());
-                }
-                *user = fresh;
-                kicked = true;
+            user.revoked.store(true, Ordering::Relaxed);
+            retired.push(user.clone());
+            let fresh = Arc::new(User::new(&user.to_spec(), node_limit));
+            if let Some(bytes) = fresh.uuid_bytes {
+                index.by_bytes.insert(bytes, fresh.clone());
             }
+            *user = fresh;
         }
-        drop(specs);
-        if kicked {
-            *self.index.write() = Arc::new(index);
+        if !retired.is_empty() {
+            self.index.store(Arc::new(index));
             self.generation.fetch_add(1, Ordering::Release);
+            drop(_guard);
+            self.retired.lock().extend(retired);
+            true
+        } else {
+            false
         }
-        kicked
     }
 
     /// Revokes every user (inbound removed).
     pub fn revoke_all(&self) {
-        let index = std::mem::take(&mut *self.index.write());
+        let _guard = self.sync_lock.lock();
+        let old = self.index.swap(Arc::new(Index::default()));
         self.generation.fetch_add(1, Ordering::Release);
-        for user in index.by_uuid.values() {
+        drop(_guard);
+        for user in old.by_uuid.values() {
             user.revoked.store(true, Ordering::Relaxed);
         }
-        self.retired.lock().extend(index.by_uuid.values().cloned());
+        if !old.by_uuid.is_empty() {
+            self.retired.lock().extend(old.by_uuid.values().cloned());
+        }
     }
 }
 
@@ -502,13 +560,29 @@ fn registry_key(credential: &str) -> String {
     credential.trim().to_ascii_lowercase()
 }
 
-/// Registers `store` under the placeholder credential written into the inbound config.
-pub fn register_store(credential: &str, store: Arc<UserStore>) {
-    REGISTRY.write().insert(registry_key(credential), store);
+/// Registers `store` under the placeholder credential written into the inbound config,
+/// returning the previous store registered under the same key if any.
+pub fn register_store(credential: &str, store: Arc<UserStore>) -> Option<Arc<UserStore>> {
+    REGISTRY.write().insert(registry_key(credential), store)
 }
 
 pub fn unregister_store(credential: &str) -> Option<Arc<UserStore>> {
     REGISTRY.write().remove(&registry_key(credential))
+}
+
+/// Unregisters `credential` only if the currently registered store is `Arc::ptr_eq` to `store`.
+pub fn unregister_store_if_same(credential: &str, store: &Arc<UserStore>) -> bool {
+    let key = registry_key(credential);
+    let mut map = REGISTRY.write();
+    if map
+        .get(&key)
+        .is_some_and(|existing| Arc::ptr_eq(existing, store))
+    {
+        map.remove(&key);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn lookup_store(credential: &str) -> Option<Arc<UserStore>> {
@@ -660,9 +734,101 @@ mod tests {
     #[test]
     fn registry_case_insensitive() {
         let store = UserStore::new("t");
-        register_store(&A.to_uppercase(), store.clone());
+        assert!(register_store(&A.to_uppercase(), store.clone()).is_none());
         assert!(lookup_store(A).is_some());
-        unregister_store(A);
+        let other = UserStore::new("other");
+        // Foreign store must not be removed by unregister_store_if_same(&other).
+        assert!(!unregister_store_if_same(A, &other));
+        assert!(lookup_store(A).is_some());
+        // Restoring/overwriting returns previous store.
+        let prev = register_store(A, other.clone()).unwrap();
+        assert!(Arc::ptr_eq(&prev, &store));
+        assert!(unregister_store_if_same(A, &other));
         assert!(lookup_store(A).is_none());
+    }
+
+    #[test]
+    fn parse_uuid_bytes_zero_alloc_edge_cases() {
+        let expected = [
+            0xb8, 0x31, 0x38, 0x1d, 0x63, 0x24, 0x4d, 0x53, 0xad, 0x4f, 0x8c, 0xda, 0x48, 0xb3,
+            0x08, 0x11,
+        ];
+        assert_eq!(parse_uuid_bytes(A), Some(expected));
+        assert_eq!(parse_uuid_bytes(&A.to_uppercase()), Some(expected));
+        assert_eq!(parse_uuid_bytes(&A.replace('-', "")), Some(expected));
+        assert_eq!(parse_uuid_bytes("not-a-uuid"), None);
+        assert_eq!(parse_uuid_bytes("b831381d-6324-4d53-ad4f-8cda48b3081g"), None);
+        assert_eq!(parse_uuid_bytes("b831381d-6324-4d53-ad4f-8cda48b3081100"), None);
+        assert_eq!(parse_uuid_bytes(""), None);
+    }
+
+    #[test]
+    fn zero_user_sync_and_reload() {
+        let store = UserStore::new("t");
+        assert!(store.is_empty());
+        let s0 = store.sync(&[]);
+        assert_eq!((s0.added, s0.removed, s0.modified), (0, 0, 0));
+        assert!(store.is_empty());
+        assert!(store.find_by_password(A).is_none());
+
+        let s1 = store.sync(&[spec(1, A, 10, 2)]);
+        assert_eq!((s1.added, s1.removed, s1.modified), (1, 0, 0));
+        let u = store.find_by_password(A).unwrap();
+        u.add_up(42);
+
+        let s2 = store.sync(&[]);
+        assert_eq!((s2.added, s2.removed, s2.modified), (0, 1, 0));
+        assert!(store.is_empty());
+        assert!(u.is_revoked());
+        assert_eq!(
+            store.take_traffic(1000),
+            vec![Traffic {
+                uid: 1,
+                up: 42,
+                down: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn concurrent_arcswap_reads_and_sync_kick_revoke() {
+        use std::sync::atomic::AtomicBool;
+        let store = UserStore::new("concurrent");
+        store.sync(&[spec(1, A, 5, 1), spec(2, B, 0, 0)]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let st = store.clone();
+            let flag = stop.clone();
+            readers.push(std::thread::spawn(move || {
+                let bytes_a = parse_uuid_bytes(A).unwrap();
+                while !flag.load(Ordering::Relaxed) {
+                    let _ = st.find_by_uuid_bytes(&bytes_a);
+                    let _ = st.find_by_password(B);
+                    let _ = st.len();
+                    let _ = st.is_empty();
+                    st.for_each(|u| u.uid > 0);
+                }
+            }));
+        }
+
+        for round in 0..50u32 {
+            store.set_node_speed_limit((round % 4) * 10);
+            store.sync(&[spec(1, A, round % 20, 1), spec(2, B, 0, 0)]);
+            assert!(store.kick(1));
+            let a = store.find_by_password(A).unwrap();
+            assert!(!a.is_revoked());
+            a.add_down(1);
+        }
+        store.revoke_all();
+        assert!(store.is_empty());
+        assert!(!store.kick(1));
+        let drained = store.take_traffic(0);
+        assert!(drained.iter().any(|t| t.uid == 1 && t.down > 0));
+
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().unwrap();
+        }
     }
 }

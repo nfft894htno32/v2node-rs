@@ -28,6 +28,15 @@ pub struct Config {
     /// as v2node does. Default true.
     #[serde(default = "default_true")]
     pub dns_hijack: bool,
+    /// Directory containing geoip.dat and geosite.dat (optional).
+    #[serde(default, alias = "asset_dir", skip_serializing_if = "Option::is_none")]
+    pub asset_dir: Option<PathBuf>,
+    /// Explicit path to geoip.dat (optional).
+    #[serde(default, alias = "geoip_path", skip_serializing_if = "Option::is_none")]
+    pub geoip_path: Option<PathBuf>,
+    /// Explicit path to geosite.dat (optional).
+    #[serde(default, alias = "geosite_path", skip_serializing_if = "Option::is_none")]
+    pub geosite_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -89,6 +98,20 @@ pub struct NodeConfig {
     pub speed_limit: u32,
 }
 
+impl NodeConfig {
+    pub fn effective_node_type(&self) -> &str {
+        match self.panel_type {
+            PanelType::Xiaoboard | PanelType::Xboard => "v2node",
+            PanelType::V2board => self
+                .node_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("v2board"),
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -126,9 +149,16 @@ impl Config {
             }
             if !seen.insert((
                 node.api_host.trim_end_matches('/').to_string(),
+                node.panel_type.to_string(),
+                node.effective_node_type().to_ascii_lowercase(),
                 node.node_id,
             )) {
-                bail!("node {} of {} is listed twice", node.node_id, node.api_host);
+                bail!(
+                    "node {} ({}) of {} is listed twice",
+                    node.node_id,
+                    node.effective_node_type(),
+                    node.api_host
+                );
             }
             if node.panel_type == PanelType::V2board && node.node_type.is_none() {
                 bail!(
@@ -169,10 +199,21 @@ pub fn edit_nodes(
             data_dir: default_data_dir(),
             acme_email: None,
             dns_hijack: true,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
         }
     };
-    let same =
-        |n: &NodeConfig| n.api_host.trim_end_matches('/') == api_host && n.node_id == node_id;
+    let req_node_type = get("node-type").map(|s| s.to_ascii_lowercase());
+    let same = |n: &NodeConfig| {
+        if n.api_host.trim_end_matches('/') != api_host || n.node_id != node_id {
+            return false;
+        }
+        if let Some(nt) = &req_node_type {
+            return n.effective_node_type().eq_ignore_ascii_case(nt);
+        }
+        true
+    };
     let before = config.nodes.len();
     config.nodes.retain(|n| !same(n));
     let msg = if add {
@@ -273,5 +314,37 @@ mod tests {
         .unwrap();
         assert_eq!(Config::load(&path).unwrap().nodes.len(), 1);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn validate_allows_distinct_v2board_node_types_same_id() {
+        let c: Config = serde_json::from_str(
+            r#"{
+                "AssetDir": "/opt/geo",
+                "GeoipPath": "/opt/geo/custom-ip.dat",
+                "GeositePath": "/opt/geo/custom-site.dat",
+                "Nodes": [
+                    {"PanelType":"v2board","NodeType":"vmess","ApiHost":"https://p.example","NodeID":1,"ApiKey":"k"},
+                    {"PanelType":"v2board","NodeType":"trojan","ApiHost":"https://p.example","NodeID":1,"ApiKey":"k"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.asset_dir.as_deref(), Some(Path::new("/opt/geo")));
+        assert_eq!(c.geoip_path.as_deref(), Some(Path::new("/opt/geo/custom-ip.dat")));
+        assert_eq!(
+            c.geosite_path.as_deref(),
+            Some(Path::new("/opt/geo/custom-site.dat"))
+        );
+
+        let dup: Config = serde_json::from_str(
+            r#"{"Nodes": [
+                {"PanelType":"v2board","NodeType":"vmess","ApiHost":"https://p.example/","NodeID":1,"ApiKey":"k"},
+                {"PanelType":"v2board","NodeType":"VMESS","ApiHost":"https://p.example","NodeID":1,"ApiKey":"k"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(dup.validate().is_err());
     }
 }

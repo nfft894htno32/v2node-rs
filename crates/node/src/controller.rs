@@ -9,13 +9,21 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
 use serde_json::Value;
-use shoes::tunnix::{UserStore, register_store, unregister_store};
+use shoes::tunnix::{UserStore, register_store, unregister_store_if_same};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::builder::{BuildContext, build_servers};
 use crate::config::NodeConfig;
-use crate::panel::{NodeInfo, PanelClient};
+use crate::panel::{NodeInfo, PanelClient, UserSyncResult};
+
+#[derive(Debug, Clone, Default)]
+pub struct GeoPaths {
+    pub data_dir: Option<PathBuf>,
+    pub asset_dir: Option<PathBuf>,
+    pub geoip_path: Option<PathBuf>,
+    pub geosite_path: Option<PathBuf>,
+}
 
 /// Owns the generated core config file shared by all nodes.
 pub struct CoreConfig {
@@ -82,7 +90,10 @@ impl CoreConfig {
             *all = before;
             return Err(anyhow::anyhow!("generated config rejected: {e}"));
         }
-        std::fs::rename(&self.candidate, &self.path)?;
+        if let Err(e) = std::fs::rename(&self.candidate, &self.path) {
+            *all = before;
+            return Err(e.into());
+        }
         self.ready.notify_waiters();
         self.ready.notify_one();
         Ok(())
@@ -110,16 +121,17 @@ pub struct NodeController {
     placeholder: String,
     core: Arc<CoreConfig>,
     cert_dir: PathBuf,
+    geo: GeoPaths,
     info: Option<NodeInfo>,
     /// Extra registry keys (Shadowsocks 2022 server key).
     extra_keys: Vec<String>,
     acme: Arc<crate::acme::AcmeManager>,
-    /// ACME certificate in use: (domain, challenge, cert, key).
-    acme_cert: Option<(String, crate::acme::Challenge, String, String)>,
+    /// ACME certificate in use: (domains, challenge, cert, key).
+    acme_cert: Option<(Vec<String>, crate::acme::Challenge, String, String)>,
     /// When ACME failed: retry at this instant.
     acme_retry: Option<Instant>,
-    /// Hysteria2 Salamander listener registered by this node.
-    salamander: Option<std::net::SocketAddr>,
+    /// Hysteria2 Salamander listener registered by this node: (addr, password).
+    salamander: Option<(std::net::SocketAddr, String)>,
     cpu_prev: parking_lot::Mutex<Option<(u64, u64)>>,
 }
 
@@ -129,8 +141,9 @@ impl NodeController {
         core: Arc<CoreConfig>,
         data_dir: &std::path::Path,
         acme: Arc<crate::acme::AcmeManager>,
+        geo: GeoPaths,
     ) -> Result<Self> {
-        let tag = format!("node-{}-{}", host_tag(&cfg.api_host), cfg.node_id);
+        let tag = node_tag(&cfg);
         let client = PanelClient::new(&cfg).context("create panel client")?;
         let store = UserStore::new(tag.clone());
         store.set_node_speed_limit(cfg.speed_limit);
@@ -143,6 +156,7 @@ impl NodeController {
             placeholder,
             core,
             cert_dir: data_dir.join("certs"),
+            geo,
             info: None,
             extra_keys: Vec::new(),
             acme,
@@ -201,9 +215,12 @@ impl NodeController {
                     info!("[{}] shutting down, reporting remaining traffic", self.tag);
                     let _ = tokio::time::timeout(Duration::from_secs(8), self.push()).await;
                     self.store.revoke_all();
-                    unregister_store(&self.placeholder);
+                    unregister_store_if_same(&self.placeholder, &self.store);
                     for key in &self.extra_keys {
-                        unregister_store(key);
+                        unregister_store_if_same(key, &self.store);
+                    }
+                    if let Some((addr, _)) = self.salamander.take() {
+                        shoes::tunnix::set_salamander(addr, None);
                     }
                     self.core.remove(&self.tag).await;
                     return;
@@ -227,9 +244,12 @@ impl NodeController {
             .get_config()
             .await?
             .context("panel returned no config")?;
-        if let Some(users) = self.client.get_users().await? {
-            let s = self.store.sync(&users);
-            info!("[{}] {} users loaded", self.tag, s.added);
+        match self.client.get_users().await? {
+            UserSyncResult::Updated(users) => {
+                let s = self.store.sync(&users);
+                info!("[{}] {} users loaded", self.tag, s.added);
+            }
+            UserSyncResult::Unchanged => {}
         }
         if self.client.supports_device_limit() {
             match self.client.get_alive_list().await {
@@ -241,14 +261,18 @@ impl NodeController {
     }
 
     /// Wanted ACME job for this config, if any.
-    fn acme_job(info: &NodeInfo) -> Option<(String, crate::acme::Challenge)> {
+    fn acme_job(info: &NodeInfo) -> Option<(Vec<String>, crate::acme::Challenge)> {
         use crate::panel::{Protocol, Security};
         let tls = info.security == Security::Tls
             || matches!(info.protocol, Protocol::Hysteria2 | Protocol::Tuic);
         if !tls {
             return None;
         }
-        let domain = info.tls.server_names.first()?.clone();
+        if info.tls.server_names.is_empty() {
+            return None;
+        }
+        let domains = crate::acme::normalize_domains(&info.tls.server_names)
+            .unwrap_or_else(|_| info.tls.server_names.clone());
         let challenge = match info.tls.cert_mode.as_str() {
             "http" | "tls" => crate::acme::Challenge::Http,
             "dns" => crate::acme::Challenge::Dns {
@@ -257,14 +281,14 @@ impl NodeController {
             },
             _ => return None,
         };
-        Some((domain, challenge))
+        Some((domains, challenge))
     }
 
-    /// Gets the ACME certificate for `info` (cached by domain/challenge).
+    /// Gets the ACME certificate for `info` (cached by normalized SAN list and challenge).
     async fn acme_for(&mut self, info: &NodeInfo) -> Option<(String, String)> {
-        let (domain, challenge) = Self::acme_job(info)?;
+        let (domains, challenge) = Self::acme_job(info)?;
         if let Some((d, c, cert, key)) = &self.acme_cert
-            && *d == domain
+            && *d == domains
             && *c == challenge
         {
             return Some((cert.clone(), key.clone()));
@@ -272,11 +296,11 @@ impl NodeController {
         if self.acme_retry.is_some_and(|at| Instant::now() < at) {
             return None;
         }
-        match self.acme.ensure(&domain, &challenge).await {
+        match self.acme.ensure(&domains, &challenge).await {
             Ok(issued) => {
                 let cert = issued.cert.display().to_string();
                 let key = issued.key.display().to_string();
-                self.acme_cert = Some((domain, challenge, cert.clone(), key.clone()));
+                self.acme_cert = Some((domains, challenge, cert.clone(), key.clone()));
                 self.acme_retry = None;
                 Some((cert, key))
             }
@@ -296,7 +320,7 @@ impl NodeController {
         let Some(info) = self.info.clone() else {
             return;
         };
-        let Some((domain, challenge)) = Self::acme_job(&info) else {
+        let Some((domains, challenge)) = Self::acme_job(&info) else {
             return;
         };
         if self.acme_cert.is_none() {
@@ -310,7 +334,7 @@ impl NodeController {
             }
             return;
         }
-        match self.acme.ensure(&domain, &challenge).await {
+        match self.acme.ensure(&domains, &challenge).await {
             Ok(issued) if issued.renewed => {
                 info!("[{}] certificate renewed, reloading core", self.tag);
                 self.core.reload();
@@ -322,35 +346,72 @@ impl NodeController {
 
     async fn apply(&mut self, info: NodeInfo) -> Result<()> {
         let acme = self.acme_for(&info).await;
+        let cert_backup = FileBackup::capture(&[
+            self.cert_dir.join(format!("{}.crt", self.tag)),
+            self.cert_dir.join(format!("{}.key", self.tag)),
+            self.cert_dir.join(format!("{}.name", self.tag)),
+        ]);
         let ctx = BuildContext {
             tag: &self.tag,
             placeholder: &self.placeholder,
             cert_dir: &self.cert_dir,
             acme,
+            data_dir: self.geo.data_dir.as_deref(),
+            asset_dir: self.geo.asset_dir.as_deref(),
+            geoip_path: self.geo.geoip_path.as_deref(),
+            geosite_path: self.geo.geosite_path.as_deref(),
         };
-        let servers = build_servers(&info, &ctx)?;
-        let salamander = crate::builder::salamander(&info);
-        if let Some(old) = self.salamander
-            && salamander.as_ref().is_none_or(|(addr, _)| *addr != old)
+        let servers = match build_servers(&info, &ctx) {
+            Ok(s) => s,
+            Err(e) => {
+                cert_backup.restore();
+                return Err(e);
+            }
+        };
+        let prev_salamander = self.salamander.clone();
+        let next_salamander = crate::builder::salamander(&info);
+        if let Some((old_addr, _)) = &prev_salamander
+            && next_salamander.as_ref().is_none_or(|(addr, _)| addr != old_addr)
         {
-            shoes::tunnix::set_salamander(old, None);
+            shoes::tunnix::set_salamander(*old_addr, None);
         }
-        if let Some((addr, password)) = &salamander {
+        if let Some((addr, password)) = &next_salamander {
             shoes::tunnix::set_salamander(*addr, Some(password.clone()));
         }
-        self.salamander = salamander.map(|(addr, _)| addr);
+        self.salamander = next_salamander.clone();
+
         let extra = crate::builder::extra_store_keys(&info);
+        let mut prev_registry: Vec<(String, Option<Arc<UserStore>>)> =
+            Vec::with_capacity(extra.len());
         for key in &extra {
-            register_store(key, self.store.clone());
+            let prev = register_store(key, self.store.clone());
+            prev_registry.push((key.clone(), prev));
         }
+
         if let Err(e) = self.core.update(&self.tag, servers).await {
-            for key in extra.iter().filter(|k| !self.extra_keys.contains(k)) {
-                unregister_store(key);
+            for (key, prev) in prev_registry.into_iter().rev() {
+                match prev {
+                    Some(old_store) => {
+                        register_store(&key, old_store);
+                    }
+                    None => {
+                        unregister_store_if_same(&key, &self.store);
+                    }
+                }
             }
+            if let Some((new_addr, _)) = &next_salamander {
+                shoes::tunnix::set_salamander(*new_addr, None);
+            }
+            if let Some((old_addr, old_pw)) = &prev_salamander {
+                shoes::tunnix::set_salamander(*old_addr, Some(old_pw.clone()));
+            }
+            self.salamander = prev_salamander;
+            cert_backup.restore();
             return Err(e);
         }
+
         for old in self.extra_keys.iter().filter(|k| !extra.contains(k)) {
-            unregister_store(old);
+            unregister_store_if_same(old, &self.store);
         }
         self.extra_keys = extra;
         info!(
@@ -396,7 +457,7 @@ impl NodeController {
             Err(e) => warn!("[{}] get config: {e:#}", self.tag),
         }
         match self.client.get_users().await {
-            Ok(Some(users)) => {
+            Ok(UserSyncResult::Updated(users)) => {
                 let s = self.store.sync(&users);
                 if s.added + s.removed + s.modified > 0 {
                     info!(
@@ -409,7 +470,7 @@ impl NodeController {
                     );
                 }
             }
-            Ok(None) => debug!("[{}] user list unchanged", self.tag),
+            Ok(UserSyncResult::Unchanged) => debug!("[{}] user list unchanged", self.tag),
             Err(e) => warn!("[{}] get users: {e:#}", self.tag),
         }
         if self.client.supports_device_limit() {
@@ -456,14 +517,310 @@ impl NodeController {
     }
 }
 
+struct FileBackup(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl FileBackup {
+    fn capture(paths: &[PathBuf]) -> Self {
+        Self(
+            paths
+                .iter()
+                .map(|p| (p.clone(), std::fs::read(p).ok()))
+                .collect(),
+        )
+    }
+
+    fn restore(self) {
+        for (path, data) in self.0 {
+            match data {
+                Some(bytes) => {
+                    let _ = std::fs::write(&path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
 fn host_tag(api_host: &str) -> String {
-    let host = api_host
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split(['/', ':'])
+    let trimmed = api_host.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let no_scheme = if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = no_scheme
+        .split(['/', '?', '#'])
         .next()
+        .filter(|s| !s.is_empty())
         .unwrap_or("panel");
-    host.chars()
+    authority
+        .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+fn node_tag(cfg: &NodeConfig) -> String {
+    let effective_type = cfg.effective_node_type();
+    let sanitized_type: String = effective_type
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let canonical = format!(
+        "{}\0{}\0{}\0{}",
+        cfg.api_host.trim().trim_end_matches('/'),
+        cfg.panel_type,
+        effective_type.to_ascii_lowercase(),
+        cfg.node_id
+    );
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, canonical.as_bytes());
+    let hash8: String = digest.as_ref()[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        "node-{}-{}-{}-{}",
+        host_tag(&cfg.api_host),
+        sanitized_type,
+        cfg.node_id,
+        hash8
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PanelType;
+    use serde_json::json;
+    use shoes::tunnix::lookup_store;
+
+    fn cfg(api_host: &str, panel_type: PanelType, node_type: Option<&str>, node_id: i64) -> NodeConfig {
+        NodeConfig {
+            panel_type,
+            api_host: api_host.into(),
+            node_id,
+            api_key: "secret".into(),
+            node_type: node_type.map(str::to_string),
+            timeout: 5,
+            speed_limit: 0,
+        }
+    }
+
+    #[test]
+    fn host_tag_and_node_tag_isolation() {
+        assert_eq!(host_tag("https://panel.example:8443/v2"), "panel_example_8443");
+        assert_eq!(host_tag("https://panel.example:9443/v2"), "panel_example_9443");
+        assert_ne!(
+            node_tag(&cfg("https://panel.example:8443", PanelType::Xiaoboard, None, 1)),
+            node_tag(&cfg("https://panel.example:9443", PanelType::Xiaoboard, None, 1))
+        );
+        assert_ne!(
+            node_tag(&cfg("https://panel.example", PanelType::V2board, Some("vmess"), 1)),
+            node_tag(&cfg("https://panel.example", PanelType::V2board, Some("trojan"), 1))
+        );
+        assert_ne!(
+            node_tag(&cfg("http://[::1]:8443", PanelType::Xiaoboard, None, 1)),
+            node_tag(&cfg("http://[::1]:9443", PanelType::Xiaoboard, None, 1))
+        );
+        assert_ne!(
+            node_tag(&cfg("https://panel.example/a", PanelType::Xiaoboard, None, 1)),
+            node_tag(&cfg("https://panel.example/b", PanelType::Xiaoboard, None, 1))
+        );
+    }
+
+    #[test]
+    fn acme_job_forwards_all_san_domains() {
+        let info = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 443,
+                "tls": 1,
+                "tls_settings": {
+                    "server_names": ["example.com", "*.example.com"],
+                    "cert_mode": "dns",
+                    "provider": "alidns"
+                }
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        let (domains, challenge) = NodeController::acme_job(&info).unwrap();
+        assert_eq!(domains, vec!["example.com", "*.example.com"]);
+        assert!(matches!(challenge, crate::acme::Challenge::Dns { provider, .. } if provider == "alidns"));
+    }
+
+    #[tokio::test]
+    async fn apply_rollback_restores_salamander_registry_and_core_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let acme = crate::acme::AcmeManager::new(dir.path(), None).unwrap();
+        let mut ctl = NodeController::new(
+            cfg("http://127.0.0.1:9999", PanelType::Xiaoboard, None, 77),
+            core.clone(),
+            dir.path(),
+            acme,
+            GeoPaths::default(),
+        )
+        .unwrap();
+
+        // Step 1: apply a valid Hysteria2 node with Salamander pw1 on a unique port.
+        let ok_info = NodeInfo::parse(
+            &json!({
+                "protocol": "hysteria2",
+                "listen_ip": "127.0.0.1",
+                "server_port": 49101,
+                "obfs": "salamander",
+                "obfs_password": "pw1",
+                "tls_settings": {"server_name": "hy.example", "cert_mode": "self"}
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        ctl.apply(ok_info.clone()).await.unwrap();
+        let addr1: std::net::SocketAddr = "127.0.0.1:49101".parse().unwrap();
+        assert_eq!(ctl.salamander, Some((addr1, "pw1".to_string())));
+        let core_before = std::fs::read_to_string(core.path()).unwrap();
+
+        // Register a foreign store under key "K_FOREIGN" to ensure rollback never deletes foreign keys.
+        let foreign_key = "K_FOREIGN_ROLLBACK_TEST";
+        let foreign_store = UserStore::new("foreign");
+        register_store(foreign_key, foreign_store.clone());
+
+        // Step 2: apply an SS-2022 config that changes salamander and registers keys,
+        // but fails core validation (invalid server_key base64 length causes shoes check_config failure).
+        let bad_info = NodeInfo::parse(
+            &json!({
+                "protocol": "shadowsocks",
+                "listen_ip": "127.0.0.1",
+                "server_port": 49102,
+                "cipher": "2022-blake3-aes-128-gcm",
+                "server_key": "not-valid-base64-key"
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        assert!(ctl.apply(bad_info).await.is_err());
+
+        // Verify full rollback of salamander, extra key, foreign store, core config, and info.
+        assert_eq!(ctl.salamander, Some((addr1, "pw1".to_string())));
+        assert!(lookup_store("not-valid-base64-key").is_none());
+        assert!(Arc::ptr_eq(&lookup_store(foreign_key).unwrap(), &foreign_store));
+        assert_eq!(std::fs::read_to_string(core.path()).unwrap(), core_before);
+        assert_eq!(ctl.info.as_ref().unwrap().port, 49101);
+
+        // Clean up global state.
+        shoes::tunnix::set_salamander(addr1, None);
+        unregister_store_if_same(&ctl.placeholder, &ctl.store);
+        unregister_store_if_same(foreign_key, &foreign_store);
+    }
+
+    #[tokio::test]
+    async fn zero_user_bootstrap_and_304_vs_empty_200_kick() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let user_step = Arc::new(AtomicUsize::new(0));
+        let user_step_c = user_step.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let user_step = user_step_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    let (status, ct, body): (u16, &str, Vec<u8>) =
+                        if path.starts_with("/api/v2/server/config") {
+                            (
+                                200,
+                                "application/json",
+                                serde_json::to_vec(&json!({
+                                    "protocol": "vless",
+                                    "listen_ip": "127.0.0.1",
+                                    "server_port": 49103,
+                                    "network": "tcp",
+                                    "tls": 0
+                                }))
+                                .unwrap(),
+                            )
+                        } else if path.starts_with("/api/v1/server/UniProxy/user") {
+                            match user_step.fetch_add(1, Ordering::SeqCst) {
+                                0 => (200, "application/json", br#"{"users":[]}"#.to_vec()),
+                                1 => (
+                                    200,
+                                    "application/x-msgpack",
+                                    rmp_serde::to_vec(&json!({
+                                        "users": [{"id": 1, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}]
+                                    }))
+                                    .unwrap(),
+                                ),
+                                2 => (304, "application/json", vec![]),
+                                _ => (200, "application/json", br#"{"users":[]}"#.to_vec()),
+                            }
+                        } else if path.starts_with("/api/v1/server/UniProxy/alivelist") {
+                            (200, "application/json", br#"{"alive":{}}"#.to_vec())
+                        } else {
+                            (404, "application/json", vec![])
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let acme = crate::acme::AcmeManager::new(dir.path(), None).unwrap();
+        let mut ctl = NodeController::new(
+            cfg(&format!("http://{addr}"), PanelType::Xiaoboard, None, 10),
+            core,
+            dir.path(),
+            acme,
+            GeoPaths::default(),
+        )
+        .unwrap();
+
+        // 0-user startup succeeds cleanly.
+        ctl.bootstrap().await.unwrap();
+        assert_eq!(ctl.store.len(), 0);
+
+        // Step 1: pull adds 1 user via msgpack.
+        ctl.pull().await;
+        assert_eq!(ctl.store.len(), 1);
+        let u = ctl
+            .store
+            .find_by_password("b831381d-6324-4d53-ad4f-8cda48b30811")
+            .unwrap();
+
+        // Step 2: HTTP 304 keeps the user active.
+        ctl.pull().await;
+        assert_eq!(ctl.store.len(), 1);
+        assert!(!u.is_revoked());
+
+        // Step 3: HTTP 200 {"users":[]} kicks/revokes all users.
+        ctl.pull().await;
+        assert_eq!(ctl.store.len(), 0);
+        assert!(u.is_revoked());
+
+        unregister_store_if_same(&ctl.placeholder, &ctl.store);
+        server.abort();
+    }
 }
