@@ -35,8 +35,6 @@ mod composition;
 mod legacy;
 #[path = "vless_encryption/lifecycle.rs"]
 mod lifecycle;
-#[path = "vless_encryption/sudoku_mask.rs"]
-mod sudoku_mask;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {

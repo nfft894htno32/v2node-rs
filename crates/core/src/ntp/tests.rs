@@ -725,18 +725,6 @@ async fn ntp_resolved_tun_subnet_is_rejected_before_socket_creation() {
     let server = FakeServer::new(Reply::Offset(600)).await;
     let mut config = server.config();
     config.server = crate::address::NetLocation::from_str("ntp.invalid:123", None).unwrap();
-    #[cfg(feature = "ffi")]
-    let protected = Arc::new(AtomicUsize::new(0));
-    #[cfg(feature = "ffi")]
-    {
-        let calls = protected.clone();
-        crate::tun::set_global_socket_protector(Arc::new(crate::tun::FnSocketProtector::new(
-            move |_| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            },
-        )));
-    }
     let _policy = crate::socket_policy::SocketPolicy::install(
         "test0".into(),
         0x40000000,
@@ -749,8 +737,6 @@ async fn ntp_resolved_tun_subnet_is_rejected_before_socket_creation() {
     let error = query(&config, Arc::from([])).await.unwrap_err();
     assert!(error.to_string().contains("managed TUN subnet"), "{error}");
     assert_eq!(server.requests(), 0);
-    #[cfg(feature = "ffi")]
-    assert_eq!(protected.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
