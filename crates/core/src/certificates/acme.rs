@@ -608,7 +608,7 @@ async fn account(
 }
 
 fn renewal_time(source: &Source) -> i64 {
-    source.material.read().as_ref().map_or(0, |material| {
+    source.material.load().as_deref().map_or(0, |material| {
         material.not_after - ((material.not_after - material.not_before) / 3).max(60)
     })
 }
@@ -792,8 +792,8 @@ impl Scheduler {
             && let Ok(material) = Material::parse(cert, key, &config.domains)
             && source
                 .material
-                .read()
-                .as_ref()
+                .load()
+                .as_deref()
                 .is_none_or(|current| current.digest != material.digest)
         {
             if let Err(error) = persist(config, &state) {

@@ -8,9 +8,11 @@ use tokio::io::AsyncWriteExt;
 
 use crate::address::Address;
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
+};
 use crate::config::ShadowsocksConfig;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session_live};
 use crate::resolver::Resolver;
 use crate::shadowsocks::{
     DefaultKey, ShadowsocksCipher, ShadowsocksKey, ShadowsocksStream, ShadowsocksStreamType,
@@ -33,8 +35,10 @@ pub struct TrojanTcpHandler {
     shadowsocks_data: Option<ShadowsocksData>,
     /// Proxy selector for server handler use. None when used as client handler.
     proxy_selector: Option<Arc<ClientProxySelector>>,
+    live_selector: Option<LiveSelector>,
     /// DNS resolver for h2mux sessions. None when used as client handler.
     resolver: Option<Arc<dyn Resolver>>,
+    live_resolver: Option<LiveResolver>,
 }
 
 impl TrojanTcpHandler {
@@ -86,7 +90,41 @@ impl TrojanTcpHandler {
             password_hash,
             shadowsocks_data,
             proxy_selector,
+            live_selector: None,
             resolver,
+            live_resolver: None,
+        }
+    }
+
+    pub(crate) fn with_live(
+        mut self,
+        live_selector: Option<LiveSelector>,
+        live_resolver: Option<LiveResolver>,
+    ) -> Self {
+        self.live_selector = live_selector;
+        self.live_resolver = live_resolver;
+        self
+    }
+
+    fn selector_source(&self) -> SelectorSource {
+        match &self.live_selector {
+            Some(live) => SelectorSource::Live(live.clone()),
+            None => SelectorSource::Static(
+                self.proxy_selector
+                    .clone()
+                    .expect("proxy_selector required for server handler"),
+            ),
+        }
+    }
+
+    fn resolver_source(&self) -> ResolverSource {
+        match &self.live_resolver {
+            Some(live) => ResolverSource::Live(live.clone()),
+            None => ResolverSource::Static(
+                self.resolver
+                    .clone()
+                    .expect("resolver required for h2mux"),
+            ),
         }
     }
 }
@@ -157,10 +195,7 @@ impl TcpServerHandler for TrojanTcpHandler {
             return Ok(TcpServerSetupResult::MultiDirectionalUdp {
                 need_initial_flush: false,
                 stream: Box::new(udp_stream),
-                proxy_selector: self
-                    .proxy_selector
-                    .clone()
-                    .expect("proxy_selector required for server handler"),
+                proxy_selector: self.selector_source(),
             });
         }
 
@@ -185,16 +220,13 @@ impl TcpServerHandler for TrojanTcpHandler {
             && host == MUX_DESTINATION_HOST
             && remote_location.port() == MUX_DESTINATION_PORT
         {
-            let proxy_selector = self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler");
-            let resolver = self.resolver.clone().expect("resolver required for h2mux");
+            let proxy_selector = self.selector_source();
+            let resolver = self.resolver_source();
 
             let initial_data = stream_reader.unparsed_data_owned();
 
             return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                if let Err(e) = handle_h2mux_session(
+                if let Err(e) = handle_h2mux_session_live(
                     server_stream,
                     initial_data,
                     false,

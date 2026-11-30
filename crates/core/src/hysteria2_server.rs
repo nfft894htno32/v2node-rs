@@ -25,7 +25,9 @@ const CLOSE_ERR_CODE_OK: u32 = 0x100; // HTTP3 ErrCodeNoError
 
 use crate::address::{Address, NetLocation};
 use crate::async_stream::{AsyncPing, AsyncStream};
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
+};
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
@@ -452,6 +454,25 @@ async fn process_connection(
     udp_enabled: bool,
     bandwidth: Hysteria2Bandwidth,
 ) -> std::io::Result<()> {
+    process_connection_live(
+        SelectorSource::Static(client_proxy_selector),
+        ResolverSource::Static(resolver),
+        password,
+        conn,
+        udp_enabled,
+        bandwidth,
+    )
+    .await
+}
+
+async fn process_connection_live(
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
+    password: Arc<str>,
+    conn: quinn::Connecting,
+    udp_enabled: bool,
+    bandwidth: Hysteria2Bandwidth,
+) -> std::io::Result<()> {
     let connection = conn.await?;
     // tunnix: per-connection meter, bound to the user at auth.
     let meter = crate::tunnix::ConnMeter::new(Some(connection.remote_address()));
@@ -509,7 +530,7 @@ async fn process_connection(
     // This reduces task count and avoids spawning separate tasks for the main loops.
     let udp_loop = async {
         if udp_enabled {
-            run_udp_local_to_remote_loop(
+            run_udp_local_to_remote_loop_live(
                 udp_connection,
                 udp_client_proxy_selector,
                 udp_resolver,
@@ -542,7 +563,7 @@ async fn process_connection(
     };
 
     let tcp_connection = connection.clone();
-    let tcp_loop = run_tcp_loop(tcp_connection, client_proxy_selector, resolver, limiter);
+    let tcp_loop = run_tcp_loop_live(tcp_connection, client_proxy_selector, resolver, limiter);
     let revoke_loop = async {
         crate::tunnix::meter::watch_quic_revocation(connection.clone(), meter.clone()).await;
         Ok::<(), std::io::Error>(())
@@ -888,10 +909,28 @@ fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
     })
 }
 
+#[cfg(test)]
 async fn run_udp_local_to_remote_loop(
     connection: quinn::Connection,
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    cancel_token: CancellationToken,
+    limiter: Arc<Hysteria2Limiter>,
+) -> std::io::Result<()> {
+    run_udp_local_to_remote_loop_live(
+        connection,
+        SelectorSource::Static(client_proxy_selector),
+        ResolverSource::Static(resolver),
+        cancel_token,
+        limiter,
+    )
+    .await
+}
+
+async fn run_udp_local_to_remote_loop_live(
+    connection: quinn::Connection,
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
     cancel_token: CancellationToken,
     limiter: Arc<Hysteria2Limiter>,
 ) -> std::io::Result<()> {
@@ -959,7 +998,7 @@ async fn run_udp_local_to_remote_loop(
         let mut session_entry = sessions.entry(session_id);
         let session = match session_entry {
             Entry::Vacant(entry) => {
-                let Ok(client_socket) = UdpRelay::new_with_meter(
+                let Ok(client_socket) = UdpRelay::new_with_sources(
                     client_proxy_selector.clone(),
                     resolver.clone(),
                     Some(connection.remote_address()),
@@ -990,10 +1029,10 @@ async fn run_udp_local_to_remote_loop(
     }
 }
 
-async fn run_tcp_loop(
+async fn run_tcp_loop_live(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
     limiter: Arc<Hysteria2Limiter>,
 ) -> std::io::Result<()> {
     let mut tasks = JoinSet::new();
@@ -1026,8 +1065,8 @@ async fn run_tcp_loop(
         let Some(permit) = crate::resources::try_stream() else {
             continue;
         };
-        let client_proxy_selector = client_proxy_selector.clone();
-        let resolver = resolver.clone();
+        let client_proxy_selector = client_proxy_selector.load_full();
+        let resolver = resolver.load_full();
         let peer = connection.remote_address();
         let meter = crate::tunnix::meter::quic_meter(connection.stable_id());
         let limiter = limiter.clone();
@@ -1363,18 +1402,17 @@ async fn read_varint(
     Ok(value)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn start_hysteria2_server(
-    bind_address: SocketAddr,
+#[derive(Clone)]
+pub(crate) struct Hysteria2LiveConfig {
+    pub password: Arc<str>,
+    pub udp_enabled: bool,
+    pub bandwidth: Hysteria2Bandwidth,
+}
+
+pub(crate) fn build_hysteria2_server_config(
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
-    hysteria2_password: Arc<str>,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
-    num_endpoints: usize,
-    udp_enabled: bool,
     bandwidth: Hysteria2Bandwidth,
-) -> std::io::Result<Vec<JoinHandle<()>>> {
-    let mut join_handles = vec![];
+) -> (quinn::ServerConfig, usize) {
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
     let memory_bytes = crate::resources::configure_quic(&mut server_config, 4096, 1024);
@@ -1396,6 +1434,76 @@ pub async fn start_hysteria2_server(
     if !bandwidth.ignore_client_bandwidth && (bandwidth.up_mbps > 0 || bandwidth.down_mbps > 0) {
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
+    (server_config, memory_bytes)
+}
+
+pub(crate) fn spawn_hysteria2_endpoint_loop(
+    endpoint: Arc<crate::listener_tasks::QuicListener>,
+    selector: LiveSelector,
+    resolver: LiveResolver,
+    live: Arc<arc_swap::ArcSwap<Hysteria2LiveConfig>>,
+    admission: Option<tokio_util::sync::CancellationToken>,
+) -> JoinHandle<()> {
+    crate::network_tasks::spawn(async move {
+        if let Some(admission) = admission {
+            admission.cancelled().await;
+        }
+        let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+        loop {
+            let conn = tokio::select! {
+                conn = endpoint.accept() => conn,
+                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            };
+            let Some(conn) = conn else { break };
+            let Some(permit) =
+                crate::resources::try_connection(Some(conn.remote_address().ip()))
+            else {
+                conn.refuse();
+                continue;
+            };
+            let conn = match conn.accept() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    debug!("QUIC accept failed: {e}");
+                    continue;
+                }
+            };
+            let cfg = live.load_full();
+            let cloned_selector = SelectorSource::Live(selector.clone());
+            let cloned_resolver = ResolverSource::Live(resolver.clone());
+            tasks.spawn(async move {
+                let _permit = permit;
+                if let Err(e) = process_connection_live(
+                    cloned_selector,
+                    cloned_resolver,
+                    cfg.password.clone(),
+                    conn,
+                    cfg.udp_enabled,
+                    cfg.bandwidth,
+                )
+                .await
+                {
+                    error!("Connection ended with error: {e}");
+                }
+            });
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_hysteria2_server(
+    bind_address: SocketAddr,
+    quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
+    hysteria2_password: Arc<str>,
+    client_proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    num_endpoints: usize,
+    udp_enabled: bool,
+    bandwidth: Hysteria2Bandwidth,
+) -> std::io::Result<Vec<JoinHandle<()>>> {
+    let mut join_handles = vec![];
+    let (server_config, memory_bytes) =
+        build_hysteria2_server_config(quic_server_config, bandwidth);
 
     for endpoint in crate::listener_tasks::QuicListener::bind_all(
         bind_address,

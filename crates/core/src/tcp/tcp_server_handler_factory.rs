@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::anytls::{AnyTlsServerHandler, PaddingFactory};
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{ClientProxySelector, LiveResolver, LiveSelector};
 use crate::config::{ResolvedClientConfig, ResolvedClientHop};
 use crate::config::{
     ResolvedRealityServerConfig, ResolvedRuleConfig, ResolvedServerProxyConfig,
@@ -41,10 +41,65 @@ use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 pub(crate) struct HandlerServices {
     xhttp: std::collections::HashMap<Vec<String>, crate::xhttp::XhttpServer>,
     vless: std::collections::HashMap<Vec<String>, Arc<crate::vless::encryption::ServerEncryption>>,
+    selectors: std::collections::HashMap<Vec<String>, LiveSelector>,
+    live_resolver: Option<LiveResolver>,
+}
+
+impl HandlerServices {
+    pub(crate) fn new_live(resolver: Arc<dyn Resolver>) -> Self {
+        Self {
+            xhttp: std::collections::HashMap::new(),
+            vless: std::collections::HashMap::new(),
+            selectors: std::collections::HashMap::new(),
+            live_resolver: Some(LiveResolver::new(resolver)),
+        }
+    }
+
+    pub(crate) fn live_resolver(&self) -> Option<LiveResolver> {
+        self.live_resolver.clone()
+    }
+}
+
+pub(crate) struct StagedHandlerBuild {
+    pub(crate) handler: Arc<dyn TcpServerHandler>,
+    selector_updates: Vec<(LiveSelector, Arc<ClientProxySelector>)>,
+    xhttp_updates: Vec<(
+        crate::xhttp::XhttpServer,
+        crate::config::xhttp::ResolvedXhttpServerConfig,
+        Arc<dyn TcpServerHandler>,
+        Arc<dyn Resolver>,
+    )>,
+    next_services: HandlerServices,
+    next_resolver: Arc<dyn Resolver>,
+}
+
+impl StagedHandlerBuild {
+    pub(crate) fn commit(self, services: &mut HandlerServices) -> Arc<dyn TcpServerHandler> {
+        for (live, selector) in self.selector_updates {
+            live.store(selector);
+        }
+        for (xhttp, config, inner, resolver) in self.xhttp_updates {
+            let updated = xhttp.try_update(config, inner, resolver);
+            debug_assert!(updated.is_ok());
+        }
+        if let Some(live_resolver) = &self.next_services.live_resolver {
+            live_resolver.store(self.next_resolver);
+        }
+        *services = self.next_services;
+        self.handler
+    }
 }
 
 struct ServiceScope<'a> {
+    previous: Option<&'a HandlerServices>,
     services: &'a mut HandlerServices,
+    selector_updates: &'a mut Vec<(LiveSelector, Arc<ClientProxySelector>)>,
+    xhttp_updates: &'a mut Vec<(
+        crate::xhttp::XhttpServer,
+        crate::config::xhttp::ResolvedXhttpServerConfig,
+        Arc<dyn TcpServerHandler>,
+        Arc<dyn Resolver>,
+    )>,
     path: Vec<String>,
 }
 
@@ -53,9 +108,36 @@ impl ServiceScope<'_> {
         let mut path = self.path.clone();
         path.push(key);
         ServiceScope {
+            previous: self.previous,
             services: self.services,
+            selector_updates: self.selector_updates,
+            xhttp_updates: self.xhttp_updates,
             path,
         }
+    }
+
+    fn live_resolver(&self) -> Option<LiveResolver> {
+        self.services.live_resolver.clone()
+    }
+
+    fn live_selector(&mut self, selector: &Arc<ClientProxySelector>) -> Option<LiveSelector> {
+        if self.services.live_resolver.is_none() {
+            return None;
+        }
+        if let Some(existing) = self.services.selectors.get(&self.path) {
+            return Some(existing.clone());
+        }
+        let live = if let Some(prev) = self
+            .previous
+            .and_then(|previous| previous.selectors.get(&self.path))
+        {
+            self.selector_updates.push((prev.clone(), selector.clone()));
+            prev.clone()
+        } else {
+            LiveSelector::new(selector.clone())
+        };
+        self.services.selectors.insert(self.path.clone(), live.clone());
+        Some(live)
     }
 }
 
@@ -114,16 +196,59 @@ pub(crate) fn create_tcp_server_handler_shared(
     bind_ip: Option<IpAddr>,
     services: &mut HandlerServices,
 ) -> std::io::Result<Box<dyn TcpServerHandler>> {
+    let mut selector_updates = Vec::new();
+    let mut xhttp_updates = Vec::new();
     create_handler(
         config,
         selector,
         resolver,
         bind_ip,
         &mut ServiceScope {
+            previous: None,
             services,
+            selector_updates: &mut selector_updates,
+            xhttp_updates: &mut xhttp_updates,
             path: Vec::new(),
         },
     )
+}
+
+pub(crate) fn stage_tcp_server_handler_update(
+    config: ResolvedServerProxyConfig,
+    selector: &Arc<ClientProxySelector>,
+    resolver: &Arc<dyn Resolver>,
+    bind_ip: Option<IpAddr>,
+    previous: &HandlerServices,
+) -> std::io::Result<StagedHandlerBuild> {
+    let mut next_services = HandlerServices {
+        xhttp: std::collections::HashMap::new(),
+        vless: std::collections::HashMap::new(),
+        selectors: std::collections::HashMap::new(),
+        live_resolver: previous.live_resolver.clone(),
+    };
+    let mut selector_updates = Vec::new();
+    let mut xhttp_updates = Vec::new();
+    let handler: Arc<dyn TcpServerHandler> = create_handler(
+        config,
+        selector,
+        resolver,
+        bind_ip,
+        &mut ServiceScope {
+            previous: Some(previous),
+            services: &mut next_services,
+            selector_updates: &mut selector_updates,
+            xhttp_updates: &mut xhttp_updates,
+            path: Vec::new(),
+        },
+    )?
+    .into();
+    Ok(StagedHandlerBuild {
+        handler,
+        selector_updates,
+        xhttp_updates,
+        next_services,
+        next_resolver: resolver.clone(),
+    })
 }
 
 fn create_handler(
@@ -135,13 +260,49 @@ fn create_handler(
 ) -> std::io::Result<Box<dyn TcpServerHandler>> {
     Ok(match server_proxy_config {
         ResolvedServerProxyConfig::Xhttp(config) => {
-            let service = match scope.services.xhttp.entry(scope.path.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    crate::xhttp::XhttpServer::new(config, client_proxy_selector, resolver, None)?,
-                ),
-            };
-            Box::new(service.clone())
+            if let Some(existing) = scope.services.xhttp.get(&scope.path) {
+                Box::new(existing.clone())
+            } else if let Some(prev) = scope
+                .previous
+                .and_then(|previous| previous.xhttp.get(&scope.path))
+                && crate::xhttp::wire::Path::new(&config.path)
+                    .is_ok_and(|path| path == *prev.path())
+            {
+                config.validate()?;
+                let inner: Arc<dyn TcpServerHandler> = create_handler(
+                    *config.protocol.clone(),
+                    client_proxy_selector,
+                    resolver,
+                    bind_ip,
+                    &mut scope.child("xhttp".into()),
+                )?
+                .into();
+                scope
+                    .xhttp_updates
+                    .push((prev.clone(), config, inner, resolver.clone()));
+                scope
+                    .services
+                    .xhttp
+                    .insert(scope.path.clone(), prev.clone());
+                Box::new(prev.clone())
+            } else {
+                config.validate()?;
+                let inner: Arc<dyn TcpServerHandler> = create_handler(
+                    *config.protocol.clone(),
+                    client_proxy_selector,
+                    resolver,
+                    bind_ip,
+                    &mut scope.child("xhttp".into()),
+                )?
+                .into();
+                let service =
+                    crate::xhttp::XhttpServer::from_inner(config, inner, resolver.clone())?;
+                scope
+                    .services
+                    .xhttp
+                    .insert(scope.path.clone(), service.clone());
+                Box::new(service)
+            }
         }
         ResolvedServerProxyConfig::Http { username, password } => {
             Box::new(HttpTcpServerHandler::new(
@@ -157,13 +318,18 @@ fn create_handler(
         } => {
             // Use 0.0.0.0 as default if bind_ip not provided
             let ip = bind_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-            Box::new(SocksTcpServerHandler::new(
-                create_auth_credentials(username, password),
-                udp_enabled,
-                ip,
-                client_proxy_selector.clone(),
-                resolver.clone(),
-            ))
+            let live_selector = scope.live_selector(client_proxy_selector);
+            let live_resolver = scope.live_resolver();
+            Box::new(
+                SocksTcpServerHandler::new(
+                    create_auth_credentials(username, password),
+                    udp_enabled,
+                    ip,
+                    client_proxy_selector.clone(),
+                    resolver.clone(),
+                )
+                .with_live(live_selector, live_resolver),
+            )
         }
         ResolvedServerProxyConfig::Mixed {
             username,
@@ -183,26 +349,29 @@ fn create_handler(
         ResolvedServerProxyConfig::Shadowsocks {
             config,
             udp_enabled,
-        } => match config {
-            ShadowsocksConfig::Legacy { cipher, password } => {
-                Box::new(ShadowsocksTcpHandler::new_server(
+        } => {
+            let live_selector = scope.live_selector(client_proxy_selector);
+            let live_resolver = scope.live_resolver();
+            let handler = match config {
+                ShadowsocksConfig::Legacy { cipher, password } => ShadowsocksTcpHandler::new_server(
                     cipher,
                     &password,
                     udp_enabled,
                     client_proxy_selector.clone(),
                     resolver.clone(),
-                ))
-            }
-            ShadowsocksConfig::Aead2022 {
-                cipher, key_bytes, ..
-            } => Box::new(ShadowsocksTcpHandler::new_aead2022_server(
-                cipher,
-                &key_bytes,
-                udp_enabled,
-                client_proxy_selector.clone(),
-                resolver.clone(),
-            )),
-        },
+                ),
+                ShadowsocksConfig::Aead2022 {
+                    cipher, key_bytes, ..
+                } => ShadowsocksTcpHandler::new_aead2022_server(
+                    cipher,
+                    &key_bytes,
+                    udp_enabled,
+                    client_proxy_selector.clone(),
+                    resolver.clone(),
+                ),
+            };
+            Box::new(handler.with_live(live_selector, live_resolver))
+        }
         ResolvedServerProxyConfig::Vless {
             user_id,
             udp_enabled,
@@ -232,25 +401,37 @@ fn create_handler(
                 };
                 Some(service.clone())
             };
-            Box::new(VlessTcpServerHandler::new(
-                &user_id,
-                udp_enabled,
-                client_proxy_selector.clone(),
-                resolver.clone(),
-                fallback,
-                encryption,
-                vision,
-            )?)
+            let live_selector = scope.live_selector(client_proxy_selector);
+            let live_resolver = scope.live_resolver();
+            Box::new(
+                VlessTcpServerHandler::new(
+                    &user_id,
+                    udp_enabled,
+                    client_proxy_selector.clone(),
+                    resolver.clone(),
+                    fallback,
+                    encryption,
+                    vision,
+                )?
+                .with_live(live_selector, live_resolver),
+            )
         }
         ResolvedServerProxyConfig::Trojan {
             password,
             shadowsocks,
-        } => Box::new(TrojanTcpHandler::new_server(
-            &password,
-            &shadowsocks,
-            client_proxy_selector.clone(),
-            resolver.clone(),
-        )),
+        } => {
+            let live_selector = scope.live_selector(client_proxy_selector);
+            let live_resolver = scope.live_resolver();
+            Box::new(
+                TrojanTcpHandler::new_server(
+                    &password,
+                    &shadowsocks,
+                    client_proxy_selector.clone(),
+                    resolver.clone(),
+                )
+                .with_live(live_selector, live_resolver),
+            )
+        }
         ResolvedServerProxyConfig::Tls {
             tls_targets,
             default_tls_target,
@@ -327,13 +508,20 @@ fn create_handler(
             cipher,
             user_id,
             udp_enabled,
-        } => Box::new(VmessTcpServerHandler::new(
-            &cipher,
-            &user_id,
-            udp_enabled,
-            client_proxy_selector.clone(),
-            resolver.clone(),
-        )?),
+        } => {
+            let live_selector = scope.live_selector(client_proxy_selector);
+            let live_resolver = scope.live_resolver();
+            Box::new(
+                VmessTcpServerHandler::new(
+                    &cipher,
+                    &user_id,
+                    udp_enabled,
+                    client_proxy_selector.clone(),
+                    resolver.clone(),
+                )?
+                .with_live(live_selector, live_resolver),
+            )
+        }
         ResolvedServerProxyConfig::Websocket { targets } => {
             let server_targets: Vec<WebsocketServerTarget> = targets
                 .into_vec()
@@ -436,11 +624,25 @@ fn create_handler(
 
             // AnyTLS handles its logical streams internally, so it needs the proxy
             // provider directly (it won't inherit from outer handler through TcpForward)
-            Box::new(AnyTlsServerHandler::new(
+            let selector_source = scope
+                .live_selector(client_proxy_selector)
+                .map(crate::client_proxy_selector::SelectorSource::Live)
+                .unwrap_or_else(|| {
+                    crate::client_proxy_selector::SelectorSource::Static(Arc::clone(
+                        client_proxy_selector,
+                    ))
+                });
+            let resolver_source = scope
+                .live_resolver()
+                .map(crate::client_proxy_selector::ResolverSource::Live)
+                .unwrap_or_else(|| {
+                    crate::client_proxy_selector::ResolverSource::Static(resolver.clone())
+                });
+            Box::new(AnyTlsServerHandler::new_with_sources(
                 users,
                 padding,
-                resolver.clone(),
-                Arc::clone(client_proxy_selector),
+                resolver_source,
+                selector_source,
                 udp_enabled,
                 fallback,
             ))
@@ -462,6 +664,7 @@ fn create_handler(
 
 fn create_vision_vless_config(
     protocol: &ResolvedServerProxyConfig,
+    live_selector: Option<LiveSelector>,
 ) -> std::io::Result<VisionVlessConfig> {
     crate::config::validate_resolved_server_vision(true, protocol)?;
     let ResolvedServerProxyConfig::Vless {
@@ -481,6 +684,7 @@ fn create_vision_vless_config(
         user_id: crate::tunnix::UuidAuth::from_config(user_id)?,
         udp_enabled: *udp_enabled,
         fallback: fallback.clone(),
+        live_selector,
     })
 }
 
@@ -589,7 +793,8 @@ fn create_tls_server_target(
             padding_enabled: padding,
         })
     } else if vision {
-        InnerProtocol::VisionVless(create_vision_vless_config(&protocol)?)
+        let live_selector = scope.live_selector(&effective_selector);
+        InnerProtocol::VisionVless(create_vision_vless_config(&protocol, live_selector)?)
     } else {
         let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
         InnerProtocol::Normal(handler)
@@ -733,7 +938,8 @@ fn create_reality_server_target(
             padding_enabled: padding,
         })
     } else if vision {
-        InnerProtocol::VisionVless(create_vision_vless_config(&protocol)?)
+        let live_selector = scope.live_selector(&effective_selector);
+        InnerProtocol::VisionVless(create_vision_vless_config(&protocol, live_selector)?)
     } else {
         let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
         InnerProtocol::Normal(handler)
@@ -940,13 +1146,18 @@ mod tests {
         assert_eq!(services.vless.len(), 1);
         assert!(Arc::ptr_eq(&session, &services.vless[&path]));
         assert_eq!(Arc::strong_count(&session), 4);
+        let mut selector_updates = Vec::new();
+        let mut xhttp_updates = Vec::new();
         let scoped = create_handler(
             config.clone(),
             &selector,
             &resolver,
             None,
             &mut ServiceScope {
+                previous: None,
                 services: &mut services,
+                selector_updates: &mut selector_updates,
+                xhttp_updates: &mut xhttp_updates,
                 path: vec!["other-target".into()],
             },
         )

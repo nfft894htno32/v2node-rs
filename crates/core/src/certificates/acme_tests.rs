@@ -870,23 +870,13 @@ async fn issuance_roundtrip(tls_alpn: bool) {
     drive(&resumed, &config, client.clone()).await.unwrap();
     assert_eq!(fixture.state.lock().accounts, 1);
     assert_eq!(fixture.state.lock().orders.len(), 1);
-    {
-        let mut material = source.material.write();
-        let material = material.as_mut().unwrap();
-        material.not_before = now() - 600;
-        material.not_after = now() + 30;
-    }
+    source.set_validity_for_test(Some(now() - 600), now() + 30);
     drive(&source, &config, client.clone()).await.unwrap();
     assert_ne!(source.current().unwrap().cert[0], first);
     assert_eq!(fixture.state.lock().orders.len(), 2);
     assert_eq!(fixture.state.lock().accounts, 1);
     let durable = source.current().unwrap().cert[0].clone();
-    {
-        let mut material = source.material.write();
-        let material = material.as_mut().unwrap();
-        material.not_before = now() - 600;
-        material.not_after = now() + 30;
-    }
+    source.set_validity_for_test(Some(now() - 600), now() + 30);
     fixture.state.lock().break_state = Some(config.state_dir.clone());
     assert!(drive(&source, &config, client.clone()).await.is_err());
     assert_eq!(
@@ -916,12 +906,7 @@ async fn issuance_roundtrip(tls_alpn: bool) {
         "recover a durable pair not yet published, even while the CA is unavailable"
     );
     assert_eq!(fixture.state.lock().orders.len(), 3);
-    {
-        let mut material = source.material.write();
-        let material = material.as_mut().unwrap();
-        material.not_before = now() - 600;
-        material.not_after = now() + 30;
-    }
+    source.set_validity_for_test(Some(now() - 600), now() + 30);
     let error = drive(&source, &config, client).await.unwrap_err();
     assert!(failure_message(&error).contains("HTTP 503"));
     assert!(!failure_message(&error).contains("terms_of_service"));

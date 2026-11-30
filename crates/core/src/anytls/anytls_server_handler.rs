@@ -15,7 +15,9 @@ use crate::address::NetLocation;
 use crate::anytls::anytls_padding::PaddingFactory;
 use crate::anytls::anytls_server_session::AnyTlsSession;
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{
+    ClientProxySelector, ResolverSource, SelectorSource,
+};
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::resolver::Resolver;
 use crate::stream_reader::StreamReader;
@@ -39,9 +41,9 @@ pub struct AnyTlsServerHandler {
     /// Padding factory for traffic obfuscation
     padding: Arc<PaddingFactory>,
     /// Resolver for destination addresses
-    resolver: Arc<dyn Resolver>,
+    resolver: ResolverSource,
     /// Proxy provider for routing decisions
-    proxy_provider: Arc<ClientProxySelector>,
+    proxy_provider: SelectorSource,
     /// UDP enabled for UoT support
     udp_enabled: bool,
     /// Fallback destination for failed authentication
@@ -72,6 +74,24 @@ impl AnyTlsServerHandler {
         udp_enabled: bool,
         fallback: Option<NetLocation>,
     ) -> Self {
+        Self::new_with_sources(
+            users,
+            padding,
+            ResolverSource::Static(resolver),
+            SelectorSource::Static(proxy_provider),
+            udp_enabled,
+            fallback,
+        )
+    }
+
+    pub fn new_with_sources(
+        users: Vec<(String, String)>,
+        padding: Arc<PaddingFactory>,
+        resolver: impl Into<ResolverSource>,
+        proxy_provider: impl Into<SelectorSource>,
+        udp_enabled: bool,
+        fallback: Option<NetLocation>,
+    ) -> Self {
         let store = match users.as_slice() {
             [(_, password)] => crate::tunnix::lookup_store(password),
             _ => None,
@@ -96,8 +116,8 @@ impl AnyTlsServerHandler {
             users: user_map,
             hash_prefixes,
             padding,
-            resolver,
-            proxy_provider,
+            resolver: resolver.into(),
+            proxy_provider: proxy_provider.into(),
             udp_enabled,
             fallback,
             store,
@@ -192,11 +212,11 @@ impl TcpServerHandler for AnyTlsServerHandler {
         let initial_data = reader.unparsed_data_owned();
 
         // Create session with all dependencies for internal stream handling
-        let session = AnyTlsSession::new_server_with_initial_data(
+        let session = AnyTlsSession::new_server_with_sources(
             server_stream,
             Arc::clone(&self.padding),
-            Arc::clone(&self.resolver),
-            Arc::clone(&self.proxy_provider),
+            self.resolver.clone(),
+            self.proxy_provider.clone(),
             self.udp_enabled,
             user_name,
             initial_data,
@@ -228,7 +248,8 @@ impl AnyTlsServerHandler {
         let unconsumed_data = reader.unparsed_data();
 
         // Resolve and connect to the fallback destination
-        let dest_addr = crate::resolver::resolve_single_address(&self.resolver, fallback).await?;
+        let resolver = self.resolver.load_full();
+        let dest_addr = crate::resolver::resolve_single_address(&resolver, fallback).await?;
 
         log::debug!("AnyTLS FALLBACK: Resolved {} to {}", fallback, dest_addr);
 

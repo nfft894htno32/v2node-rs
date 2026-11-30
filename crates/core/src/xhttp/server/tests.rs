@@ -43,15 +43,17 @@ fn service_with_limits(limits: XhttpLimits) -> Arc<State> {
     .unwrap();
     Arc::new(State {
         path: Path::new(&config.path).unwrap(),
-        inner: Arc::new(Echo),
-        resolver: Arc::new(crate::resolver::NativeResolver::new()),
+        inner: arc_swap::ArcSwap::from_pointee(HandlerBox(Arc::new(Echo))),
+        resolver: arc_swap::ArcSwap::from_pointee(SharedResolver(Arc::new(
+            crate::resolver::NativeResolver::new(),
+        ))),
         memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),
         admission: Arc::new(Budget::new(config.limits.max_sessions)),
         pending: Arc::new(Budget::new(config.limits.max_pending_sessions)),
         requests: Arc::new(Budget::new(config.limits.max_requests)),
         sessions: parking_lot::Mutex::new(HashMap::new()),
         tasks: Tasks::new(),
-        config,
+        config: arc_swap::ArcSwap::from_pointee(config),
     })
 }
 
@@ -195,7 +197,7 @@ async fn global_only_byte_cap_preserves_reordered_headroom() {
     });
     Arc::get_mut(&mut state)
         .unwrap()
-        .config
+        .config_mut()
         .sc_max_buffered_posts = 4;
     let session = state.session("a").unwrap();
     let (mut reader, _permit) = session.claim_download().unwrap();
@@ -246,9 +248,11 @@ async fn global_only_byte_cap_recovers_after_destination_stall() {
         max_buffered_bytes: Some(8 * 1024 * 1024),
         ..XhttpLimits::default()
     });
-    let config = &mut Arc::get_mut(&mut state).unwrap().config;
-    config.sc_max_each_post_bytes = crate::config::xhttp::XhttpRange::Number(1_000_000);
-    config.sc_max_buffered_posts = 30;
+    {
+        let mut config = state.config_mut();
+        config.sc_max_each_post_bytes = crate::config::xhttp::XhttpRange::Number(1_000_000);
+        config.sc_max_buffered_posts = 30;
+    }
     let session = state.session("a").unwrap();
     let (mut reader, _permit) = session.claim_download().unwrap();
     let mut posts = tokio::task::JoinSet::new();
@@ -354,7 +358,7 @@ impl TcpServerHandler for CloseDownload {
 #[tokio::test]
 async fn packet_download_eof_releases_the_session() {
     let mut state = service();
-    Arc::get_mut(&mut state).unwrap().inner = Arc::new(CloseDownload { keep_upload: true });
+    Arc::get_mut(&mut state).unwrap().set_inner(Arc::new(CloseDownload { keep_upload: true }));
     for id in ["a", "b", "c"] {
         assert_eq!(
             request(&state, "POST", &format!("{id}/0"), b"hello")
@@ -375,7 +379,7 @@ async fn packet_download_eof_releases_the_session() {
 #[tokio::test]
 async fn download_pipe_can_write_before_reading_a_full_packet() {
     let mut state = inactivity_service(16);
-    Arc::get_mut(&mut state).unwrap().inner = Arc::new(CloseDownload { keep_upload: true });
+    Arc::get_mut(&mut state).unwrap().set_inner(Arc::new(CloseDownload { keep_upload: true }));
     assert_eq!(
         request(&state, "POST", "a/0", b"0123456789abcdef")
             .await
@@ -418,10 +422,10 @@ impl TcpServerHandler for DrainUpload {
 async fn stream_upload_forwards_without_reserving_global_bytes_twice() {
     let mut state = inactivity_service(16384);
     let inner = Arc::get_mut(&mut state).unwrap();
-    inner.inner = Arc::new(DrainUpload);
+    inner.set_inner(Arc::new(DrainUpload));
     inner.memory = Arc::new(Budget::new(Some(16384)));
-    inner.config.limits.max_buffered_bytes = Some(16384);
-    inner.config.sc_stream_up_server_secs = crate::config::xhttp::XhttpRange::Number(-1);
+    inner.config_mut().limits.max_buffered_bytes = Some(16384);
+    inner.config_mut().sc_stream_up_server_secs = crate::config::xhttp::XhttpRange::Number(-1);
     let (mut writer, body) = pipe(state.new_memory());
     writer.write_all(&[42; 16384]).await.unwrap();
     writer.shutdown().await.unwrap();
@@ -454,9 +458,9 @@ async fn download_eof_allows_bounded_late_stream_upload_attachment() {
         for attach in [false, true] {
             let mut state = service();
             let inner = Arc::get_mut(&mut state).unwrap();
-            inner.inner = Arc::new(CloseDownload { keep_upload: true });
-            inner.config.mode = mode;
-            inner.config.sc_stream_up_server_secs = XhttpRange::Number(-1);
+            inner.set_inner(Arc::new(CloseDownload { keep_upload: true }));
+            inner.config_mut().mode = mode;
+            inner.config_mut().sc_stream_up_server_secs = XhttpRange::Number(-1);
             let session = state.session("a").unwrap();
             let response = request(&state, "GET", "a", b"").await;
             let data = response.into_body().collect().await.unwrap().to_bytes();
@@ -602,9 +606,9 @@ async fn ended_streaming_sessions_release_idle_request_bodies() {
         for suffix in ["", "idle"] {
             let mut state = service();
             let inner = Arc::get_mut(&mut state).unwrap();
-            inner.inner = Arc::new(CloseDownload { keep_upload: false });
-            inner.config.limits.max_requests_per_connection = 1;
-            inner.config.sc_stream_up_server_secs = crate::config::xhttp::XhttpRange::Number(-1);
+            inner.set_inner(Arc::new(CloseDownload { keep_upload: false }));
+            inner.config_mut().limits.max_requests_per_connection = 1;
+            inner.config_mut().sc_stream_up_server_secs = crate::config::xhttp::XhttpRange::Number(-1);
             let (carrier, _server, _endpoint) = streaming_carrier(state.clone(), version).await;
             let memory = Memory::new(Arc::new(Budget::new(Some(1024))), Some(1024));
             let (_writer, reader) = pipe(memory.clone());
@@ -679,11 +683,13 @@ async fn request(state: &Arc<State>, method: &str, suffix: &str, data: &[u8]) ->
 }
 
 fn inactivity_service(budget: usize) -> Arc<State> {
-    let mut state = service();
-    let config = &mut Arc::get_mut(&mut state).unwrap().config;
-    config.limits.packet_timeout_secs = 10;
-    config.limits.max_session_buffered_bytes = Some(budget);
-    config.sc_max_buffered_posts = 8;
+    let state = service();
+    {
+        let mut config = state.config_mut();
+        config.limits.packet_timeout_secs = 10;
+        config.limits.max_session_buffered_bytes = Some(budget);
+        config.sc_max_buffered_posts = 8;
+    }
     state
 }
 
@@ -860,7 +866,7 @@ async fn header_and_path_mismatches_return_plain_404s_on_every_version() {
                     ("/%FF/t/", vec!["secret"]),
                 ] {
                     let mut state = service();
-                    Arc::get_mut(&mut state).unwrap().config.matching_headers =
+                    Arc::get_mut(&mut state).unwrap().config_mut().matching_headers =
                         [("x-token".into(), "secret".into())].into();
                     // The unfinished rejected upload still occupies a QUIC stream
                     // until the client observes STOP_SENDING on its idle probe.
@@ -938,7 +944,7 @@ async fn header_and_path_mismatches_return_plain_404s_on_every_version() {
 #[tokio::test]
 async fn header_rejection_precedes_body_polling_and_session_admission() {
     let mut state = service();
-    Arc::get_mut(&mut state).unwrap().config.matching_headers =
+    Arc::get_mut(&mut state).unwrap().config_mut().matching_headers =
         [("x-token".into(), "secret".into())].into();
     let _admission = state.admission.acquire(2).unwrap();
     for values in [vec![], vec!["wrong"], vec!["secret", "secret"]] {
@@ -986,8 +992,8 @@ async fn rejected_requests_preserve_h2_h3_sibling_downloads() {
             ] {
                 let mut state = service();
                 let service = Arc::get_mut(&mut state).unwrap();
-                service.config.matching_headers = [("x-token".into(), "secret".into())].into();
-                service.config.limits.max_requests_per_session = Some(2);
+                service.config_mut().matching_headers = [("x-token".into(), "secret".into())].into();
+                service.config_mut().limits.max_requests_per_session = Some(2);
                 let (carrier, _server, _endpoint) =
                     streaming_carrier_with_h3_limit(state.clone(), version, 2).await;
                 let memory = Memory::new(Arc::new(Budget::new(Some(1024))), Some(1024));
@@ -1092,8 +1098,10 @@ async fn session_teardown_errors_preserve_sibling_downloads_on_another_carrier()
     tokio::time::timeout(Duration::from_secs(10), async {
         for version in [XhttpVersion::H2, XhttpVersion::H3] {
             let mut state = service();
-            let config = &mut Arc::get_mut(&mut state).unwrap().config;
-            config.matching_headers = [("x-token".into(), "secret".into())].into();
+            {
+                let mut config = state.config_mut();
+                config.matching_headers = [("x-token".into(), "secret".into())].into();
+            }
             let (original_carrier, _original_server, _original_endpoint) =
                 streaming_carrier(state.clone(), version).await;
             let (shared_carrier, _shared_server, _shared_endpoint) =
@@ -1276,9 +1284,11 @@ async fn known_path_errors_return_http_responses_and_release_resources() {
                 StatusCode::SERVICE_UNAVAILABLE,
             ] {
                 let mut state = service();
-                let config = &mut Arc::get_mut(&mut state).unwrap().config;
-                config.host = Some("localhost".into());
-                config.limits.packet_timeout_secs = 1;
+                {
+                    let mut config = state.config_mut();
+                    config.host = Some("localhost".into());
+                    config.limits.packet_timeout_secs = 1;
+                }
                 let admission = if status == StatusCode::SERVICE_UNAVAILABLE {
                     Some(state.admission.acquire(2).unwrap())
                 } else {
@@ -1361,7 +1371,7 @@ async fn aggregate_request_overflow_refuses_individual_requests() {
             let state = service();
             let held = state
                 .requests
-                .acquire(state.config.limits.max_requests.unwrap())
+                .acquire(state.config().limits.max_requests.unwrap())
                 .unwrap();
             let (carrier, _server, _endpoint) = streaming_carrier(state.clone(), version).await;
             let memory = Memory::new(Arc::new(Budget::new(Some(1024))), Some(1024));
@@ -1415,9 +1425,9 @@ async fn h3_required_headers_preserve_carrier_when_admission_is_full() {
             for matching in [false, true] {
                 let mut state = service();
                 let service = Arc::get_mut(&mut state).unwrap();
-                service.config.matching_headers = [("x-token".into(), "secret".into())].into();
+                service.config_mut().matching_headers = [("x-token".into(), "secret".into())].into();
                 if connection_limit {
-                    service.config.limits.max_requests_per_connection = 1;
+                    service.config_mut().limits.max_requests_per_connection = 1;
                 } else {
                     service.requests = Arc::new(Budget::new(Some(1)));
                 }
@@ -1495,13 +1505,13 @@ async fn h1_rejection_never_reads_the_body_or_discloses_xhttp_headers() {
         for request_limit_reached in [false, true] {
             for (path, token_header) in [("/t/session/0", ""), ("/wrong", "X-Token: secret\r\n")] {
                 let mut state = service();
-                Arc::get_mut(&mut state).unwrap().config.matching_headers =
+                Arc::get_mut(&mut state).unwrap().config_mut().matching_headers =
                     [("x-token".into(), "secret".into())].into();
                 let held = if request_limit_reached {
                     Some(
                         state
                             .requests
-                            .acquire(state.config.limits.max_requests.unwrap())
+                            .acquire(state.config().limits.max_requests.unwrap())
                             .unwrap(),
                     )
                 } else {
@@ -1554,10 +1564,10 @@ async fn h1_rejection_never_reads_the_body_or_discloses_xhttp_headers() {
 #[tokio::test]
 async fn unmatched_requests_do_not_disclose_xhttp_headers() {
     let mut state = service();
-    Arc::get_mut(&mut state).unwrap().config.host = Some("front.test".into());
+    Arc::get_mut(&mut state).unwrap().config_mut().host = Some("front.test".into());
     Arc::get_mut(&mut state)
         .unwrap()
-        .config
+        .config_mut()
         .server_max_header_bytes = 256;
     for uri in [
         "http://front.test/wrong",
@@ -1703,7 +1713,7 @@ async fn h1_incomplete_rejected_bodies_close_the_connection() {
         let mut state = service();
         Arc::get_mut(&mut state)
             .unwrap()
-            .config
+            .config_mut()
             .limits
             .packet_timeout_secs = 1;
         let (mut client, server) = tokio::io::duplex(8192);
@@ -2053,7 +2063,7 @@ async fn completed_h2_requests_do_not_consume_stream_admission() {
     let mut state = service();
     Arc::get_mut(&mut state)
         .unwrap()
-        .config
+        .config_mut()
         .limits
         .max_requests_per_connection = 1;
     let (client, server) = tokio::io::duplex(8192);
@@ -2096,11 +2106,11 @@ async fn fragmented_packets_retain_bounded_chunks_and_release_on_close() {
     let mut state = service();
     let size = super::super::stream::CHUNK + 7;
     let inner = Arc::get_mut(&mut state).unwrap();
-    inner.config.sc_max_each_post_bytes = crate::config::xhttp::XhttpRange::Number(size as i64);
-    inner.config.limits.max_buffered_bytes = Some(size);
-    inner.config.limits.max_session_buffered_bytes = Some(2 * size);
+    inner.config_mut().sc_max_each_post_bytes = crate::config::xhttp::XhttpRange::Number(size as i64);
+    inner.config_mut().limits.max_buffered_bytes = Some(size);
+    inner.config_mut().limits.max_session_buffered_bytes = Some(2 * size);
     inner.memory = Arc::new(Budget::new(Some(size)));
-    inner.config.validate().unwrap();
+    inner.config().validate().unwrap();
     let session = state.session("a").unwrap();
     let (mut writer, post) = open_post(&state, "a/1");
     for index in 0..size {
@@ -2133,7 +2143,7 @@ async fn attached_default_window_waits_for_late_predecessors() {
     let mut state = service();
     Arc::get_mut(&mut state)
         .unwrap()
-        .config
+        .config_mut()
         .sc_max_buffered_posts = 0;
     let mut reader = attached_reader(&state, "a");
     let mut posts = Vec::new();
@@ -2180,7 +2190,7 @@ async fn duplicate_receivers_keep_request_permits_and_leave_head_capacity() {
     let mut state = service();
     Arc::get_mut(&mut state)
         .unwrap()
-        .config
+        .config_mut()
         .limits
         .max_requests_per_session = Some(4);
     let _reader = attached_reader(&state, "a");
@@ -2300,7 +2310,7 @@ async fn live_packet_request_limit_applies_across_carriers() {
             let mut state = service();
             Arc::get_mut(&mut state)
                 .unwrap()
-                .config
+                .config_mut()
                 .limits
                 .max_requests_per_session = Some(4);
             let _reader = attached_reader(&state, "a");
@@ -2373,9 +2383,12 @@ async fn far_packet_timeout_releases_a_single_stream_carrier() {
     for version in [XhttpVersion::H1, XhttpVersion::H2, XhttpVersion::H3] {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut state = service();
-            let limits = &mut Arc::get_mut(&mut state).unwrap().config.limits;
-            limits.packet_timeout_secs = 1;
-            limits.max_requests_per_connection = 1;
+            {
+                let mut guard = state.config_mut();
+                let limits = &mut guard.limits;
+                limits.packet_timeout_secs = 1;
+                limits.max_requests_per_connection = 1;
+            }
             let _reader = attached_reader(&state, "a");
             let (carrier, _server, _endpoint) = streaming_carrier(state, version).await;
             let tasks = Tasks::new();
@@ -2505,7 +2518,7 @@ async fn closed_sessions_do_not_consume_live_admission() {
         drop(response);
         tokio::task::yield_now().await;
         assert_eq!(state.admission.snapshot().active, 0);
-        assert!(state.sessions.lock().len() <= state.config.limits.max_sessions.unwrap());
+        assert!(state.sessions.lock().len() <= state.config().limits.max_sessions.unwrap());
     }
     assert_eq!(
         request(&state, "GET", "session-9", b"").await.status(),
@@ -2656,7 +2669,7 @@ async fn packet_memory_pressure_waits_for_the_inner_reader() {
     let mut state = service();
     Arc::get_mut(&mut state)
         .unwrap()
-        .config
+        .config_mut()
         .limits
         .max_session_buffered_bytes = Some(32);
     let session = state.session("a").unwrap();
@@ -2685,7 +2698,7 @@ async fn reordered_packets_leave_memory_for_the_missing_predecessor() {
     let mut state = service();
     Arc::get_mut(&mut state)
         .unwrap()
-        .config
+        .config_mut()
         .limits
         .max_session_buffered_bytes = Some(32);
     let session = state.session("a").unwrap();
@@ -2759,8 +2772,8 @@ async fn reserved_predecessors(attach_late: bool) {
     let mut state = service();
     {
         let state = Arc::get_mut(&mut state).unwrap();
-        state.config.sc_max_buffered_posts = 4;
-        state.config.limits.max_session_buffered_bytes = Some(64);
+        state.config_mut().sc_max_buffered_posts = 4;
+        state.config_mut().limits.max_session_buffered_bytes = Some(64);
     }
     let session = state.session("a").unwrap();
     let mut reader = None;
@@ -2842,8 +2855,8 @@ async fn new_packet_reservations_wake_admission_waiters() {
     let mut state = service();
     {
         let state = Arc::get_mut(&mut state).unwrap();
-        state.config.sc_max_buffered_posts = 4;
-        state.config.limits.max_session_buffered_bytes = Some(24);
+        state.config_mut().sc_max_buffered_posts = 4;
+        state.config_mut().limits.max_session_buffered_bytes = Some(24);
     }
     let session = state.session("a").unwrap();
     let (_reader, _permit) = session.claim_download().unwrap();
@@ -2889,7 +2902,7 @@ async fn duplicate_packet_reservations_are_released_on_cancellation() {
         let mut state = service();
         Arc::get_mut(&mut state)
             .unwrap()
-            .config
+            .config_mut()
             .limits
             .max_session_buffered_bytes = Some(64);
         let session = state.session("a").unwrap();
@@ -3093,7 +3106,7 @@ async fn stream_one_admission_and_service_drop_release_resources() {
 #[tokio::test]
 async fn matching_headers_accept_any_configured_value() {
     let mut state = service();
-    Arc::get_mut(&mut state).unwrap().config.matching_headers = [(
+    Arc::get_mut(&mut state).unwrap().config_mut().matching_headers = [(
         "x-token".into(),
         crate::option_util::OneOrSome::Some(vec!["old".into(), "new".into()]),
     )]

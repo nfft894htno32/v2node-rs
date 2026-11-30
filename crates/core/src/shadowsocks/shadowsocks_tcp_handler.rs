@@ -11,8 +11,10 @@ use super::timed_salt_checker::TimedSaltChecker;
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
+};
+use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session_live};
 use crate::resolver::Resolver;
 use crate::socks_handler::{read_location, write_location_to_vec};
 use crate::stream_reader::StreamReader;
@@ -41,8 +43,10 @@ pub struct ShadowsocksTcpHandler {
     udp_enabled: bool,
     /// Proxy selector for server handler use. None when used as client handler.
     proxy_selector: Option<Arc<ClientProxySelector>>,
+    live_selector: Option<LiveSelector>,
     /// DNS resolver for h2mux sessions. None when used as client handler.
     resolver: Option<Arc<dyn Resolver>>,
+    live_resolver: Option<LiveResolver>,
 }
 
 impl ShadowsocksTcpHandler {
@@ -67,7 +71,9 @@ impl ShadowsocksTcpHandler {
             salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(60)))),
             udp_enabled,
             proxy_selector: Some(proxy_selector),
+            live_selector: None,
             resolver: Some(resolver),
+            live_resolver: None,
         }
     }
 
@@ -86,7 +92,9 @@ impl ShadowsocksTcpHandler {
             salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(60)))),
             udp_enabled,
             proxy_selector: None,
+            live_selector: None,
             resolver: None,
+            live_resolver: None,
         }
     }
 
@@ -115,7 +123,41 @@ impl ShadowsocksTcpHandler {
             salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(61)))),
             udp_enabled,
             proxy_selector: Some(proxy_selector),
+            live_selector: None,
             resolver: Some(resolver),
+            live_resolver: None,
+        }
+    }
+
+    pub(crate) fn with_live(
+        mut self,
+        live_selector: Option<LiveSelector>,
+        live_resolver: Option<LiveResolver>,
+    ) -> Self {
+        self.live_selector = live_selector;
+        self.live_resolver = live_resolver;
+        self
+    }
+
+    fn selector_source(&self) -> SelectorSource {
+        match &self.live_selector {
+            Some(live) => SelectorSource::Live(live.clone()),
+            None => SelectorSource::Static(
+                self.proxy_selector
+                    .clone()
+                    .expect("proxy_selector required for server handler"),
+            ),
+        }
+    }
+
+    fn resolver_source(&self) -> ResolverSource {
+        match &self.live_resolver {
+            Some(live) => ResolverSource::Live(live.clone()),
+            None => ResolverSource::Static(
+                self.resolver
+                    .clone()
+                    .expect("resolver required for h2mux"),
+            ),
         }
     }
 
@@ -142,7 +184,9 @@ impl ShadowsocksTcpHandler {
             salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(61)))),
             udp_enabled,
             proxy_selector: None,
+            live_selector: None,
             resolver: None,
+            live_resolver: None,
         }
     }
 }
@@ -344,17 +388,14 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
             && host == MUX_DESTINATION_HOST
             && remote_location.port() == MUX_DESTINATION_PORT
         {
-            let proxy_selector = self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler");
-            let resolver = self.resolver.clone().expect("resolver required for h2mux");
+            let proxy_selector = self.selector_source();
+            let resolver = self.resolver_source();
             let udp_enabled = self.udp_enabled;
 
             let initial_data = stream_reader.unparsed_data_owned();
 
             return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                if let Err(e) = handle_h2mux_session(
+                if let Err(e) = handle_h2mux_session_live(
                     server_stream,
                     initial_data,
                     udp_enabled,
@@ -394,10 +435,7 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
                 return Ok(TcpServerSetupResult::MultiDirectionalUdp {
                     stream: Box::new(uot_stream),
                     need_initial_flush: false,
-                    proxy_selector: self
-                        .proxy_selector
-                        .clone()
-                        .expect("proxy_selector required for server handler"),
+                    proxy_selector: self.selector_source(),
                 });
             } else if host == UOT_V2_MAGIC_ADDRESS {
                 // UoT V2: Read request header first
@@ -444,10 +482,7 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
                     return Ok(TcpServerSetupResult::MultiDirectionalUdp {
                         stream: Box::new(uot_stream),
                         need_initial_flush: false,
-                        proxy_selector: self
-                            .proxy_selector
-                            .clone()
-                            .expect("proxy_selector required for server handler"),
+                        proxy_selector: self.selector_source(),
                     });
                 }
             }

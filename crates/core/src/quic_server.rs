@@ -5,6 +5,9 @@ use std::sync::Arc;
 use log::{debug, error};
 use tokio::task::JoinHandle;
 
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource,
+};
 use crate::config::{
     BindLocation, ResolvedServerConfig, ResolvedServerProxyConfig, ServerQuicConfig,
 };
@@ -13,8 +16,572 @@ use crate::resolver::Resolver;
 use crate::rustls_config_util::try_create_server_config_with_source;
 use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 use crate::tcp::tcp_handler::TcpServerHandler;
-use crate::tcp::tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared};
+use crate::tcp::tcp_server_handler_factory::{
+    HandlerServices, StagedHandlerBuild, create_tcp_server_handler_shared,
+    stage_tcp_server_handler_update,
+};
 use crate::uuid_util::parse_uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum QuicVariant {
+    Xhttp,
+    Hysteria2,
+    TuicV5,
+    Stream,
+}
+
+impl QuicVariant {
+    pub(crate) fn from_protocol(protocol: &ResolvedServerProxyConfig) -> Self {
+        match protocol {
+            ResolvedServerProxyConfig::Xhttp(_) => Self::Xhttp,
+            ResolvedServerProxyConfig::Hysteria2 { .. } => Self::Hysteria2,
+            ResolvedServerProxyConfig::TuicV5 { .. } => Self::TuicV5,
+            _ => Self::Stream,
+        }
+    }
+}
+
+struct HandlerBox(Arc<dyn TcpServerHandler>);
+
+enum PersistentQuicState {
+    Xhttp {
+        service: Arc<arc_swap::ArcSwap<crate::xhttp::XhttpServer>>,
+        services: HandlerServices,
+    },
+    Hysteria2(Arc<arc_swap::ArcSwap<crate::hysteria2_server::Hysteria2LiveConfig>>),
+    TuicV5(Arc<arc_swap::ArcSwap<crate::tuic_server::TuicLiveConfig>>),
+    Stream {
+        handler: Arc<arc_swap::ArcSwap<HandlerBox>>,
+        services: HandlerServices,
+    },
+}
+
+pub(crate) struct PersistentQuicHandle {
+    endpoints: Vec<Arc<crate::listener_tasks::QuicListener>>,
+    tasks: Vec<JoinHandle<()>>,
+    retirements: crate::listener_tasks::QuicRetirements,
+    selector: LiveSelector,
+    resolver: LiveResolver,
+    state: PersistentQuicState,
+}
+
+enum StagedQuicVariant {
+    Xhttp {
+        config: crate::config::xhttp::ResolvedXhttpServerConfig,
+        staged_inner: StagedHandlerBuild,
+        resolver: Arc<dyn Resolver>,
+    },
+    Hysteria2(crate::hysteria2_server::Hysteria2LiveConfig),
+    TuicV5(crate::tuic_server::TuicLiveConfig),
+    Stream(StagedHandlerBuild),
+}
+
+pub(crate) struct StagedQuicUpdate {
+    server_config: quinn::ServerConfig,
+    memory_bytes: usize,
+    selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    variant: StagedQuicVariant,
+}
+
+fn build_quic_crypto_and_selector(
+    config: &ResolvedServerConfig,
+    resolver: &Arc<dyn Resolver>,
+) -> std::io::Result<(
+    Arc<dyn quinn::crypto::ServerConfig>,
+    Arc<ClientProxySelector>,
+    usize,
+)> {
+    let quic = config
+        .quic_settings
+        .as_ref()
+        .ok_or_else(|| std::io::Error::other("QUIC listener requires quic_settings"))?;
+    if let ResolvedServerProxyConfig::TuicV5 {
+        zero_rtt_handshake, ..
+    } = &config.protocol
+    {
+        quic.key_exchange_groups
+            .validate_zero_rtt(*zero_rtt_handshake)?;
+    }
+    let cert_bytes = quic.cert.as_bytes().to_vec();
+    let key_bytes = quic.key.as_bytes().to_vec();
+    let mut processed_ca_certs = Vec::with_capacity(quic.client_ca_certs.len());
+    for cert in quic.client_ca_certs.iter() {
+        processed_ca_certs.push(cert.as_bytes().to_vec());
+    }
+    let alpn_protocols = if matches!(config.protocol, ResolvedServerProxyConfig::Xhttp(_))
+        && quic.alpn_protocols.is_unspecified()
+    {
+        vec!["h3".to_owned()]
+    } else {
+        quic.alpn_protocols.clone().into_vec()
+    };
+    if let ResolvedServerProxyConfig::Xhttp(xhttp) = &config.protocol {
+        if !matches!(
+            xhttp.http_version,
+            crate::config::xhttp::XhttpVersion::Auto | crate::config::xhttp::XhttpVersion::H3
+        ) {
+            return Err(std::io::Error::other("QUIC XHTTP requires HTTP/3"));
+        }
+        if alpn_protocols != ["h3"] {
+            return Err(std::io::Error::other("QUIC XHTTP ALPN must be h3"));
+        }
+    }
+    let mut server_config = try_create_server_config_with_source(
+        &cert_bytes,
+        &key_bytes,
+        processed_ca_certs,
+        &alpn_protocols,
+        &quic.client_fingerprints.clone().into_vec(),
+        &quic.key_exchange_groups,
+        quic.certificate_binding.as_ref(),
+    )?;
+    server_config.ech_configs = crate::certificates::ech::parse_server_ech_configs(
+        quic.ech_key.as_deref(),
+        quic.ech_config.as_deref(),
+    )?;
+    if !quic.key_exchange_groups.requires_hybrid() {
+        server_config.max_early_data_size = u32::MAX;
+    }
+    let quic_crypto =
+        crate::certificates::quic_config(Arc::new(server_config), quic.certificate_binding.clone())?;
+    let rules = config.rules.clone().into_vec();
+    assert!(!rules.is_empty());
+    let selector = Arc::new(
+        create_tcp_client_proxy_selector(rules, resolver.clone())?
+            .with_sniff(config.sniff)
+            .with_route_only(config.route_only)
+            .with_dns_interception(resolver.clone(), crate::tunnix::dns_hijack()),
+    );
+    Ok((quic_crypto, selector, quic.num_endpoints))
+}
+
+fn build_variant_server_config(
+    protocol: &ResolvedServerProxyConfig,
+    quic_crypto: Arc<dyn quinn::crypto::ServerConfig>,
+) -> std::io::Result<(
+    quinn::ServerConfig,
+    usize,
+    Option<crate::tuic_server::pre_auth::Settings>,
+)> {
+    match protocol {
+        ResolvedServerProxyConfig::Xhttp(xhttp) => {
+            let max_requests = xhttp.limits.request_limit().min(u32::MAX as usize) as u32;
+            let mut config = quinn::ServerConfig::with_crypto(quic_crypto);
+            let memory_bytes = crate::resources::configure_quic(&mut config, max_requests, 16);
+            let transport = Arc::get_mut(&mut config.transport).unwrap();
+            transport
+                .max_concurrent_bidi_streams(max_requests.into())
+                .max_concurrent_uni_streams(16u32.into())
+                .datagram_receive_buffer_size(None)
+                .datagram_send_buffer_size(0);
+            Ok((config, memory_bytes, None))
+        }
+        ResolvedServerProxyConfig::Hysteria2 {
+            up_mbps,
+            down_mbps,
+            ignore_client_bandwidth,
+            ..
+        } => {
+            let bandwidth = crate::hysteria2_server::Hysteria2Bandwidth {
+                up_mbps: *up_mbps,
+                down_mbps: *down_mbps,
+                ignore_client_bandwidth: *ignore_client_bandwidth,
+            };
+            let (cfg, mem) =
+                crate::hysteria2_server::build_hysteria2_server_config(quic_crypto, bandwidth);
+            Ok((cfg, mem, None))
+        }
+        ResolvedServerProxyConfig::TuicV5 {
+            congestion_control, ..
+        } => {
+            let (cfg, mem, settings) = crate::tuic_server::build_tuic_server_config(
+                quic_crypto,
+                congestion_control.as_deref(),
+            )?;
+            Ok((cfg, mem, Some(settings)))
+        }
+        _ => {
+            let mut server_config = quinn::ServerConfig::with_crypto(quic_crypto);
+            let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
+            Ok((server_config, memory_bytes, None))
+        }
+    }
+}
+
+impl PersistentQuicHandle {
+    pub(crate) fn spawn(
+        bind_address: SocketAddr,
+        config: &ResolvedServerConfig,
+        resolver: Arc<dyn Resolver>,
+        admission: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::io::Result<Self> {
+        let (quic_crypto, selector_arc, num_endpoints) =
+            build_quic_crypto_and_selector(config, &resolver)?;
+        let (server_config, memory_bytes, pre_auth_settings) =
+            build_variant_server_config(&config.protocol, quic_crypto)?;
+
+        let retirements = crate::listener_tasks::QuicRetirements::default();
+        let endpoints: Vec<Arc<crate::listener_tasks::QuicListener>> = retirements
+            .track_sync(|| {
+                crate::listener_tasks::QuicListener::bind_all(
+                    bind_address,
+                    server_config,
+                    num_endpoints,
+                    memory_bytes,
+                )
+            })?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+
+        let selector = LiveSelector::new(selector_arc.clone());
+        let live_resolver = LiveResolver::new(resolver.clone());
+        let mut tasks = Vec::with_capacity(endpoints.len());
+
+        let state = match &config.protocol {
+            ResolvedServerProxyConfig::Xhttp(xhttp) => {
+                xhttp.validate()?;
+                let mut services = HandlerServices::new_live(resolver.clone());
+                let staged = stage_tcp_server_handler_update(
+                    *xhttp.protocol.clone(),
+                    &selector_arc,
+                    &resolver,
+                    None,
+                    &services,
+                )?;
+                let inner = staged.commit(&mut services);
+                let service = crate::xhttp::XhttpServer::from_inner(
+                    xhttp.clone(),
+                    inner,
+                    resolver.clone(),
+                )?;
+                let service_swap = Arc::new(arc_swap::ArcSwap::from_pointee(service));
+                for endpoint in &endpoints {
+                    let endpoint = endpoint.clone();
+                    let service_swap = service_swap.clone();
+                    let admission = admission.clone();
+                    tasks.push(crate::network_tasks::spawn(async move {
+                        if let Some(admission) = admission {
+                            admission.cancelled().await;
+                        }
+                        let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+                        loop {
+                            let incoming = tokio::select! {
+                                incoming = endpoint.accept() => incoming,
+                                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+                            };
+                            let Some(incoming) = incoming else {
+                                break;
+                            };
+                            let Some(permit) = crate::resources::try_connection(Some(
+                                incoming.remote_address().ip(),
+                            )) else {
+                                incoming.refuse();
+                                continue;
+                            };
+                            let service = service_swap.load_full();
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                if let Ok(connecting) = incoming.accept()
+                                    && let Ok(connection) = connecting.await
+                                    && let Err(error) = service.serve_h3(connection).await
+                                {
+                                    log::debug!("XHTTP H3 carrier ended: {error}");
+                                }
+                            });
+                        }
+                    }));
+                }
+                PersistentQuicState::Xhttp {
+                    service: service_swap,
+                    services,
+                }
+            }
+            ResolvedServerProxyConfig::Hysteria2 {
+                password,
+                udp_enabled,
+                up_mbps,
+                down_mbps,
+                ignore_client_bandwidth,
+            } => {
+                let live = Arc::new(arc_swap::ArcSwap::from_pointee(
+                    crate::hysteria2_server::Hysteria2LiveConfig {
+                        password: password.clone().into(),
+                        udp_enabled: *udp_enabled,
+                        bandwidth: crate::hysteria2_server::Hysteria2Bandwidth {
+                            up_mbps: *up_mbps,
+                            down_mbps: *down_mbps,
+                            ignore_client_bandwidth: *ignore_client_bandwidth,
+                        },
+                    },
+                ));
+                for endpoint in &endpoints {
+                    tasks.push(crate::hysteria2_server::spawn_hysteria2_endpoint_loop(
+                        endpoint.clone(),
+                        selector.clone(),
+                        live_resolver.clone(),
+                        live.clone(),
+                        admission.clone(),
+                    ));
+                }
+                PersistentQuicState::Hysteria2(live)
+            }
+            ResolvedServerProxyConfig::TuicV5 {
+                uuid,
+                password,
+                zero_rtt_handshake,
+                ..
+            } => {
+                let uuid: Arc<[u8]> = parse_uuid(uuid)?.into();
+                let live = Arc::new(arc_swap::ArcSwap::from_pointee(
+                    crate::tuic_server::TuicLiveConfig {
+                        uuid,
+                        password: password.clone().into(),
+                        zero_rtt_handshake: *zero_rtt_handshake,
+                        pre_auth_settings: pre_auth_settings
+                            .expect("TUIC pre_auth_settings built"),
+                    },
+                ));
+                for endpoint in &endpoints {
+                    tasks.push(crate::tuic_server::spawn_tuic_endpoint_loop(
+                        endpoint.clone(),
+                        selector.clone(),
+                        live_resolver.clone(),
+                        live.clone(),
+                        admission.clone(),
+                    ));
+                }
+                PersistentQuicState::TuicV5(live)
+            }
+            tcp_protocol => {
+                let mut services = HandlerServices::new_live(resolver.clone());
+                let staged = stage_tcp_server_handler_update(
+                    tcp_protocol.clone(),
+                    &selector_arc,
+                    &resolver,
+                    Some(bind_address.ip()),
+                    &services,
+                )?;
+                let handler = staged.commit(&mut services);
+                let handler_swap = Arc::new(arc_swap::ArcSwap::from_pointee(HandlerBox(handler)));
+                for endpoint in &endpoints {
+                    let endpoint = endpoint.clone();
+                    let handler_swap = handler_swap.clone();
+                    let live_resolver = live_resolver.clone();
+                    let admission = admission.clone();
+                    tasks.push(crate::network_tasks::spawn(async move {
+                        if let Some(admission) = admission {
+                            admission.cancelled().await;
+                        }
+                        let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+                        loop {
+                            let conn = tokio::select! {
+                                conn = endpoint.accept() => conn,
+                                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+                            };
+                            let Some(conn) = conn else { break };
+                            let Some(permit) = crate::resources::try_connection(Some(
+                                conn.remote_address().ip(),
+                            )) else {
+                                conn.refuse();
+                                continue;
+                            };
+                            let conn = match conn.accept() {
+                                Ok(conn) => conn,
+                                Err(e) => {
+                                    debug!("QUIC accept failed: {e}");
+                                    continue;
+                                }
+                            };
+                            let handler = handler_swap.load_full().0.clone();
+                            let resolver = live_resolver.clone();
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                if let Err(e) =
+                                    process_connection_live(resolver, handler, conn).await
+                                {
+                                    error!("Connection ended with error: {e}");
+                                }
+                            });
+                        }
+                    }));
+                }
+                PersistentQuicState::Stream {
+                    handler: handler_swap,
+                    services,
+                }
+            }
+        };
+
+        Ok(Self {
+            endpoints,
+            tasks,
+            retirements,
+            selector,
+            resolver: live_resolver,
+            state,
+        })
+    }
+
+    pub(crate) fn prepare_update(
+        &self,
+        bind_address: SocketAddr,
+        config: &ResolvedServerConfig,
+        resolver: Arc<dyn Resolver>,
+    ) -> std::io::Result<StagedQuicUpdate> {
+        let (quic_crypto, selector_arc, _) = build_quic_crypto_and_selector(config, &resolver)?;
+        let (server_config, memory_bytes, pre_auth_settings) =
+            build_variant_server_config(&config.protocol, quic_crypto)?;
+
+        let variant = match (&self.state, &config.protocol) {
+            (
+                PersistentQuicState::Xhttp { services, .. },
+                ResolvedServerProxyConfig::Xhttp(xhttp),
+            ) => {
+                xhttp.validate()?;
+                let staged_inner = stage_tcp_server_handler_update(
+                    *xhttp.protocol.clone(),
+                    &selector_arc,
+                    &resolver,
+                    None,
+                    services,
+                )?;
+                StagedQuicVariant::Xhttp {
+                    config: xhttp.clone(),
+                    staged_inner,
+                    resolver: resolver.clone(),
+                }
+            }
+            (
+                PersistentQuicState::Hysteria2(_),
+                ResolvedServerProxyConfig::Hysteria2 {
+                    password,
+                    udp_enabled,
+                    up_mbps,
+                    down_mbps,
+                    ignore_client_bandwidth,
+                },
+            ) => StagedQuicVariant::Hysteria2(crate::hysteria2_server::Hysteria2LiveConfig {
+                password: password.clone().into(),
+                udp_enabled: *udp_enabled,
+                bandwidth: crate::hysteria2_server::Hysteria2Bandwidth {
+                    up_mbps: *up_mbps,
+                    down_mbps: *down_mbps,
+                    ignore_client_bandwidth: *ignore_client_bandwidth,
+                },
+            }),
+            (
+                PersistentQuicState::TuicV5(_),
+                ResolvedServerProxyConfig::TuicV5 {
+                    uuid,
+                    password,
+                    zero_rtt_handshake,
+                    ..
+                },
+            ) => {
+                let uuid: Arc<[u8]> = parse_uuid(uuid)?.into();
+                StagedQuicVariant::TuicV5(crate::tuic_server::TuicLiveConfig {
+                    uuid,
+                    password: password.clone().into(),
+                    zero_rtt_handshake: *zero_rtt_handshake,
+                    pre_auth_settings: pre_auth_settings.expect("TUIC pre_auth_settings built"),
+                })
+            }
+            (PersistentQuicState::Stream { services, .. }, tcp_protocol) => {
+                let staged = stage_tcp_server_handler_update(
+                    tcp_protocol.clone(),
+                    &selector_arc,
+                    &resolver,
+                    Some(bind_address.ip()),
+                    services,
+                )?;
+                StagedQuicVariant::Stream(staged)
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "QUIC variant mismatch during live update",
+                ));
+            }
+        };
+
+        Ok(StagedQuicUpdate {
+            server_config,
+            memory_bytes,
+            selector: selector_arc,
+            resolver,
+            variant,
+        })
+    }
+
+    pub(crate) fn commit_update(&mut self, update: StagedQuicUpdate) {
+        for endpoint in &self.endpoints {
+            endpoint.set_memory_bytes(update.memory_bytes);
+            endpoint.set_server_config(Some(update.server_config.clone()));
+        }
+        self.selector.store(update.selector);
+        self.resolver.store(update.resolver);
+        match (&mut self.state, update.variant) {
+            (
+                PersistentQuicState::Xhttp { service, services },
+                StagedQuicVariant::Xhttp {
+                    config,
+                    staged_inner,
+                    resolver,
+                },
+            ) => {
+                let inner = staged_inner.commit(services);
+                let current = service.load_full();
+                if matches!(current.try_update(config.clone(), inner.clone(), resolver.clone()), Ok(true)) {
+                    // Reused in-place preserving active XHTTP sessions.
+                } else if let Ok(replacement) =
+                    crate::xhttp::XhttpServer::from_inner(config, inner, resolver)
+                {
+                    service.store(Arc::new(replacement));
+                }
+            }
+            (PersistentQuicState::Hysteria2(live), StagedQuicVariant::Hysteria2(cfg)) => {
+                live.store(Arc::new(cfg));
+            }
+            (PersistentQuicState::TuicV5(live), StagedQuicVariant::TuicV5(cfg)) => {
+                live.store(Arc::new(cfg));
+            }
+            (
+                PersistentQuicState::Stream { handler, services },
+                StagedQuicVariant::Stream(staged),
+            ) => {
+                let next_handler = staged.commit(services);
+                handler.store(Arc::new(HandlerBox(next_handler)));
+            }
+            _ => unreachable!("prepared QUIC variant mismatch"),
+        }
+    }
+
+    pub(crate) async fn stop(mut self) {
+        for endpoint in &self.endpoints {
+            endpoint.close(0u32.into(), b"server listener stopped");
+        }
+        for task in &self.tasks {
+            task.abort();
+        }
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
+        self.endpoints.clear();
+        if let Err(error) = self.retirements.wait().await {
+            log::debug!("QUIC listener retirement wait ended: {error}");
+        }
+    }
+}
+
+impl Drop for PersistentQuicHandle {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
 
 async fn start_quic_server(
     bind_address: SocketAddr,
@@ -106,6 +673,54 @@ async fn process_connection(
         let peer = connection.remote_address();
         crate::network_tasks::spawn_in(&mut tasks, async move {
             if let Err(e) = process_streams(cloned_resolver, cloned_handler, stream, peer).await {
+                error!("Failed to process streams: {e}");
+            }
+        });
+    }
+
+    Ok(())
+}
+
+async fn process_connection_live(
+    resolver: LiveResolver,
+    server_handler: Arc<dyn TcpServerHandler>,
+    conn: quinn::Connecting,
+) -> std::io::Result<()> {
+    let connection = conn.await?;
+    let mut tasks = tokio::task::JoinSet::new();
+
+    loop {
+        let accepted = tokio::select! {
+            result = connection.accept_bi() => result,
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+        };
+        let stream = match accepted {
+            Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
+                debug!("Connection closed");
+                break;
+            }
+            Err(e) => {
+                return Err(std::io::Error::other(format!("quic connection error: {e}")));
+            }
+            Ok(s) => s,
+        };
+        if crate::resources::limits()
+            .max_streams_per_connection
+            .is_some_and(|limit| tasks.len() >= limit)
+        {
+            continue;
+        }
+        let cloned_resolver = resolver.clone();
+        let cloned_handler = server_handler.clone();
+        let peer = connection.remote_address();
+        crate::network_tasks::spawn_in(&mut tasks, async move {
+            if let Err(e) = crate::tcp::tcp_server::process_stream_live(
+                QuicStream::from(stream.0, stream.1).with_peer(peer),
+                cloned_handler,
+                ResolverSource::Live(cloned_resolver),
+            )
+            .await
+            {
                 error!("Failed to process streams: {e}");
             }
         });

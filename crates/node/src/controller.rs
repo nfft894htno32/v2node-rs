@@ -30,21 +30,31 @@ pub struct CoreConfig {
     path: PathBuf,
     candidate: PathBuf,
     servers: Mutex<BTreeMap<String, Vec<Value>>>,
+    reload_tx: watch::Sender<u64>,
+    started: std::sync::atomic::AtomicBool,
     pub ready: Notify,
 }
 
 impl CoreConfig {
     pub fn new(data_dir: &std::path::Path) -> Arc<Self> {
+        let (reload_tx, _) = watch::channel(0);
         Arc::new(Self {
             path: data_dir.join("core.yaml"),
             candidate: data_dir.join("core.candidate.yaml"),
             servers: Mutex::new(BTreeMap::new()),
+            reload_tx,
+            started: std::sync::atomic::AtomicBool::new(false),
             ready: Notify::new(),
         })
     }
 
-    pub async fn has_servers(&self) -> bool {
-        !self.servers.lock().await.is_empty()
+    pub fn subscribe_reload(&self) -> watch::Receiver<u64> {
+        self.reload_tx.subscribe()
+    }
+
+    pub fn mark_started(&self) {
+        self.started
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -156,16 +166,16 @@ impl CoreConfig {
         }
         self.ready.notify_waiters();
         self.ready.notify_one();
+        if self.started.load(std::sync::atomic::Ordering::Acquire) {
+            self.reload();
+        }
         Ok(())
     }
 
-    /// Forces the core to rebuild handlers (re-reads certificate files).
+    /// Forces the core to hot-reload handlers and certificates without dropping unchanged listeners.
     pub fn reload(&self) {
-        #[cfg(unix)]
-        // SAFETY: sending SIGHUP to our own process; the core installs a handler for it.
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGHUP);
-        }
+        self.reload_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     pub async fn remove(&self, tag: &str) {
@@ -1505,5 +1515,228 @@ mod tests {
 
         unregister_store_if_same(&ctl.placeholder, &ctl.store);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn node_controller_pull_triggers_watch_reload_with_zero_drops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let probe1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_port = probe1.local_addr().unwrap().port();
+        drop(probe1);
+        let listen_addr: std::net::SocketAddr = format!("127.0.0.1:{node_port}").parse().unwrap();
+
+        let echo1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo1_addr = echo1_listener.local_addr().unwrap();
+        let echo1_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo1_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let echo2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo2_addr = echo2_listener.local_addr().unwrap();
+        let echo2_hits = Arc::new(AtomicUsize::new(0));
+        let echo2_hits_c = echo2_hits.clone();
+        let echo2_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo2_listener.accept().await else {
+                    break;
+                };
+                echo2_hits_c.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0u8; 64];
+                let _ = s.read(&mut buf).await;
+            }
+        });
+
+        let panel_gen = Arc::new(AtomicUsize::new(0));
+        let panel_gen_c = panel_gen.clone();
+        let panel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_listener.local_addr().unwrap();
+        let user_uuid = "11111111-1111-4111-8111-111111111111";
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = panel_listener.accept().await else {
+                    break;
+                };
+                let g = panel_gen_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let generation = g.load(Ordering::Relaxed);
+                    let body = if path.starts_with("/api/v2/server/config") {
+                        let routes = if generation == 0 {
+                            json!([])
+                        } else {
+                            json!([{
+                                "id": 1,
+                                "match": [echo2_addr.port().to_string()],
+                                "action": "block_port"
+                            }])
+                        };
+                        serde_json::to_vec(&json!({
+                            "protocol": "vless",
+                            "listen_ip": "127.0.0.1",
+                            "server_port": node_port,
+                            "tls": 0,
+                            "routes": routes
+                        }))
+                        .unwrap()
+                    } else if path.starts_with("/api/v1/server/UniProxy/user") {
+                        serde_json::to_vec(&json!({
+                            "users": [{
+                                "id": 1,
+                                "uuid": user_uuid,
+                                "speed_limit": 0,
+                                "device_limit": 0
+                            }]
+                        }))
+                        .unwrap()
+                    } else {
+                        br#"{"data":true}"#.to_vec()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let mut reload_rx = core.subscribe_reload();
+        let acme = crate::acme::AcmeManager::new(dir.path(), None).unwrap();
+        let mut ctl = NodeController::new(
+            cfg(&format!("http://{panel_addr}"), PanelType::Xiaoboard, None, 99),
+            core.clone(),
+            dir.path(),
+            acme,
+            GeoPaths::default(),
+        )
+        .unwrap();
+
+        crate::builder::TEST_ALLOW_PRIVATE
+            .scope(true, async {
+                ctl.bootstrap().await.unwrap();
+                core.mark_started();
+                let runtime = tokio::spawn(shoes::tunnix::run_server_with_reload(
+                    vec![core.path().display().to_string()],
+                    core.subscribe_reload(),
+                ));
+
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::net::TcpStream::connect(listen_addr).await.is_err() {
+                    assert!(tokio::time::Instant::now() < deadline, "vless listener not ready");
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+
+                let vless_connect = |target: std::net::SocketAddr| async move {
+                    let mut s = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+                    let mut hdr = Vec::new();
+                    hdr.push(0); // version
+                    let uuid = uuid::Uuid::parse_str(user_uuid).unwrap();
+                    hdr.extend_from_slice(uuid.as_bytes());
+                    hdr.push(0); // addon len
+                    hdr.push(1); // CMD TCP
+                    hdr.extend_from_slice(&target.port().to_be_bytes());
+                    hdr.push(1); // IPv4
+                    let std::net::SocketAddr::V4(v4) = target else { unreachable!() };
+                    hdr.extend_from_slice(&v4.ip().octets());
+                    s.write_all(&hdr).await.unwrap();
+                    s
+                };
+
+                let mut keep = vless_connect(echo1_addr).await;
+                keep.write_all(b"ctl-before").await.unwrap();
+                keep.flush().await.unwrap();
+                // VLESS response header is 2 bytes: [version=0, addon_len=0]
+                let mut r = [0u8; 12];
+                keep.read_exact(&mut r).await.unwrap();
+                assert_eq!(&r[..2], &[0, 0]);
+                assert_eq!(&r[2..], b"ctl-before");
+
+                // Trigger panel config change -> pull() -> apply() -> CoreConfig::reload()
+                panel_gen.store(1, Ordering::Relaxed);
+                ctl.pull().await;
+                assert!(reload_rx.has_changed().unwrap(), "pull() must bump reload_tx");
+                let _ = reload_rx.borrow_and_update();
+
+                // Wait until new connection to echo2 is rejected by updated route rule.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let mut probe = vless_connect(echo2_addr).await;
+                    let _ = probe.write_all(b"x").await;
+                    let mut b = [0u8; 8];
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        probe.read(&mut b),
+                    )
+                    .await;
+                    if matches!(res, Ok(Ok(0)) | Ok(Err(_))) {
+                        break;
+                    }
+                    assert!(tokio::time::Instant::now() < deadline, "pull() route block did not take effect");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let hits_at_block = echo2_hits.load(Ordering::Relaxed);
+                let mut post = vless_connect(echo2_addr).await;
+                let _ = post.write_all(b"y").await;
+                let mut post_buf = [0u8; 8];
+                let post_res = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    post.read(&mut post_buf),
+                )
+                .await;
+                assert!(
+                    matches!(post_res, Ok(Ok(0)) | Ok(Err(_))),
+                    "post-reload echo2 connection should be blocked, got {post_res:?}"
+                );
+                assert_eq!(
+                    echo2_hits.load(Ordering::Relaxed),
+                    hits_at_block,
+                    "post-reload echo2 connection must be blocked"
+                );
+
+                // Existing stream to echo1 stayed open across pull() reload (0 disconnects).
+                keep.write_all(b"ctl-after!").await.unwrap();
+                keep.flush().await.unwrap();
+                let mut r2 = [0u8; 10];
+                keep.read_exact(&mut r2).await.unwrap();
+                assert_eq!(&r2, b"ctl-after!");
+
+                // Simulate ACME renewal calling core.reload().
+                core.reload();
+                assert!(reload_rx.has_changed().unwrap(), "core.reload() must bump reload_tx");
+
+                drop(keep);
+                runtime.abort();
+            })
+            .await;
+        unregister_store_if_same(&ctl.placeholder, &ctl.store);
+        server.abort();
+        echo1_task.abort();
+        echo2_task.abort();
     }
 }

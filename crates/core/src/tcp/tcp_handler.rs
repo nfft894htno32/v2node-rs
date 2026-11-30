@@ -7,7 +7,7 @@ use async_trait::async_trait;
 
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream, AsyncTargetedMessageStream};
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{ClientProxySelector, SelectorSource};
 
 pub enum TcpServerSetupResult {
     TcpForward {
@@ -33,13 +33,13 @@ pub enum TcpServerSetupResult {
         need_initial_flush: bool,
         stream: Box<dyn AsyncTargetedMessageStream>,
         /// The proxy selector to use for routing this connection
-        proxy_selector: Arc<ClientProxySelector>,
+        proxy_selector: SelectorSource,
     },
     SessionBasedUdp {
         need_initial_flush: bool,
         stream: Box<dyn crate::async_stream::AsyncSessionMessageStream>,
         /// The proxy selector to use for routing this connection
-        proxy_selector: Arc<ClientProxySelector>,
+        proxy_selector: SelectorSource,
     },
     /// Long-lived work, polled outside the setup deadline and cancelled with its owner.
     /// The producer/session owns output flushing; `need_initial_flush` does not apply.

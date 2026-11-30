@@ -22,8 +22,10 @@ use super::nonce::{SingleUseNonce, VmessNonceSequence};
 use super::vmess_stream::{ReadHeaderInfo, VmessStream};
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
-use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
+};
+use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session_live};
 use crate::resolver::Resolver;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
@@ -87,7 +89,9 @@ pub struct VmessTcpServerHandler {
     aead_decrypting_key: CipherDecryptingKey,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
+    live_selector: Option<LiveSelector>,
     resolver: Arc<dyn Resolver>,
+    live_resolver: Option<LiveResolver>,
 }
 
 impl std::fmt::Debug for VmessTcpServerHandler {
@@ -190,8 +194,34 @@ impl VmessTcpServerHandler {
             instruction_key,
             udp_enabled,
             proxy_selector,
+            live_selector: None,
             resolver,
+            live_resolver: None,
         })
+    }
+
+    pub(crate) fn with_live(
+        mut self,
+        live_selector: Option<LiveSelector>,
+        live_resolver: Option<LiveResolver>,
+    ) -> Self {
+        self.live_selector = live_selector;
+        self.live_resolver = live_resolver;
+        self
+    }
+
+    fn selector_source(&self) -> SelectorSource {
+        match &self.live_selector {
+            Some(live) => SelectorSource::Live(live.clone()),
+            None => SelectorSource::Static(self.proxy_selector.clone()),
+        }
+    }
+
+    fn resolver_source(&self) -> ResolverSource {
+        match &self.live_resolver {
+            Some(live) => ResolverSource::Live(live.clone()),
+            None => ResolverSource::Static(self.resolver.clone()),
+        }
     }
 }
 
@@ -644,12 +674,12 @@ impl TcpServerHandler for VmessTcpServerHandler {
                         vmess_stream.feed_initial_read_data(unparsed_data)?;
                     }
 
-                    let proxy_selector = self.proxy_selector.clone();
-                    let resolver = self.resolver.clone();
+                    let proxy_selector = self.selector_source();
+                    let resolver = self.resolver_source();
                     let udp_enabled = self.udp_enabled;
 
                     return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                        if let Err(e) = handle_h2mux_session(
+                        if let Err(e) = handle_h2mux_session_live(
                             Box::new(vmess_stream),
                             None, // initial data already fed to vmess_stream
                             udp_enabled,
@@ -760,7 +790,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
                 Ok(TcpServerSetupResult::SessionBasedUdp {
                     stream: Box::new(xudp_stream),
                     need_initial_flush: false,
-                    proxy_selector: self.proxy_selector.clone(),
+                    proxy_selector: self.selector_source(),
                 })
             }
             unknown_protocol_type => Err(std::io::Error::new(

@@ -681,3 +681,141 @@ async fn preparation_preserves_ipv6_scope_ids_and_port_ranges() {
         ]
     );
 }
+
+#[tokio::test]
+async fn listener_key_diff_and_active_listeners_reuse_or_rebind() {
+    use crate::quic_server::QuicVariant;
+
+    let addr1: SocketAddr = "127.0.0.1:19443".parse().unwrap();
+    let addr2: SocketAddr = "127.0.0.1:19444".parse().unwrap();
+
+    // Key equality matrix
+    assert_eq!(ListenerKey::Tcp(addr1), ListenerKey::Tcp(addr1));
+    assert_ne!(ListenerKey::Tcp(addr1), ListenerKey::Tcp(addr2));
+    assert_ne!(ListenerKey::TcpEphemeral(1), ListenerKey::TcpEphemeral(2));
+    assert_eq!(
+        ListenerKey::Quic {
+            addr: addr1,
+            variant: QuicVariant::Hysteria2,
+            salamander: Some("pw1".into()),
+            num_endpoints: 1,
+        },
+        ListenerKey::Quic {
+            addr: addr1,
+            variant: QuicVariant::Hysteria2,
+            salamander: Some("pw1".into()),
+            num_endpoints: 1,
+        }
+    );
+    assert_ne!(
+        ListenerKey::Quic {
+            addr: addr1,
+            variant: QuicVariant::Hysteria2,
+            salamander: Some("pw1".into()),
+            num_endpoints: 1,
+        },
+        ListenerKey::Quic {
+            addr: addr1,
+            variant: QuicVariant::TuicV5,
+            salamander: Some("pw1".into()),
+            num_endpoints: 1,
+        }
+    );
+    assert_ne!(
+        ListenerKey::Quic {
+            addr: addr1,
+            variant: QuicVariant::Hysteria2,
+            salamander: Some("pw1".into()),
+            num_endpoints: 1,
+        },
+        ListenerKey::Quic {
+            addr: addr1,
+            variant: QuicVariant::Hysteria2,
+            salamander: Some("pw2".into()),
+            num_endpoints: 1,
+        }
+    );
+    assert_ne!(
+        ListenerKey::SsUdp {
+            addr: addr1,
+            cipher_name: "2022-blake3-aes-128-gcm",
+            psk_digest: [1u8; 32],
+        },
+        ListenerKey::SsUdp {
+            addr: addr1,
+            cipher_name: "2022-blake3-chacha20-poly1305",
+            psk_digest: [1u8; 32],
+        }
+    );
+
+    // Live ActiveListeners diff: unchanged TCP listener stays in `reused_updates`; changed port rebinds;
+    // invalid candidate config is rejected by `prepare()` without mutating `ActiveListeners`.
+    let tcp_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_a = tcp_a.local_addr().unwrap().port();
+    drop(tcp_a);
+    let tcp_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = tcp_b.local_addr().unwrap().port();
+    drop(tcp_b);
+    let tcp_c = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_c = tcp_c.local_addr().unwrap().port();
+    drop(tcp_c);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("diff.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "- address: 127.0.0.1:{port_a}\n  protocol: {{type: http}}\n- address: 127.0.0.1:{port_b}\n  protocol: {{type: socks}}\n"
+        ),
+    )
+    .unwrap();
+    let path_str = cfg_path.to_str().unwrap().to_owned();
+    let mut initial = prepare(&[path_str.clone()], None).await.unwrap();
+    let mut active = ActiveListeners::default();
+    let admission = CancellationToken::new();
+    let retirements = crate::listener_tasks::QuicRetirements::default();
+
+    let desired_initial = active.collect_desired(&mut initial).unwrap();
+    let diff_initial = active.plan_diff(&desired_initial).unwrap();
+    assert_eq!(diff_initial.new_keys.len(), 2);
+    assert!(diff_initial.reused_updates.is_empty());
+    let bound = ActiveListeners::bind_subset(
+        &desired_initial,
+        &diff_initial.new_keys,
+        &admission,
+        &retirements,
+    )
+    .await
+    .unwrap();
+    active.entries.extend(bound);
+    let key_a = ListenerKey::Tcp(SocketAddr::from(([127, 0, 0, 1], port_a)));
+    let key_b = ListenerKey::Tcp(SocketAddr::from(([127, 0, 0, 1], port_b)));
+    assert!(active.entries.contains_key(&key_a));
+    assert!(active.entries.contains_key(&key_b));
+
+    // Invalid candidate update must fail during `prepare()` without touching `active.entries`.
+    std::fs::write(&cfg_path, "- address: [not-a-valid-address\n").unwrap();
+    assert!(prepare(&[path_str.clone()], Some(&initial.dns)).await.is_err());
+    assert_eq!(active.entries.len(), 2);
+    assert!(active.entries.contains_key(&key_a));
+    assert!(active.entries.contains_key(&key_b));
+
+    // Candidate changing port_b -> port_c while keeping port_a (changing protocol http -> socks):
+    // key_a is reused in-place (`reused_updates`), key_b is in `removed_keys`, key_c is in `new_keys`.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "- address: 127.0.0.1:{port_a}\n  protocol: {{type: socks}}\n- address: 127.0.0.1:{port_c}\n  protocol: {{type: socks}}\n"
+        ),
+    )
+    .unwrap();
+    let mut updated = prepare(&[path_str], Some(&initial.dns)).await.unwrap();
+    let desired_updated = active.collect_desired(&mut updated).unwrap();
+    let diff_updated = active.plan_diff(&desired_updated).unwrap();
+    assert_eq!(diff_updated.reused_updates.len(), 1);
+    assert_eq!(diff_updated.removed_keys, vec![key_b]);
+    let key_c = ListenerKey::Tcp(SocketAddr::from(([127, 0, 0, 1], port_c)));
+    assert!(diff_updated.new_keys.contains(&key_c));
+
+    active.stop_all().await;
+}

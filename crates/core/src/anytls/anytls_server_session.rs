@@ -8,11 +8,13 @@ use crate::anytls::anytls_padding::{CHECK_MARK, PaddingFactory, append_padding};
 use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
 use crate::async_stream::AsyncTargetedMessageStream;
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{
+    ClientProxySelector, ResolverSource, SelectorSource,
+};
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
-use crate::routing::{ServerStream, run_udp_routing_with_meter};
+use crate::routing::{ServerStream, run_udp_routing_live_with_meter};
 use crate::socks_handler::read_location_direct;
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream};
 use crate::vless::VlessMessageStream;
@@ -98,10 +100,10 @@ pub struct AnyTlsSession {
 
     // === Stream handling dependencies (server mode) ===
     /// Resolver for destination addresses (always required)
-    resolver: Arc<dyn Resolver>,
+    resolver: ResolverSource,
 
     /// Proxy provider for routing decisions (always required - direct connect is dangerous)
-    proxy_provider: Arc<ClientProxySelector>,
+    proxy_provider: SelectorSource,
 
     /// UDP enabled for UoT support
     udp_enabled: bool,
@@ -125,6 +127,29 @@ impl AnyTlsSession {
         padding: Arc<PaddingFactory>,
         resolver: Arc<dyn Resolver>,
         proxy_provider: Arc<ClientProxySelector>,
+        udp_enabled: bool,
+        user_name: String,
+        initial_data: Option<Box<[u8]>>,
+    ) -> Arc<Self>
+    where
+        IO: crate::async_stream::AsyncStream + 'static,
+    {
+        Self::new_server_with_sources(
+            conn,
+            padding,
+            ResolverSource::Static(resolver),
+            SelectorSource::Static(proxy_provider),
+            udp_enabled,
+            user_name,
+            initial_data,
+        )
+    }
+
+    pub fn new_server_with_sources<IO>(
+        conn: IO,
+        padding: Arc<PaddingFactory>,
+        resolver: impl Into<ResolverSource>,
+        proxy_provider: impl Into<SelectorSource>,
         udp_enabled: bool,
         user_name: String,
         initial_data: Option<Box<[u8]>>,
@@ -159,8 +184,8 @@ impl AnyTlsSession {
             peer_version: AtomicU8::new(0),
             received_client_settings: AtomicBool::new(false),
             // Stream handling dependencies (always required)
-            resolver,
-            proxy_provider,
+            resolver: resolver.into(),
+            proxy_provider: proxy_provider.into(),
             udp_enabled,
             user_name,
             meter: crate::tunnix::meter::current_bound(),
@@ -209,8 +234,8 @@ impl AnyTlsSession {
             write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
             peer_version: AtomicU8::new(0),
             received_client_settings: AtomicBool::new(false),
-            resolver: Arc::new(NativeResolver),
-            proxy_provider,
+            resolver: ResolverSource::Static(Arc::new(NativeResolver)),
+            proxy_provider: SelectorSource::Static(proxy_provider),
             udp_enabled: false,
             user_name: String::new(),
             peer: None,
@@ -740,9 +765,11 @@ impl AnyTlsSession {
         destination: NetLocation,
     ) -> io::Result<()> {
         let stream_id = stream.id();
+        let proxy_provider = self.proxy_provider.load_full();
+        let resolver = self.resolver.load_full();
 
         let prepared = match crate::tcp::ingress::PreparedTcp::new(
-            &self.proxy_provider,
+            &proxy_provider,
             destination.clone(),
             Vec::new(),
         ) {
@@ -760,9 +787,9 @@ impl AnyTlsSession {
         }
         let setup = async {
             let route =
-                setup_timeout(prepared.route(&mut stream, &self.proxy_provider, &self.resolver))
+                setup_timeout(prepared.route(&mut stream, &proxy_provider, &resolver))
                     .await?;
-            setup_timeout(route.connect(&self.resolver)).await
+            setup_timeout(route.connect(&resolver)).await
         };
         let routed = match setup.await {
             Ok(result) => result,
@@ -956,9 +983,11 @@ impl AnyTlsSession {
         destination: NetLocation,
     ) -> io::Result<()> {
         let stream_id = stream.id();
+        let proxy_provider = self.proxy_provider.load_full();
+        let resolver = self.resolver.load_full();
 
         let prepared =
-            match crate::routing::ingress::PreparedUdp::new(&self.proxy_provider, destination) {
+            match crate::routing::ingress::PreparedUdp::new(&proxy_provider, destination) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.fail_udp(&mut stream, false, &format!("UDP connect failed: {error}"))
@@ -966,7 +995,7 @@ impl AnyTlsSession {
                     return Err(error);
                 }
             };
-        let optimistic = prepared.needs_sniff(&self.proxy_provider);
+        let optimistic = prepared.needs_sniff(&proxy_provider);
         if optimistic {
             self.send_synack(stream_id, None).await?;
         }
@@ -975,12 +1004,12 @@ impl AnyTlsSession {
         // Only routing permission errors are policy blocks; dial errors retain their kind.
         let setup = match setup_timeout(prepared.route(
             &mut server_stream,
-            &self.proxy_provider,
-            &self.resolver,
+            &proxy_provider,
+            &resolver,
         ))
         .await
         {
-            Ok(route) => setup_timeout(route.with_source(self.peer).connect(&self.resolver)).await,
+            Ok(route) => setup_timeout(route.with_source(self.peer).connect(&resolver)).await,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 drop(server_stream);
                 self.fail_udp(&mut stream, optimistic, "UDP blocked by rules")
@@ -1088,7 +1117,7 @@ impl AnyTlsSession {
         let _ = self.send_synack(stream_id, None).await;
 
         // Run per-destination routing
-        let result = run_udp_routing_with_meter(
+        let result = run_udp_routing_live_with_meter(
             ServerStream::Targeted(server_stream),
             self.proxy_provider.clone(),
             self.resolver.clone(),

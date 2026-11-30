@@ -20,6 +20,10 @@ impl QuicRetirements {
         QUIC_RETIREMENTS.scope(self.clone(), startup).await
     }
 
+    pub fn track_sync<F: FnOnce() -> R, R>(&self, startup: F) -> R {
+        QUIC_RETIREMENTS.sync_scope(self.clone(), startup)
+    }
+
     pub async fn wait(&self) -> io::Result<()> {
         let mut releases = std::mem::take(&mut *self.0.lock());
         let result = tokio::time::timeout(Duration::from_secs(5), async {

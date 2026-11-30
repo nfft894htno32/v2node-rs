@@ -12,12 +12,13 @@ use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 use super::tcp_server_handler_factory::create_tcp_server_handler;
 
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
+use crate::client_proxy_selector::ResolverSource;
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::quic_server::start_quic_servers;
 use crate::resolver::Resolver;
-use crate::routing::{ServerStream, run_udp_routing_with_meter};
+use crate::routing::{ServerStream, run_udp_routing_live_with_meter};
 use crate::socket_util::{new_tcp_listener, set_tcp_keepalive};
 use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult};
 use crate::util::write_all;
@@ -36,6 +37,210 @@ async fn send_connect_failure(
         stream.shutdown().await
     })
     .await;
+}
+
+pub(crate) struct TcpListenerLive {
+    pub tcp_config: TcpConfig,
+    pub resolver: ResolverSource,
+    pub handler: Arc<dyn TcpServerHandler>,
+}
+
+pub(crate) struct PersistentTcpHandle {
+    listener: Arc<tokio::net::TcpListener>,
+    live: Arc<arc_swap::ArcSwap<TcpListenerLive>>,
+    services: super::tcp_server_handler_factory::HandlerServices,
+    task: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct StagedTcpUpdate {
+    staged: super::tcp_server_handler_factory::StagedHandlerBuild,
+    tcp_config: TcpConfig,
+    resolver: Arc<dyn Resolver>,
+}
+
+impl PersistentTcpHandle {
+    pub(crate) fn spawn(
+        listener: Arc<tokio::net::TcpListener>,
+        config: &ResolvedServerConfig,
+        bind_ip: IpAddr,
+        resolver: Arc<dyn Resolver>,
+        admission: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::io::Result<Self> {
+        let mut services = super::tcp_server_handler_factory::HandlerServices::new_live(resolver.clone());
+        let tcp_config = config.tcp_settings.clone().unwrap_or_default();
+        let selector = Arc::new(
+            create_tcp_client_proxy_selector(config.rules.clone().into_vec(), resolver.clone())?
+                .with_sniff(config.sniff)
+                .with_route_only(config.route_only)
+                .with_dns_interception(resolver.clone(), crate::tunnix::dns_hijack()),
+        );
+        let staged = super::tcp_server_handler_factory::stage_tcp_server_handler_update(
+            config.protocol.clone(),
+            &selector,
+            &resolver,
+            Some(bind_ip),
+            &services,
+        )?;
+        let handler = staged.commit(&mut services);
+        let live_resolver = services
+            .live_resolver()
+            .map(ResolverSource::Live)
+            .unwrap_or_else(|| ResolverSource::Static(resolver));
+        let live = Arc::new(arc_swap::ArcSwap::from_pointee(TcpListenerLive {
+            tcp_config,
+            resolver: live_resolver,
+            handler,
+        }));
+        let listener_cloned = listener.clone();
+        let live_cloned = live.clone();
+        let task = crate::network_tasks::spawn(async move {
+            if let Some(admission) = admission {
+                admission.cancelled().await;
+            }
+            if let Err(error) = run_tcp_server_live(listener_cloned, live_cloned).await {
+                error!("TCP listener stopped: {error}");
+            }
+        });
+        Ok(Self {
+            listener,
+            live,
+            services,
+            task: Some(task),
+        })
+    }
+
+    pub(crate) fn prepare_update(
+        &self,
+        config: &ResolvedServerConfig,
+        bind_ip: IpAddr,
+        resolver: Arc<dyn Resolver>,
+    ) -> std::io::Result<StagedTcpUpdate> {
+        let tcp_config = config.tcp_settings.clone().unwrap_or_default();
+        let selector = Arc::new(
+            create_tcp_client_proxy_selector(config.rules.clone().into_vec(), resolver.clone())?
+                .with_sniff(config.sniff)
+                .with_route_only(config.route_only)
+                .with_dns_interception(resolver.clone(), crate::tunnix::dns_hijack()),
+        );
+        let staged = super::tcp_server_handler_factory::stage_tcp_server_handler_update(
+            config.protocol.clone(),
+            &selector,
+            &resolver,
+            Some(bind_ip),
+            &self.services,
+        )?;
+        Ok(StagedTcpUpdate {
+            staged,
+            tcp_config,
+            resolver,
+        })
+    }
+
+    pub(crate) fn commit_update(&mut self, update: StagedTcpUpdate) {
+        let handler = update.staged.commit(&mut self.services);
+        let live_resolver = self.live.load().resolver.clone();
+        self.live.store(Arc::new(TcpListenerLive {
+            tcp_config: update.tcp_config,
+            resolver: live_resolver,
+            handler,
+        }));
+    }
+
+    pub(crate) fn listener(&self) -> &Arc<tokio::net::TcpListener> {
+        &self.listener
+    }
+
+    pub(crate) async fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for PersistentTcpHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn run_tcp_server_live(
+    listener: Arc<tokio::net::TcpListener>,
+    live: Arc<arc_swap::ArcSwap<TcpListenerLive>>,
+) -> std::io::Result<()> {
+    let mut tasks = crate::listener_tasks::ListenerTasks::new();
+
+    loop {
+        let accepted = tokio::select! {
+            result = listener.accept() => result,
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+        };
+        let (stream, addr) = match accepted {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some(permit) = crate::resources::try_connection(Some(addr.ip())) else {
+            continue;
+        };
+
+        let snap = live.load_full();
+        if let Err(e) = set_tcp_keepalive(
+            &stream,
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(60),
+        ) {
+            error!("Failed to set TCP keepalive: {e}");
+        }
+
+        if snap.tcp_config.no_delay && let Err(e) = stream.set_nodelay(true) {
+            error!("Failed to set TCP nodelay: {e}");
+        }
+
+        let accept_proxy_protocol = snap.tcp_config.accept_proxy_protocol;
+        let cloned_resolver = snap.resolver.clone();
+        let cloned_handler = snap.handler.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let (effective_addr, wrapped_stream): (SocketAddr, Box<dyn AsyncStream>) =
+                if accept_proxy_protocol {
+                    match super::proxy_protocol::accept_proxy_protocol(stream).await {
+                        Ok((parsed, wrapped)) => (parsed.unwrap_or(addr), wrapped),
+                        Err(e) => {
+                            if crate::tunnix::is_client_gone(&e) {
+                                debug!("{}:{} closed during PROXY header: {}", addr.ip(), addr.port(), e);
+                            } else {
+                                warn!("{}:{} invalid PROXY protocol header: {}", addr.ip(), addr.port(), e);
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    (addr, Box::new(stream))
+                };
+            let meter = crate::tunnix::ConnMeter::new(Some(effective_addr));
+            let stream = crate::tunnix::MeteredStream::new(wrapped_stream, meter.clone());
+            let result = crate::tunnix::meter::scope(
+                meter,
+                process_stream_live(stream, cloned_handler, cloned_resolver),
+            )
+            .await;
+            if let Err(e) = result {
+                if crate::tunnix::is_client_gone(&e) {
+                    debug!("{}:{} closed by client: {}", effective_addr.ip(), effective_addr.port(), e);
+                } else {
+                    warn!("{}:{} finished with error: {}", effective_addr.ip(), effective_addr.port(), e);
+                }
+            } else {
+                debug!("{}:{} finished successfully", effective_addr.ip(), effective_addr.port());
+            }
+        });
+    }
 }
 
 async fn run_tcp_server(
@@ -184,8 +389,19 @@ pub async fn process_stream<AS>(
 where
     AS: AsyncStream + 'static,
 {
+    process_stream_live(stream, server_handler, ResolverSource::Static(resolver)).await
+}
+
+pub(crate) async fn process_stream_live<AS>(
+    stream: AS,
+    server_handler: Arc<dyn TcpServerHandler>,
+    resolver: ResolverSource,
+) -> std::io::Result<()>
+where
+    AS: AsyncStream + 'static,
+{
     let permit = crate::resources::try_stream().ok_or_else(crate::resources::exhausted)?;
-    process_stream_with_permit(
+    process_stream_with_permit_live(
         stream,
         server_handler,
         resolver,
@@ -199,9 +415,27 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
     stream: AS,
     server_handler: Arc<dyn TcpServerHandler>,
     resolver: Arc<dyn Resolver>,
+    permit: crate::resources::BudgetPermit,
+    setup_timeout: Duration,
+) -> std::io::Result<()> {
+    process_stream_with_permit_live(
+        stream,
+        server_handler,
+        ResolverSource::Static(resolver),
+        permit,
+        setup_timeout,
+    )
+    .await
+}
+
+async fn process_stream_with_permit_live<AS: AsyncStream + 'static>(
+    stream: AS,
+    server_handler: Arc<dyn TcpServerHandler>,
+    resolver_source: ResolverSource,
     _permit: crate::resources::BudgetPermit,
     setup_timeout: Duration,
 ) -> std::io::Result<()> {
+    let resolver = resolver_source.load_full();
     let source = stream.peer_addr();
     let setup_server_stream_future =
         timeout(setup_timeout, setup_server_stream(stream, server_handler));
@@ -291,6 +525,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             };
             drop(proxy_selector);
             drop(resolver);
+            drop(resolver_source);
             let Some(TcpClientSetupResult {
                 mut client_stream,
                 early_data,
@@ -405,6 +640,9 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                     return Err(error);
                 }
             };
+            drop(proxy_selector);
+            drop(resolver);
+            drop(resolver_source);
             run_udp_copy(
                 server_stream,
                 client_stream,
@@ -419,10 +657,10 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             proxy_selector,
         } => {
             // Per-destination routing: each packet is routed based on its destination
-            run_udp_routing_with_meter(
+            run_udp_routing_live_with_meter(
                 ServerStream::Targeted(server_stream),
                 proxy_selector,
-                resolver,
+                resolver_source,
                 need_initial_flush,
                 crate::tunnix::meter::current_bound(),
             )
@@ -434,10 +672,10 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             proxy_selector,
         } => {
             // Per-destination routing: each session is routed based on its destination
-            run_udp_routing_with_meter(
+            run_udp_routing_live_with_meter(
                 ServerStream::Session(server_stream),
                 proxy_selector,
-                resolver,
+                resolver_source,
                 need_initial_flush,
                 crate::tunnix::meter::current_bound(),
             )
@@ -445,6 +683,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
         }
         TcpServerSetupResult::Session(session) => {
             drop(resolver);
+            drop(resolver_source);
             session.await;
             Ok(())
         }

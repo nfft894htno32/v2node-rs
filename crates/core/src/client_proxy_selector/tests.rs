@@ -2931,3 +2931,98 @@ async fn mixed_order_route_before_block_cannot_bypass_via_forged_sni_under_route
     assert_eq!(chain_group.tracking().unwrap().0.proxy, "proxy");
     assert_eq!(remote_location.location().to_string(), "allowed.example:443");
 }
+
+#[tokio::test]
+async fn live_selector_and_live_resolver_swap_atomically_under_concurrent_readers() {
+    #[derive(Debug)]
+    struct StaticIpResolver(std::net::IpAddr);
+    impl Resolver for StaticIpResolver {
+        fn resolve_location(&self, location: &NetLocation) -> crate::resolver::ResolveFuture {
+            let addr = SocketAddr::new(self.0, location.port());
+            Box::pin(async move { Ok(vec![addr]) })
+        }
+    }
+
+    let allow_all = Arc::new(ClientProxySelector::new(vec![allow_rule(vec!["0.0.0.0/0"])]));
+    let block_rule = ConnectRule::compiled(
+        Compiler::default()
+            .compile(crate::rules::Expression::DomainSuffix(vec![
+                "blocked.example".into(),
+            ]))
+            .unwrap(),
+        false,
+        ConnectAction::Block,
+    );
+    let block_target = Arc::new(ClientProxySelector::new(vec![
+        block_rule,
+        allow_rule(vec!["0.0.0.0/0"]),
+    ]));
+
+    let live_selector = LiveSelector::new(allow_all);
+    let live_resolver = LiveResolver::new(Arc::new(StaticIpResolver(
+        "192.0.2.10".parse().unwrap(),
+    )));
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let sel = live_selector.clone();
+        let res = live_resolver.clone();
+        tasks.push(tokio::spawn(async move {
+            for _ in 0..100 {
+                let s = sel.load_full();
+                let r = res.load_full();
+                let decision = s
+                    .judge(
+                        NetLocation::from_str("allowed.example:443", None)
+                            .unwrap()
+                            .into(),
+                        &r,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(decision, ConnectDecision::Allow { .. }));
+                let ip = r
+                    .resolve_location(&NetLocation::from_str("host.example:443", None).unwrap())
+                    .await
+                    .unwrap()[0]
+                    .ip();
+                assert!(
+                    ip == "192.0.2.10".parse::<std::net::IpAddr>().unwrap()
+                        || ip == "198.51.100.20".parse::<std::net::IpAddr>().unwrap()
+                );
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    tokio::task::yield_now().await;
+    live_selector.store(block_target);
+    live_resolver.store(Arc::new(StaticIpResolver(
+        "198.51.100.20".parse().unwrap(),
+    )));
+
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    let r_after = live_resolver.load_full();
+    let s_after = live_selector.load_full();
+    let blocked = s_after
+        .judge(
+            NetLocation::from_str("blocked.example:443", None)
+                .unwrap()
+                .into(),
+            &r_after,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(blocked, ConnectDecision::Block));
+    assert_eq!(
+        r_after
+            .resolve_location(&NetLocation::from_str("host.example:443", None).unwrap())
+            .await
+            .unwrap()[0]
+            .ip(),
+        "198.51.100.20".parse::<std::net::IpAddr>().unwrap()
+    );
+}

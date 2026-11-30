@@ -786,9 +786,24 @@ enum DetourTarget {
     },
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_ALLOW_PRIVATE: bool;
+}
+
 fn rules_and_outbounds(info: &NodeInfo, ctx: &BuildContext<'_>) -> (Value, Vec<Value>) {
     // TUNNIX_ALLOW_PRIVATE=1 lifts the private-range block (local testing only).
-    let allow_private = std::env::var("TUNNIX_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
+    let allow_private = std::env::var("TUNNIX_ALLOW_PRIVATE").is_ok_and(|v| v == "1")
+        || {
+            #[cfg(test)]
+            {
+                TEST_ALLOW_PRIVATE.try_with(|v| *v).unwrap_or(false)
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
     let mut rules = if allow_private {
         Vec::new()
     } else {

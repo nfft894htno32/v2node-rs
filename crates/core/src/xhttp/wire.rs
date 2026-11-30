@@ -107,7 +107,7 @@ const PATH_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUM
     .remove(b'=')
     .remove(b'@');
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path {
     pub base: String,
     query: String,

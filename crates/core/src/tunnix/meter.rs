@@ -68,6 +68,13 @@ impl ConnMeter {
     pub fn is_revoked(&self) -> bool {
         self.user.get().is_some_and(|u| u.is_revoked())
     }
+
+    pub async fn notified_revoked(&self) {
+        match self.user.get() {
+            Some(user) => user.notified_revoked().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 /// The current connection's meter (whether or not a user is bound yet).
@@ -294,8 +301,18 @@ pub fn wrap_stream(
 /// Closes a QUIC connection once its user is revoked. Returns when the connection closes.
 pub async fn watch_quic_revocation(connection: quinn::Connection, meter: Arc<ConnMeter>) {
     loop {
+        if meter.is_revoked() {
+            connection.close(0u32.into(), b"user removed");
+            return;
+        }
         tokio::select! {
             _ = connection.closed() => return,
+            _ = meter.notified_revoked() => {
+                if meter.is_revoked() {
+                    connection.close(0u32.into(), b"user removed");
+                    return;
+                }
+            }
             _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
                 if meter.is_revoked() {
                     connection.close(0u32.into(), b"user removed");

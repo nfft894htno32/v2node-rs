@@ -32,7 +32,9 @@ use crate::async_stream::{
     AsyncShutdownMessageExt, AsyncTargetedMessageStream, AsyncWriteMessage,
     AsyncWriteSessionMessage, AsyncWriteSourcedMessage, MessageSessionId,
 };
-use crate::client_proxy_selector::{ClientProxySelector, IngressTarget};
+#[cfg(test)]
+use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{IngressTarget, ResolverSource, SelectorSource};
 use crate::resolver::Resolver;
 use crate::util::allocate_vec;
 
@@ -478,8 +480,9 @@ pub struct UdpRouter<'a> {
 
     last_server_write: Instant,
 
-    selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    selector: SelectorSource,
+    last_selector_ptr: usize,
+    resolver: ResolverSource,
     meter: Option<Arc<crate::tunnix::ConnMeter>>,
     meter_bill_down: bool,
 }
@@ -489,7 +492,7 @@ impl<'a> UdpRouter<'a> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         server: &'a mut ServerStream,
-        selector: Arc<ClientProxySelector>,
+        selector: impl Into<SelectorSource>,
         resolver: Arc<dyn Resolver>,
         need_initial_flush: bool,
     ) -> Self {
@@ -499,29 +502,61 @@ impl<'a> UdpRouter<'a> {
     /// Create a new UDP router with an optional per-connection payload meter.
     pub fn with_meter(
         server: &'a mut ServerStream,
-        selector: Arc<ClientProxySelector>,
+        selector: impl Into<SelectorSource>,
         resolver: Arc<dyn Resolver>,
         need_initial_flush: bool,
         meter: Option<Arc<crate::tunnix::ConnMeter>>,
     ) -> Self {
-        Self::with_meter_mode(server, selector, resolver, need_initial_flush, meter, true)
+        Self::with_meter_mode(
+            server,
+            selector.into(),
+            ResolverSource::Static(resolver),
+            need_initial_flush,
+            meter,
+            true,
+        )
+    }
+
+    pub fn with_sources_meter(
+        server: &'a mut ServerStream,
+        selector: impl Into<SelectorSource>,
+        resolver: impl Into<ResolverSource>,
+        need_initial_flush: bool,
+        meter: Option<Arc<crate::tunnix::ConnMeter>>,
+    ) -> Self {
+        Self::with_meter_mode(
+            server,
+            selector.into(),
+            resolver.into(),
+            need_initial_flush,
+            meter,
+            true,
+        )
     }
 
     /// Create a new UDP router that meters only outbound uplink writes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_uplink_meter(
         server: &'a mut ServerStream,
-        selector: Arc<ClientProxySelector>,
+        selector: impl Into<SelectorSource>,
         resolver: Arc<dyn Resolver>,
         need_initial_flush: bool,
         meter: Option<Arc<crate::tunnix::ConnMeter>>,
     ) -> Self {
-        Self::with_meter_mode(server, selector, resolver, need_initial_flush, meter, false)
+        Self::with_meter_mode(
+            server,
+            selector.into(),
+            ResolverSource::Static(resolver),
+            need_initial_flush,
+            meter,
+            false,
+        )
     }
 
     fn with_meter_mode(
         server: &'a mut ServerStream,
-        selector: Arc<ClientProxySelector>,
-        resolver: Arc<dyn Resolver>,
+        selector: SelectorSource,
+        resolver: ResolverSource,
         need_initial_flush: bool,
         meter: Option<Arc<crate::tunnix::ConnMeter>>,
         meter_bill_down: bool,
@@ -530,6 +565,7 @@ impl<'a> UdpRouter<'a> {
             ServerStream::Targeted(_) => SessionLookup::ByDestination(FxHashMap::default()),
             ServerStream::Session(_) => SessionLookup::BySessionId(FxHashMap::default()),
         };
+        let last_selector_ptr = Arc::as_ptr(&selector.load_full()) as usize;
 
         Self {
             server,
@@ -560,6 +596,7 @@ impl<'a> UdpRouter<'a> {
             expiry_iteration: 0,
             last_server_write: Instant::now(),
             selector,
+            last_selector_ptr,
             resolver,
             meter,
             meter_bill_down,
@@ -1225,7 +1262,13 @@ impl<'a> UdpRouter<'a> {
     /// Start session creation
     #[inline]
     fn start_session_creation(&mut self, cx: &mut Context<'_>, packet: InboundPacket, data: &[u8]) {
-        let mut prepared = match self.selector.prepare(packet.destination.clone().into()) {
+        let selector = self.selector.load_full();
+        let selector_ptr = Arc::as_ptr(&selector) as usize;
+        if selector_ptr != self.last_selector_ptr {
+            self.blocked.clear();
+            self.last_selector_ptr = selector_ptr;
+        }
+        let mut prepared = match selector.prepare(packet.destination.clone().into()) {
             Ok(target) => target,
             Err(error) => {
                 debug!(
@@ -1235,11 +1278,11 @@ impl<'a> UdpRouter<'a> {
                 return;
             }
         };
-        super::ingress::classify_target(&self.selector, &mut prepared, data);
+        super::ingress::classify_target(&selector, &mut prepared, data);
         // The destination alone cannot cache a block that depends on the first datagram.
         let may_depend_on_packet = matches!(
             &prepared,
-            IngressTarget::Forward(target) if self.selector.should_sniff_udp(target)
+            IngressTarget::Forward(target) if selector.should_sniff_udp(target)
         );
         let cache_policy_failure = !may_depend_on_packet
             && matches!(&prepared, IngressTarget::Forward(target) if !target.is_fake_dns());
@@ -1270,8 +1313,7 @@ impl<'a> UdpRouter<'a> {
 
         debug!("Creating session for {}", destination);
 
-        let selector = Arc::clone(&self.selector);
-        let resolver = Arc::clone(&self.resolver);
+        let resolver = self.resolver.load_full();
         let require_ip_reply =
             !selector.fake_dns_enabled() || !self.server.supports_hostname_source();
 
@@ -1640,9 +1682,10 @@ impl UdpRouter<'_> {
 }
 
 /// Run per-destination routing for any server UDP stream type.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run_udp_routing(
     server: ServerStream,
-    selector: Arc<ClientProxySelector>,
+    selector: impl Into<SelectorSource>,
     resolver: Arc<dyn Resolver>,
     need_initial_flush: bool,
 ) -> io::Result<()> {
@@ -1652,7 +1695,7 @@ pub async fn run_udp_routing(
 /// Run per-destination routing with optional net payload metering.
 pub async fn run_udp_routing_with_meter(
     mut server: ServerStream,
-    selector: Arc<ClientProxySelector>,
+    selector: impl Into<SelectorSource>,
     resolver: Arc<dyn Resolver>,
     need_initial_flush: bool,
     meter: Option<Arc<crate::tunnix::ConnMeter>>,
@@ -1663,10 +1706,52 @@ pub async fn run_udp_routing_with_meter(
     result
 }
 
+/// Run per-destination routing with live selector/resolver sources and optional net payload metering.
+pub async fn run_udp_routing_live_with_meter(
+    mut server: ServerStream,
+    selector: impl Into<SelectorSource>,
+    resolver: impl Into<ResolverSource>,
+    need_initial_flush: bool,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
+) -> io::Result<()> {
+    let result = UdpRouter::with_sources_meter(
+        &mut server,
+        selector,
+        resolver,
+        need_initial_flush,
+        meter,
+    )
+    .await;
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, server.shutdown_message()).await;
+    result
+}
+
+/// Run per-destination routing with live selector/resolver sources and optional uplink-only metering.
+pub async fn run_udp_routing_live_with_uplink_meter(
+    mut server: ServerStream,
+    selector: impl Into<SelectorSource>,
+    resolver: impl Into<ResolverSource>,
+    need_initial_flush: bool,
+    meter: Option<Arc<crate::tunnix::ConnMeter>>,
+) -> io::Result<()> {
+    let result = UdpRouter::with_meter_mode(
+        &mut server,
+        selector.into(),
+        resolver.into(),
+        need_initial_flush,
+        meter,
+        false,
+    )
+    .await;
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, server.shutdown_message()).await;
+    result
+}
+
 /// Run per-destination routing with optional uplink-only net payload metering.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run_udp_routing_with_uplink_meter(
     mut server: ServerStream,
-    selector: Arc<ClientProxySelector>,
+    selector: impl Into<SelectorSource>,
     resolver: Arc<dyn Resolver>,
     need_initial_flush: bool,
     meter: Option<Arc<crate::tunnix::ConnMeter>>,

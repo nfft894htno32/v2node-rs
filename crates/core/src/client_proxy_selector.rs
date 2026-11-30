@@ -1,5 +1,132 @@
 use log::debug;
 
+/// Lock-free hot-swappable handle to a [`ClientProxySelector`].
+#[derive(Clone, Debug)]
+pub struct LiveSelector(Arc<arc_swap::ArcSwap<ClientProxySelector>>);
+
+impl LiveSelector {
+    pub fn new(selector: Arc<ClientProxySelector>) -> Self {
+        Self(Arc::new(arc_swap::ArcSwap::from(selector)))
+    }
+
+    pub fn load(&self) -> arc_swap::Guard<Arc<ClientProxySelector>> {
+        self.0.load()
+    }
+
+    pub fn load_full(&self) -> Arc<ClientProxySelector> {
+        self.0.load_full()
+    }
+
+    pub fn store(&self, selector: Arc<ClientProxySelector>) {
+        self.0.store(selector);
+    }
+}
+
+impl From<Arc<ClientProxySelector>> for LiveSelector {
+    fn from(selector: Arc<ClientProxySelector>) -> Self {
+        Self::new(selector)
+    }
+}
+
+/// Either a static or live-swappable [`ClientProxySelector`] source.
+#[derive(Clone, Debug)]
+pub enum SelectorSource {
+    Static(Arc<ClientProxySelector>),
+    Live(LiveSelector),
+}
+
+impl SelectorSource {
+    pub fn load_full(&self) -> Arc<ClientProxySelector> {
+        match self {
+            Self::Static(selector) => Arc::clone(selector),
+            Self::Live(live) => live.load_full(),
+        }
+    }
+}
+
+impl From<Arc<ClientProxySelector>> for SelectorSource {
+    fn from(selector: Arc<ClientProxySelector>) -> Self {
+        Self::Static(selector)
+    }
+}
+
+impl From<LiveSelector> for SelectorSource {
+    fn from(live: LiveSelector) -> Self {
+        Self::Live(live)
+    }
+}
+
+/// Sized wrapper for `Arc<dyn Resolver>` so it can be stored in `ArcSwap`.
+#[derive(Clone)]
+pub struct SharedResolver(pub Arc<dyn Resolver>);
+
+impl std::fmt::Debug for SharedResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedResolver").finish_non_exhaustive()
+    }
+}
+
+/// Lock-free hot-swappable handle to an `Arc<dyn Resolver>`.
+#[derive(Clone, Debug)]
+pub struct LiveResolver(Arc<arc_swap::ArcSwap<SharedResolver>>);
+
+impl LiveResolver {
+    pub fn new(resolver: Arc<dyn Resolver>) -> Self {
+        Self(Arc::new(arc_swap::ArcSwap::from_pointee(SharedResolver(resolver))))
+    }
+
+    pub fn load_full(&self) -> Arc<dyn Resolver> {
+        Arc::clone(&self.0.load().0)
+    }
+
+    pub fn store(&self, resolver: Arc<dyn Resolver>) {
+        self.0.store(Arc::new(SharedResolver(resolver)));
+    }
+}
+
+impl From<Arc<dyn Resolver>> for LiveResolver {
+    fn from(resolver: Arc<dyn Resolver>) -> Self {
+        Self::new(resolver)
+    }
+}
+
+/// Either a static or live-swappable DNS [`Resolver`] source.
+#[derive(Clone)]
+pub enum ResolverSource {
+    Static(Arc<dyn Resolver>),
+    Live(LiveResolver),
+}
+
+impl ResolverSource {
+    pub fn load_full(&self) -> Arc<dyn Resolver> {
+        match self {
+            Self::Static(resolver) => Arc::clone(resolver),
+            Self::Live(live) => live.load_full(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ResolverSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(_) => f.debug_tuple("ResolverSource::Static").finish_non_exhaustive(),
+            Self::Live(live) => f.debug_tuple("ResolverSource::Live").field(live).finish(),
+        }
+    }
+}
+
+impl From<Arc<dyn Resolver>> for ResolverSource {
+    fn from(resolver: Arc<dyn Resolver>) -> Self {
+        Self::Static(resolver)
+    }
+}
+
+impl From<LiveResolver> for ResolverSource {
+    fn from(live: LiveResolver) -> Self {
+        Self::Live(live)
+    }
+}
+
 #[cfg(test)]
 #[path = "../benches/selector_measurement.rs"]
 mod measurement_bench;

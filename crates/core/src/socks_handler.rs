@@ -8,9 +8,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
+};
 use crate::resolver::Resolver;
-use crate::routing::{ServerStream, run_udp_routing};
+use crate::routing::{ServerStream, run_udp_routing_live_with_meter};
 use crate::socks5_udp_relay::Socks5UdpRelayStream;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
@@ -50,8 +52,10 @@ pub struct SocksTcpServerHandler {
     bind_ip: IpAddr,
     /// Proxy selector for outbound connections
     proxy_selector: Arc<ClientProxySelector>,
+    live_selector: Option<LiveSelector>,
     /// DNS resolver
     resolver: Arc<dyn Resolver>,
+    live_resolver: Option<LiveResolver>,
 }
 
 impl SocksTcpServerHandler {
@@ -75,7 +79,33 @@ impl SocksTcpServerHandler {
             udp_enabled,
             bind_ip,
             proxy_selector,
+            live_selector: None,
             resolver,
+            live_resolver: None,
+        }
+    }
+
+    pub(crate) fn with_live(
+        mut self,
+        live_selector: Option<LiveSelector>,
+        live_resolver: Option<LiveResolver>,
+    ) -> Self {
+        self.live_selector = live_selector;
+        self.live_resolver = live_resolver;
+        self
+    }
+
+    fn selector_source(&self) -> SelectorSource {
+        match &self.live_selector {
+            Some(live) => SelectorSource::Live(live.clone()),
+            None => SelectorSource::Static(self.proxy_selector.clone()),
+        }
+    }
+
+    fn resolver_source(&self) -> ResolverSource {
+        match &self.live_resolver {
+            Some(live) => ResolverSource::Live(live.clone()),
+            None => ResolverSource::Static(self.resolver.clone()),
         }
     }
 }
@@ -92,11 +122,11 @@ impl TcpServerHandler for SocksTcpServerHandler {
         } else {
             None
         };
-        setup_socks_server_stream_inner(
+        setup_socks_server_stream_with_sources(
             self.auth_info.as_ref(),
             udp_bind_ip,
-            &self.proxy_selector,
-            &self.resolver,
+            &self.selector_source(),
+            &self.resolver_source(),
             server_stream,
             stream_reader,
         )
@@ -126,6 +156,25 @@ pub async fn setup_socks_server_stream_inner(
     udp_bind_ip: Option<IpAddr>,
     proxy_selector: &Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
+    server_stream: Box<dyn AsyncStream>,
+    stream_reader: StreamReader,
+) -> std::io::Result<TcpServerSetupResult> {
+    setup_socks_server_stream_with_sources(
+        auth_info,
+        udp_bind_ip,
+        &SelectorSource::Static(proxy_selector.clone()),
+        &ResolverSource::Static(resolver.clone()),
+        server_stream,
+        stream_reader,
+    )
+    .await
+}
+
+async fn setup_socks_server_stream_with_sources(
+    auth_info: Option<&(String, String)>,
+    udp_bind_ip: Option<IpAddr>,
+    proxy_selector: &SelectorSource,
+    resolver: &ResolverSource,
     mut server_stream: Box<dyn AsyncStream>,
     mut stream_reader: StreamReader,
 ) -> std::io::Result<TcpServerSetupResult> {
@@ -352,7 +401,7 @@ pub async fn setup_socks_server_stream_inner(
                     remote_location: destination,
                     stream: Box::new(uot_v2_stream),
                     need_initial_flush: false,
-                    proxy_selector: proxy_selector.clone(),
+                    proxy_selector: proxy_selector.load_full(),
                 });
             } else {
                 // V2 Non-connect mode: Same as V1 (multi-destination)
@@ -383,7 +432,7 @@ pub async fn setup_socks_server_stream_inner(
         connection_success_response: Some(connection_success_response.to_vec().into_boxed_slice()),
         connection_failure_response: Some(connect_failure_response),
         initial_remote_data: stream_reader.unparsed_data_owned(),
-        proxy_selector: proxy_selector.clone(),
+        proxy_selector: proxy_selector.load_full(),
     })
 }
 
@@ -392,8 +441,8 @@ pub async fn setup_socks_server_stream_inner(
 /// Takes ownership of `server_stream` for use in the spawned UDP relay task.
 async fn handle_udp_associate(
     bind_ip: IpAddr,
-    proxy_selector: &Arc<ClientProxySelector>,
-    resolver: &Arc<dyn Resolver>,
+    proxy_selector: &SelectorSource,
+    resolver: &ResolverSource,
     mut server_stream: Box<dyn AsyncStream>,
     stream_reader: &mut StreamReader,
 ) -> std::io::Result<TcpServerSetupResult> {
@@ -510,15 +559,15 @@ fn build_udp_associate_response(bound_addr: SocketAddr) -> Vec<u8> {
 async fn run_udp_associate(
     mut tcp_stream: Box<dyn AsyncStream>,
     relay_stream: Socks5UdpRelayStream,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    proxy_selector: SelectorSource,
+    resolver: ResolverSource,
 ) -> std::io::Result<()> {
     let server_stream: Box<dyn crate::async_stream::AsyncTargetedMessageStream> =
         Box::new(relay_stream);
 
     // Runs per-destination routing in parallel with TCP monitoring.
     tokio::select! {
-        result = run_udp_routing(ServerStream::Targeted(server_stream), proxy_selector, resolver, false) => {
+        result = run_udp_routing_live_with_meter(ServerStream::Targeted(server_stream), proxy_selector, resolver, false, None) => {
             result
         }
         _ = monitor_tcp_close(&mut tcp_stream) => {

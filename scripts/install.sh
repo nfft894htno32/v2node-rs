@@ -34,6 +34,119 @@ green() { printf '\033[32m%s\033[0m\n' "$*"; }
 yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
 die() { red "Error: $*" >&2; exit 1; }
 
+normalize_sha256_hex() {
+    local raw="${1:-}"
+    raw="${raw//$'\r'/}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+    [[ "$raw" =~ ^[0-9a-f]{64}$ ]] || die "invalid SHA256 checksum"
+    printf '%s\n' "$raw"
+}
+
+parse_sha256_file() {
+    local file="$1"
+    local expected_name="${2:-}"
+    [[ -f "$file" ]] || die "missing SHA256 checksum file: $file"
+
+    local bsd_re='^SHA256[[:space:]]*\(([^)]+)\)[[:space:]]*=[[:space:]]*([0-9A-Fa-f]{64})$'
+    local gnu_re='^([0-9A-Fa-f]{64})([[:space:]]+[* ]?(.+))?$'
+    local line="" raw_hex="" entry_file="" entry_base="" digest=""
+    local has_named=0
+    local -a entry_hashes=()
+    local -a entry_files=()
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line//$'\r'/}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -n "$line" ]] || continue
+        [[ "$line" == \#* ]] && continue
+
+        raw_hex=""
+        entry_file=""
+        if [[ "$line" =~ $bsd_re ]]; then
+            entry_file="${BASH_REMATCH[1]:-}"
+            entry_file="${entry_file#"${entry_file%%[![:space:]]*}"}"
+            entry_file="${entry_file%"${entry_file##*[![:space:]]}"}"
+            [[ -n "$entry_file" ]] || die "invalid SHA256 checksum in $file"
+            raw_hex="${BASH_REMATCH[2]:-}"
+        elif [[ "$line" =~ $gnu_re ]]; then
+            raw_hex="${BASH_REMATCH[1]:-}"
+            entry_file="${BASH_REMATCH[3]:-}"
+            entry_file="${entry_file#"${entry_file%%[![:space:]]*}"}"
+            entry_file="${entry_file%"${entry_file##*[![:space:]]}"}"
+        else
+            die "invalid SHA256 checksum in $file"
+        fi
+
+        digest="$(normalize_sha256_hex "$raw_hex")"
+        entry_base=""
+        if [[ -n "$entry_file" ]]; then
+            entry_base="$(basename -- "${entry_file#./}")"
+            has_named=1
+        fi
+        entry_hashes+=("$digest")
+        entry_files+=("$entry_base")
+    done < "$file"
+
+    local count="${#entry_hashes[@]}"
+    [[ $count -gt 0 ]] || die "empty SHA256 checksum file: $file"
+
+    if [[ $count -eq 1 ]]; then
+        printf '%s\n' "${entry_hashes[0]}"
+        return 0
+    fi
+
+    local expected_base=""
+    if [[ -n "$expected_name" ]]; then
+        expected_base="$(basename -- "${expected_name#./}")"
+    fi
+
+    local i=0 chosen=""
+    if [[ -n "$expected_base" && $has_named -eq 1 ]]; then
+        local -a matched_hashes=()
+        local -a bare_hashes=()
+        for ((i = 0; i < count; i++)); do
+            if [[ "${entry_files[$i]}" == "$expected_base" ]]; then
+                matched_hashes+=("${entry_hashes[$i]}")
+            elif [[ -z "${entry_files[$i]}" ]]; then
+                bare_hashes+=("${entry_hashes[$i]}")
+            fi
+        done
+        if [[ ${#matched_hashes[@]} -eq 0 ]]; then
+            die "missing SHA256 checksum for $expected_base in $file"
+        fi
+        chosen="${matched_hashes[0]}"
+        for ((i = 1; i < ${#matched_hashes[@]}; i++)); do
+            [[ "${matched_hashes[$i]}" == "$chosen" ]] || die "conflicting SHA256 checksums in $file"
+        done
+        for ((i = 0; i < ${#bare_hashes[@]}; i++)); do
+            [[ "${bare_hashes[$i]}" == "$chosen" ]] || die "conflicting SHA256 checksums in $file"
+        done
+        printf '%s\n' "$chosen"
+        return 0
+    fi
+
+    chosen="${entry_hashes[0]}"
+    for ((i = 1; i < count; i++)); do
+        [[ "${entry_hashes[$i]}" == "$chosen" ]] || die "conflicting SHA256 checksums in $file"
+    done
+    printf '%s\n' "$chosen"
+}
+
+compute_sha256() {
+    local file="$1" out=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum "$file")" || die "failed to compute SHA256 checksum"
+    elif command -v shasum >/dev/null 2>&1; then
+        out="$(shasum -a 256 "$file")" || die "failed to compute SHA256 checksum"
+    else
+        die "SHA256 verification requires sha256sum or shasum"
+    fi
+    normalize_sha256_hex "${out%%[[:space:]]*}"
+}
+
 PANEL="" API_HOST="" NODE_ID="" API_KEY="" NODE_TYPE="" MODE="" VERSION="" REPLACE=0 BBR=0 YES=0 UPDATE_ONLY=0
 
 while [[ $# -gt 0 ]]; do
@@ -199,18 +312,30 @@ EOF
 else
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    url="https://github.com/$REPO/releases/download/$VERSION/tunnix-node-linux-$ARCH.tar.gz"
+    archive_name="tunnix-node-linux-$ARCH.tar.gz"
+    url="https://github.com/$REPO/releases/download/$VERSION/$archive_name"
+    expected_sha=""
     if [[ -n "${TUNNIX_LOCAL_TARBALL:-}" ]]; then
-        # Testing: install from a local build instead of GitHub.
+        # Testing: install from a local build instead of GitHub (fail-closed SHA256 required).
+        [[ -f "$TUNNIX_LOCAL_TARBALL" ]] || die "local tarball not found: $TUNNIX_LOCAL_TARBALL"
         cp "$TUNNIX_LOCAL_TARBALL" "$tmp/tn.tar.gz"
+        if [[ -n "${TUNNIX_TARBALL_SHA256:-}" ]]; then
+            expected_sha="$(normalize_sha256_hex "$TUNNIX_TARBALL_SHA256")"
+        elif [[ -f "${TUNNIX_LOCAL_TARBALL}.sha256" ]]; then
+            expected_sha="$(parse_sha256_file "${TUNNIX_LOCAL_TARBALL}.sha256" "$(basename -- "$TUNNIX_LOCAL_TARBALL")")"
+        else
+            die "TUNNIX_LOCAL_TARBALL requires TUNNIX_TARBALL_SHA256 or ${TUNNIX_LOCAL_TARBALL}.sha256"
+        fi
     else
         yellow "Downloading $url"
         curl -fL --retry 3 -o "$tmp/tn.tar.gz" "$url" || die "download failed"
+        curl -fsSL -o "$tmp/tn.tar.gz.sha256" "$url.sha256" || die "failed to download SHA256 checksum ($url.sha256)"
+        expected_sha="$(parse_sha256_file "$tmp/tn.tar.gz.sha256" "$archive_name")"
     fi
-    if [[ -z "${TUNNIX_LOCAL_TARBALL:-}" ]] && curl -fsSL -o "$tmp/tn.tar.gz.sha256" "$url.sha256"; then
-        (cd "$tmp" && echo "$(cut -d' ' -f1 tn.tar.gz.sha256)  tn.tar.gz" | sha256sum -c - >/dev/null) || die "SHA256 checksum mismatch"
-    fi
-    tar -xzf "$tmp/tn.tar.gz" -C "$tmp"
+    actual_sha="$(compute_sha256 "$tmp/tn.tar.gz")"
+    [[ "$actual_sha" == "$expected_sha" ]] || die "SHA256 checksum mismatch (expected $expected_sha, got $actual_sha)"
+    tar -xzf "$tmp/tn.tar.gz" -C "$tmp" || die "failed to extract tarball"
+    [[ -f "$tmp/tunnix-node" ]] || die "archive missing tunnix-node binary"
     install -d "$BIN_DIR"
     install -m 755 "$tmp/tunnix-node" "$BIN_DIR/tunnix-node"
     cat > "/etc/systemd/system/$NAME.service" <<EOF

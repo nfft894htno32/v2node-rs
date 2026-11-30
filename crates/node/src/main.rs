@@ -175,7 +175,11 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
         }
         info!("core config ready at {}", core.path().display());
         let core_path = core.path().display().to_string();
-        let served = tokio::spawn(async move { shoes::tunnix::run_server(vec![core_path]).await })
+        let reload_rx = core.subscribe_reload();
+        core.mark_started();
+        let served = tokio::spawn(async move {
+            shoes::tunnix::run_server_with_reload(vec![core_path], reload_rx).await
+        })
             .await
             .map_err(anyhow::Error::from)
             .and_then(|res| res.map_err(anyhow::Error::from));

@@ -4,7 +4,7 @@ use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -83,13 +83,11 @@ tokio::task_local! {
     static CONNECTION_MEMORY: RefCell<Option<BudgetPermit>>;
 }
 
-/// Quinn replaces connection pollers on rebind, so this wrapper deliberately
-/// exposes no rebinding API. Reload creates fresh endpoints instead.
 #[derive(Debug)]
 pub(crate) struct QuicEndpoint {
     inner: quinn::Endpoint,
     // Transport windows belong to this endpoint, not the latest config generation.
-    memory_bytes: usize,
+    memory_bytes: AtomicUsize,
     _driver_retirement: Option<DropGuard>,
 }
 
@@ -165,9 +163,17 @@ impl QuicEndpoint {
         )
         .map(|inner| Self {
             inner,
-            memory_bytes,
+            memory_bytes: AtomicUsize::new(memory_bytes),
             _driver_retirement: retirement,
         })
+    }
+
+    pub fn set_memory_bytes(&self, memory_bytes: usize) {
+        self.memory_bytes.store(memory_bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_server_config(&self, config: Option<quinn::ServerConfig>) {
+        self.inner.set_server_config(config);
     }
 
     pub fn set_default_client_config(&mut self, config: quinn::ClientConfig) {
@@ -175,8 +181,9 @@ impl QuicEndpoint {
     }
 
     pub fn connect(&self, address: SocketAddr, name: &str) -> io::Result<quinn::Connecting> {
-        let memory = crate::resources::try_quic_memory(self.memory_bytes)
-            .ok_or_else(|| crate::resources::quic_memory_exhausted(self.memory_bytes))?;
+        let memory_bytes = self.memory_bytes.load(Ordering::Relaxed);
+        let memory = crate::resources::try_quic_memory(memory_bytes)
+            .ok_or_else(|| crate::resources::quic_memory_exhausted(memory_bytes))?;
         self.connect_with_memory(address, name, memory)
     }
 
@@ -194,7 +201,7 @@ impl QuicEndpoint {
     pub async fn accept(&self) -> Option<Incoming> {
         self.inner.accept().await.map(|inner| Incoming {
             inner,
-            memory_bytes: self.memory_bytes,
+            memory_bytes: self.memory_bytes.load(Ordering::Relaxed),
         })
     }
 

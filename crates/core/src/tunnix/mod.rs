@@ -150,6 +150,14 @@ pub async fn run_server(config_paths: Vec<String>) -> io::Result<()> {
     crate::process::run(config_paths, false, false).await
 }
 
+/// Runs the shoes server runtime with an explicit cross-platform watch reload channel.
+pub async fn run_server_with_reload(
+    config_paths: Vec<String>,
+    reload: tokio::sync::watch::Receiver<u64>,
+) -> io::Result<()> {
+    crate::process::run_with_reload(config_paths, false, false, Some(reload)).await
+}
+
 /// Validates config files without starting servers.
 pub async fn check_config(config_paths: Vec<String>) -> io::Result<()> {
     crate::process::run(config_paths, true, false).await

@@ -91,7 +91,7 @@ impl Registry {
                     });
                     let lock = if let Some(worker) = replacing {
                         registry.replacements.get_mut().push(worker.clone());
-                        *source.material.write() = worker.source.material.read().clone();
+                        source.material.store(worker.source.material.load_full());
                         worker.lock.as_ref().expect("ACME storage lease").clone()
                     } else {
                         Arc::new(acme::lock_state(config).map_err(|error| {

@@ -44,6 +44,7 @@ pub struct User {
     spec_speed_limit: AtomicU32,
     device_limit: AtomicU32,
     revoked: AtomicBool,
+    revoked_notify: tokio::sync::Notify,
     bucket: Mutex<Bucket>,
     /// IPs seen in the current `/alive` window -> `true` if admitted via `previous_online` grace.
     online: Mutex<HashMap<IpAddr, bool>>,
@@ -68,6 +69,7 @@ impl User {
             spec_speed_limit: AtomicU32::new(spec.speed_limit),
             device_limit: AtomicU32::new(spec.device_limit),
             revoked: AtomicBool::new(false),
+            revoked_notify: tokio::sync::Notify::new(),
             bucket: Mutex::new(Bucket {
                 tokens: 0.0,
                 last: Instant::now(),
@@ -120,6 +122,22 @@ impl User {
     #[inline]
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.revoked_notify.notify_waiters();
+    }
+
+    pub(crate) async fn notified_revoked(&self) {
+        if self.is_revoked() {
+            return;
+        }
+        let notified = self.revoked_notify.notified();
+        if self.is_revoked() {
+            return;
+        }
+        notified.await;
     }
 
     #[inline]
@@ -382,7 +400,7 @@ impl UserStore {
                 .get(uuid.as_ref())
                 .is_some_and(|u| Arc::ptr_eq(u, user));
             if !kept {
-                user.revoked.store(true, Ordering::Relaxed);
+                user.revoke();
                 retired.push(user.clone());
                 if !next.by_uuid.contains_key(uuid.as_ref()) {
                     stats.removed += 1;
@@ -637,7 +655,7 @@ impl UserStore {
             if user.uid != uid {
                 continue;
             }
-            user.revoked.store(true, Ordering::Relaxed);
+            user.revoke();
             retired.push(user.clone());
             let fresh = Arc::new(User::new(&user.to_spec(), node_limit));
             if let Some(bytes) = fresh.uuid_bytes {
@@ -663,7 +681,7 @@ impl UserStore {
         self.generation.fetch_add(1, Ordering::Release);
         drop(_guard);
         for user in old.by_uuid.values() {
-            user.revoked.store(true, Ordering::Relaxed);
+            user.revoke();
         }
         if !old.by_uuid.is_empty() {
             self.retired.lock().extend(old.by_uuid.values().cloned());

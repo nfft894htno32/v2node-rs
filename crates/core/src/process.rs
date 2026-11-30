@@ -1,14 +1,18 @@
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify::RecommendedWatcher;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::address::NetLocation;
-use crate::config::ResolvedConfig;
-use crate::config::{self, BindLocation, Config, ValidatedConfigs};
+use crate::config::{
+    self, BindLocation, Config, ResolvedConfig, ResolvedServerConfig, ValidatedConfigs,
+};
 use crate::dns::{self, DnsRegistry};
 use crate::option_util::OneOrSome;
 use crate::resources;
@@ -457,6 +461,439 @@ impl Drop for RunningServers {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ListenerKey {
+    Tcp(SocketAddr),
+    TcpEphemeral(u64),
+    Unix(PathBuf),
+    Quic {
+        addr: SocketAddr,
+        variant: crate::quic_server::QuicVariant,
+        salamander: Option<String>,
+        num_endpoints: usize,
+    },
+    SsUdp {
+        addr: SocketAddr,
+        cipher_name: &'static str,
+        psk_digest: [u8; 32],
+    },
+}
+
+#[derive(Clone)]
+enum BindTarget {
+    Addr(SocketAddr),
+    Unix(PathBuf),
+}
+
+struct DesiredListener<'a> {
+    key: ListenerKey,
+    config: &'a ResolvedServerConfig,
+    target: BindTarget,
+    resolver: std::sync::Arc<dyn crate::resolver::Resolver>,
+}
+
+enum ActiveListener {
+    Tcp(crate::tcp::tcp_server::PersistentTcpHandle),
+    #[cfg(unix)]
+    Unix(JoinHandle<()>),
+    Quic(crate::quic_server::PersistentQuicHandle),
+    SsUdp(crate::tunnix::ss_udp::SsUdpLiveHandle),
+}
+
+impl ActiveListener {
+    async fn stop(self) {
+        match self {
+            Self::Tcp(handle) => handle.stop().await,
+            #[cfg(unix)]
+            Self::Unix(task) => {
+                task.abort();
+                let _ = task.await;
+            }
+            Self::Quic(handle) => handle.stop().await,
+            Self::SsUdp(handle) => handle.stop().await,
+        }
+    }
+}
+
+enum StagedUpdate {
+    Tcp(ListenerKey, crate::tcp::tcp_server::StagedTcpUpdate),
+    Quic(ListenerKey, crate::quic_server::StagedQuicUpdate),
+    SsUdp(ListenerKey, crate::tunnix::ss_udp::StagedSsUdpUpdate),
+}
+
+struct PlannedDiff {
+    reused_updates: Vec<StagedUpdate>,
+    removed_keys: Vec<ListenerKey>,
+    new_keys: HashSet<ListenerKey>,
+}
+
+#[derive(Default)]
+struct ActiveListeners {
+    entries: HashMap<ListenerKey, ActiveListener>,
+    next_ephemeral_id: u64,
+}
+
+impl ActiveListeners {
+    fn collect_desired<'a>(
+        &mut self,
+        prepared: &'a mut PreparedServers,
+    ) -> io::Result<Vec<DesiredListener<'a>>> {
+        let mut desired = Vec::new();
+        let mut seen = HashSet::new();
+        for resolved in &prepared.validated.configs {
+            let ResolvedConfig::Server(server) = resolved;
+            let resolver = prepared.dns.get_for_server(server.dns.as_ref());
+            match (&server.transport, &server.bind_location) {
+                (config::Transport::Tcp, BindLocation::Address(addresses)) => {
+                    for address in addresses.iter() {
+                        for addr in address.to_socket_addrs()? {
+                            let key = if addr.port() == 0 {
+                                self.next_ephemeral_id = self.next_ephemeral_id.wrapping_add(1);
+                                ListenerKey::TcpEphemeral(self.next_ephemeral_id)
+                            } else {
+                                ListenerKey::Tcp(addr)
+                            };
+                            if !seen.insert(key.clone()) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AddrInUse,
+                                    format!("duplicate TCP listener at {addr}"),
+                                ));
+                            }
+                            desired.push(DesiredListener {
+                                key,
+                                config: server,
+                                target: BindTarget::Addr(addr),
+                                resolver: resolver.clone(),
+                            });
+                        }
+                    }
+                }
+                (config::Transport::Tcp, BindLocation::Path(path)) => {
+                    let key = ListenerKey::Unix(path.clone());
+                    if !seen.insert(key.clone()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            format!("duplicate Unix listener at {}", path.display()),
+                        ));
+                    }
+                    desired.push(DesiredListener {
+                        key,
+                        config: server,
+                        target: BindTarget::Unix(path.clone()),
+                        resolver,
+                    });
+                }
+                (config::Transport::Quic, BindLocation::Address(addresses)) => {
+                    let variant = crate::quic_server::QuicVariant::from_protocol(&server.protocol);
+                    let raw_endpoints = server
+                        .quic_settings
+                        .as_ref()
+                        .map_or(1, |q| q.num_endpoints);
+                    let reuse_port = cfg!(all(
+                        unix,
+                        not(any(target_os = "solaris", target_os = "illumos"))
+                    ));
+                    let num_endpoints = if reuse_port {
+                        raw_endpoints
+                    } else {
+                        raw_endpoints.min(1)
+                    };
+                    for address in addresses.iter() {
+                        for addr in address.to_socket_addrs()? {
+                            let salamander = crate::tunnix::salamander_for(&addr);
+                            let key = ListenerKey::Quic {
+                                addr,
+                                variant,
+                                salamander,
+                                num_endpoints,
+                            };
+                            if !seen.insert(key.clone()) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AddrInUse,
+                                    format!("duplicate QUIC listener at {addr}"),
+                                ));
+                            }
+                            desired.push(DesiredListener {
+                                key,
+                                config: server,
+                                target: BindTarget::Addr(addr),
+                                resolver: resolver.clone(),
+                            });
+                        }
+                    }
+                }
+                (config::Transport::Udp, BindLocation::Address(addresses)) => {
+                    let (cipher, psk_digest) = crate::tunnix::ss_udp::listener_key_parts(server)?;
+                    let cipher_name = cipher.name();
+                    for address in addresses.iter() {
+                        for addr in address.to_socket_addrs()? {
+                            let key = ListenerKey::SsUdp {
+                                addr,
+                                cipher_name,
+                                psk_digest,
+                            };
+                            if !seen.insert(key.clone()) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AddrInUse,
+                                    format!("duplicate Shadowsocks UDP listener at {addr}"),
+                                ));
+                            }
+                            desired.push(DesiredListener {
+                                key,
+                                config: server,
+                                target: BindTarget::Addr(addr),
+                                resolver: resolver.clone(),
+                            });
+                        }
+                    }
+                }
+                (_, BindLocation::Unspecified {}) => {
+                    return Err(io::Error::other("listener requires an address"));
+                }
+                (config::Transport::Quic, BindLocation::Path(_)) => {
+                    return Err(io::Error::other(
+                        "Cannot listen on path, QUIC does not have unix domain socket support",
+                    ));
+                }
+                (config::Transport::Udp, BindLocation::Path(_)) => {
+                    return Err(io::Error::other("Shadowsocks UDP needs an address"));
+                }
+            }
+        }
+        Ok(desired)
+    }
+
+    fn plan_diff(&self, desired: &[DesiredListener<'_>]) -> io::Result<PlannedDiff> {
+        let desired_keys: HashSet<ListenerKey> =
+            desired.iter().map(|entry| entry.key.clone()).collect();
+        let mut reused_updates = Vec::new();
+        let mut new_keys = HashSet::new();
+
+        for item in desired {
+            match self.entries.get(&item.key) {
+                Some(ActiveListener::Tcp(handle)) => {
+                    let BindTarget::Addr(addr) = item.target else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "TCP listener target mismatch",
+                        ));
+                    };
+                    let staged = handle.prepare_update(item.config, addr.ip(), item.resolver.clone())?;
+                    reused_updates.push(StagedUpdate::Tcp(item.key.clone(), staged));
+                }
+                Some(ActiveListener::Quic(handle)) => {
+                    let BindTarget::Addr(addr) = item.target else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "QUIC listener target mismatch",
+                        ));
+                    };
+                    let staged = handle.prepare_update(addr, item.config, item.resolver.clone())?;
+                    reused_updates.push(StagedUpdate::Quic(item.key.clone(), staged));
+                }
+                Some(ActiveListener::SsUdp(handle)) => {
+                    let staged = handle.prepare_update(item.config, item.resolver.clone())?;
+                    reused_updates.push(StagedUpdate::SsUdp(item.key.clone(), staged));
+                }
+                #[cfg(unix)]
+                Some(ActiveListener::Unix(_)) => {
+                    // Unix socket listeners rebind when their config changes.
+                    new_keys.insert(item.key.clone());
+                }
+                None => {
+                    new_keys.insert(item.key.clone());
+                }
+            }
+        }
+
+        let removed_keys = self
+            .entries
+            .keys()
+            .filter(|key| !desired_keys.contains(*key) || new_keys.contains(*key))
+            .cloned()
+            .collect();
+
+        Ok(PlannedDiff {
+            reused_updates,
+            removed_keys,
+            new_keys,
+        })
+    }
+
+    async fn stop_keys(&mut self, keys: &[ListenerKey]) {
+        for key in keys {
+            if let Some(listener) = self.entries.remove(key) {
+                listener.stop().await;
+            }
+        }
+    }
+
+    async fn stop_all(&mut self) {
+        let drained: Vec<_> = self.entries.drain().map(|(_, listener)| listener).collect();
+        for listener in drained {
+            listener.stop().await;
+        }
+    }
+
+    async fn spawn_one(
+        item: &DesiredListener<'_>,
+        admission: CancellationToken,
+        quic_retirements: &crate::listener_tasks::QuicRetirements,
+    ) -> io::Result<ActiveListener> {
+        match (&item.key, &item.target) {
+            (ListenerKey::Tcp(_) | ListenerKey::TcpEphemeral(_), BindTarget::Addr(addr)) => {
+                let listener = std::sync::Arc::new(crate::socket_util::new_tcp_listener(
+                    *addr, 4096, None,
+                )?);
+                let handle = crate::tcp::tcp_server::PersistentTcpHandle::spawn(
+                    listener,
+                    item.config,
+                    addr.ip(),
+                    item.resolver.clone(),
+                    Some(admission),
+                )?;
+                Ok(ActiveListener::Tcp(handle))
+            }
+            (ListenerKey::Unix(_), BindTarget::Unix(path)) => {
+                #[cfg(unix)]
+                {
+                    let mut config = item.config.clone();
+                    config.bind_location = BindLocation::Path(path.clone());
+                    let mut dummy = TcpListeners::default();
+                    dummy.admission = Some(admission);
+                    let mut handles = quic_retirements
+                        .track(crate::tcp::tcp_server::start_servers_with_listeners(
+                            ResolvedConfig::Server(config),
+                            item.resolver.clone(),
+                            &mut dummy,
+                        ))
+                        .await?;
+                    let handle = handles.pop().ok_or_else(|| {
+                        io::Error::other(format!("failed to start unix listener {}", path.display()))
+                    })?;
+                    Ok(ActiveListener::Unix(handle))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (path, admission, quic_retirements);
+                    Err(io::Error::other(
+                        "Unix sockets are not supported on this platform",
+                    ))
+                }
+            }
+            (ListenerKey::Quic { .. }, BindTarget::Addr(addr)) => {
+                let _ = quic_retirements;
+                let handle = crate::quic_server::PersistentQuicHandle::spawn(
+                    *addr,
+                    item.config,
+                    item.resolver.clone(),
+                    Some(admission),
+                )?;
+                Ok(ActiveListener::Quic(handle))
+            }
+            (ListenerKey::SsUdp { .. }, BindTarget::Addr(addr)) => {
+                let handle = crate::tunnix::ss_udp::SsUdpLiveHandle::spawn(
+                    *addr,
+                    item.config,
+                    item.resolver.clone(),
+                    Some(admission),
+                )
+                .await?;
+                Ok(ActiveListener::SsUdp(handle))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listener key/target mismatch",
+            )),
+        }
+    }
+
+    async fn bind_subset(
+        desired: &[DesiredListener<'_>],
+        keys: &HashSet<ListenerKey>,
+        admission: &CancellationToken,
+        quic_retirements: &crate::listener_tasks::QuicRetirements,
+    ) -> io::Result<HashMap<ListenerKey, ActiveListener>> {
+        let mut bound = HashMap::new();
+        for item in desired {
+            if !keys.contains(&item.key) {
+                continue;
+            }
+            match Self::spawn_one(item, admission.clone(), quic_retirements).await {
+                Ok(listener) => {
+                    bound.insert(item.key.clone(), listener);
+                }
+                Err(error) => {
+                    for (_, listener) in bound.drain() {
+                        listener.stop().await;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(bound)
+    }
+
+    async fn bind_subset_retry(
+        desired: &[DesiredListener<'_>],
+        keys: &HashSet<ListenerKey>,
+        admission: &CancellationToken,
+        quic_retirements: &crate::listener_tasks::QuicRetirements,
+    ) -> io::Result<HashMap<ListenerKey, ActiveListener>> {
+        let mut deadline = None;
+        loop {
+            let error = match Self::bind_subset(desired, keys, admission, quic_retirements).await {
+                Ok(bound) => return Ok(bound),
+                Err(error) => error,
+            };
+            if error.kind() != io::ErrorKind::AddrInUse {
+                return Err(error);
+            }
+            let now = tokio::time::Instant::now();
+            let retry_deadline = *deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(3));
+            if now >= retry_deadline {
+                return Err(error);
+            }
+            quic_retirements.wait().await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn commit(&mut self, updates: Vec<StagedUpdate>, newly_bound: HashMap<ListenerKey, ActiveListener>) {
+        for update in updates {
+            match update {
+                StagedUpdate::Tcp(key, staged) => {
+                    if let Some(ActiveListener::Tcp(handle)) = self.entries.get_mut(&key) {
+                        handle.commit_update(staged);
+                    }
+                }
+                StagedUpdate::Quic(key, staged) => {
+                    if let Some(ActiveListener::Quic(handle)) = self.entries.get_mut(&key) {
+                        handle.commit_update(staged);
+                    }
+                }
+                StagedUpdate::SsUdp(key, staged) => {
+                    if let Some(ActiveListener::SsUdp(handle)) = self.entries.get_mut(&key) {
+                        handle.commit_update(staged);
+                    }
+                }
+            }
+        }
+        self.entries.extend(newly_bound);
+    }
+}
+
+async fn shutdown_active(
+    active: &mut ActiveListeners,
+    running: &mut RunningServers,
+    registries: &[&PreparedServers],
+) -> io::Result<()> {
+    active.stop_all().await;
+    let _ = running.quic_retirements.wait().await;
+    running.shutdown(registries).await
+}
+
 struct ConfigWatches {
     cache_dir: Option<PathBuf>,
     configs: Vec<PathBuf>,
@@ -569,6 +1006,8 @@ impl ConfigWatches {
 struct ShutdownSignals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
+    #[cfg(test)]
+    stop: Option<CancellationToken>,
 }
 
 #[cfg(unix)]
@@ -578,10 +1017,28 @@ impl ShutdownSignals {
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
+            #[cfg(test)]
+            stop: None,
         })
     }
 
+    #[cfg(test)]
+    fn new_with_stop(stop: CancellationToken) -> io::Result<Self> {
+        let mut s = Self::new()?;
+        s.stop = Some(stop);
+        Ok(s)
+    }
+
     async fn recv(&mut self) {
+        #[cfg(test)]
+        if let Some(stop) = &self.stop {
+            tokio::select! {
+                _ = self.interrupt.recv() => {},
+                _ = self.terminate.recv() => {},
+                _ = stop.cancelled() => {},
+            }
+            return;
+        }
         tokio::select! {
             _ = self.interrupt.recv() => {},
             _ = self.terminate.recv() => {},
@@ -590,15 +1047,39 @@ impl ShutdownSignals {
 }
 
 #[cfg(windows)]
-struct ShutdownSignals(tokio::signal::windows::CtrlC);
+struct ShutdownSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    #[cfg(test)]
+    stop: Option<CancellationToken>,
+}
 
 #[cfg(windows)]
 impl ShutdownSignals {
     fn new() -> io::Result<Self> {
-        tokio::signal::windows::ctrl_c().map(Self)
+        Ok(Self {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+            #[cfg(test)]
+            stop: None,
+        })
     }
+
+    #[cfg(test)]
+    fn new_with_stop(stop: CancellationToken) -> io::Result<Self> {
+        let mut s = Self::new()?;
+        s.stop = Some(stop);
+        Ok(s)
+    }
+
     async fn recv(&mut self) {
-        self.0.recv().await;
+        #[cfg(test)]
+        if let Some(stop) = &self.stop {
+            tokio::select! {
+                _ = self.ctrl_c.recv() => {},
+                _ = stop.cancelled() => {},
+            }
+            return;
+        }
+        self.ctrl_c.recv().await;
     }
 }
 
@@ -626,6 +1107,15 @@ impl ReloadSignal {
 }
 
 pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Result<()> {
+    run_with_reload(paths, dry_run, no_reload, None).await
+}
+
+pub async fn run_with_reload(
+    paths: Vec<String>,
+    dry_run: bool,
+    no_reload: bool,
+    reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
+) -> io::Result<()> {
     if dry_run {
         let configs = config::load_config_files(&paths).await?;
         validate_configs(&paths, configs, &mut |_, _, _| {}).await?;
@@ -635,12 +1125,56 @@ pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Resu
     let mut shutdown = ShutdownSignals::new()?;
     let mut reload = ReloadSignal::new()?;
     let mut control = None;
-    let result = run_inner(paths, no_reload, &mut control, &mut shutdown, &mut reload).await;
+    let result = run_inner(
+        paths,
+        no_reload,
+        &mut control,
+        &mut shutdown,
+        &mut reload,
+        reload_rx,
+    )
+    .await;
     if let Some(control) = &mut control {
         control.shutdown().await;
     }
     drop(control);
     result
+}
+
+#[cfg(test)]
+pub(crate) async fn run_for_test(
+    paths: Vec<String>,
+    reload_rx: tokio::sync::watch::Receiver<u64>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    let mut shutdown = ShutdownSignals::new_with_stop(stop)?;
+    let mut reload = ReloadSignal::new()?;
+    let mut control = None;
+    let result = run_inner(
+        paths,
+        true,
+        &mut control,
+        &mut shutdown,
+        &mut reload,
+        Some(reload_rx),
+    )
+    .await;
+    if let Some(control) = &mut control {
+        control.shutdown().await;
+    }
+    drop(control);
+    result
+}
+
+async fn recv_watch_reload(reload_rx: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    match reload_rx {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 async fn run_inner(
@@ -649,6 +1183,7 @@ async fn run_inner(
     control: &mut Option<crate::control::runtime::ControlService>,
     shutdown: &mut ShutdownSignals,
     reload: &mut ReloadSignal,
+    mut reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> io::Result<()> {
     let (change_tx, mut changes) = mpsc::channel(1);
     let mut watches = ConfigWatches::new(&paths, change_tx, no_reload)?;
@@ -666,32 +1201,50 @@ async fn run_inner(
         _ = shutdown.recv() => return Ok(()),
         result = lifetime.scope(prepare_tracking(&paths, configs, None, None, &mut discovered, control)) => result?,
     };
-    prepared.tcp =
-        TcpListeners::prepare(&prepared.validated.configs, &TcpListeners::default(), &[])?;
     watches.activated(&prepared.validated.reload_files);
     let mut running = RunningServers::default();
+    let mut active = ActiveListeners::default();
     if let (Some(control), Some(generation)) = (control.as_ref(), prepared.generation.as_ref()) {
         control.runtime.begin_activation(generation).await?;
         control.runtime.publish(generation.clone()).await?;
     }
+    let initial_admission = CancellationToken::new();
+    let initial_startup = async {
+        running.configure_runtime(&prepared).await?;
+        prepared.certificates.bind_pending().await?;
+        running.reporter = Some(resources::ResourceReporter::start());
+        running.dns_snapshots = Some(prepared.dns.snapshot_task());
+        let desired = active.collect_desired(&mut prepared)?;
+        let keys: HashSet<_> = desired.iter().map(|item| item.key.clone()).collect();
+        let bound = ActiveListeners::bind_subset(
+            &desired,
+            &keys,
+            &initial_admission,
+            &running.quic_retirements,
+        )
+        .await?;
+        active.entries.extend(bound);
+        Ok::<(), io::Error>(())
+    };
     tokio::select! {
         biased;
-        _ = shutdown.recv() => return running.shutdown(&[&prepared]).await,
-        result = lifetime.scope(running.start(&mut prepared)) => if let Err(error) = result {
-            let _ = running.shutdown(&[&prepared]).await;
+        _ = shutdown.recv() => return shutdown_active(&mut active, &mut running, &[&prepared]).await,
+        result = lifetime.scope(initial_startup) => if let Err(error) = result {
+            let _ = shutdown_active(&mut active, &mut running, &[&prepared]).await;
             return Err(error);
         },
     }
     tokio::select! {
         biased;
-        _ = shutdown.recv() => return running.shutdown(&[&prepared]).await,
+        _ = shutdown.recv() => return shutdown_active(&mut active, &mut running, &[&prepared]).await,
         result = lifetime.scope(running.finish_activation(&prepared, control.as_ref())) => if let Err(error) = result {
-            let cleanup = running.shutdown(&[&prepared]).await;
+            let cleanup = shutdown_active(&mut active, &mut running, &[&prepared]).await;
             return Err(io::Error::other(format!(
                 "controller activation failed: {error}; shutdown: {cleanup:?}"
             )));
         },
     }
+    initial_admission.cancel();
     println!("Servers ready");
     loop {
         enum Change {
@@ -701,20 +1254,22 @@ async fn run_inner(
         let change = tokio::select! {
             biased;
             _ = shutdown.recv() => Change::Shutdown,
+            _ = recv_watch_reload(&mut reload_rx) => Change::Reload { debounce: false },
             _ = reload.recv() => Change::Reload { debounce: false },
             _ = lifetime.scope(remote_rule_change(&mut prepared)) => Change::Reload { debounce: false },
             _ = watches.changed(&mut changes) => Change::Reload { debounce: true },
         };
         let debounce = match change {
             Change::Shutdown => {
-                return running.shutdown(&[&prepared]).await;
+                return shutdown_active(&mut active, &mut running, &[&prepared]).await;
             }
             Change::Reload { debounce } => debounce,
         };
         if debounce {
             tokio::select! {
                 biased;
-                _ = shutdown.recv() => return running.shutdown(&[&prepared]).await,
+                _ = shutdown.recv() => return shutdown_active(&mut active, &mut running, &[&prepared]).await,
+                _ = recv_watch_reload(&mut reload_rx) => {},
                 _ = reload.recv() => {},
                 _ = watches.debounce(&mut changes) => {},
             }
@@ -730,7 +1285,7 @@ async fn run_inner(
         };
         let candidate = tokio::select! {
             biased;
-            _ = shutdown.recv() => return running.shutdown(&[&prepared]).await,
+            _ = shutdown.recv() => return shutdown_active(&mut active, &mut running, &[&prepared]).await,
             result = async {
                 let configs = config::load_config_files(&paths).await?;
                 lifetime.scope(prepare_tracking(&paths, configs, Some(&prepared.dns), Some(&prepared), &mut discovered, control)).await
@@ -743,15 +1298,20 @@ async fn run_inner(
                 continue;
             }
         };
-        candidate.tcp = match TcpListeners::prepare(
-            &candidate.validated.configs,
-            &prepared.tcp,
-            &prepared.certificates.listener_addresses(),
-        ) {
-            Ok(listeners) => listeners,
-            Err(error) => {
-                report_reload_rejection(&error);
-                continue;
+        let planned = {
+            let desired = match active.collect_desired(&mut candidate) {
+                Ok(desired) => desired,
+                Err(error) => {
+                    report_reload_rejection(&error);
+                    continue;
+                }
+            };
+            match active.plan_diff(&desired) {
+                Ok(planned) => planned,
+                Err(error) => {
+                    report_reload_rejection(&error);
+                    continue;
+                }
             }
         };
         if let (Some(control), Some(generation)) = (control.as_ref(), candidate.generation.as_ref())
@@ -761,8 +1321,7 @@ async fn run_inner(
             continue;
         }
         let retirement = async {
-            running.stop().await;
-            prepared.tcp.retain_shared(&candidate.tcp);
+            active.stop_keys(&planned.removed_keys).await;
             prepared
                 .certificates
                 .retire_unused(&candidate.certificates)
@@ -774,45 +1333,91 @@ async fn run_inner(
         };
         tokio::select! {
             biased;
-            _ = shutdown.recv() => return running.shutdown(&[&prepared, &candidate]).await,
+            _ = shutdown.recv() => return shutdown_active(&mut active, &mut running, &[&prepared, &candidate]).await,
             result = retirement => if let Err(error) = result {
-                let _ = running.shutdown(&[&prepared, &candidate]).await;
+                let _ = shutdown_active(&mut active, &mut running, &[&prepared, &candidate]).await;
                 return Err(error);
             },
         }
-        let mut result = tokio::select! {
-            biased;
-            _ = shutdown.recv() => return running.shutdown(&[&prepared, &candidate]).await,
-            result = lifetime.scope(running.start_retry(&mut candidate)) => result,
-        };
-        if result.is_ok() {
-            result = tokio::select! {
-                biased;
-                _ = shutdown.recv() => return running.shutdown(&[&prepared, &candidate]).await,
-                result = lifetime.scope(running.commit_activation(&candidate, control.as_ref())) => result,
-            };
-        }
-        if let Err(error) = result {
-            let fallback = async {
-                running
-                    .discard_candidate(&mut prepared, &mut candidate)
-                    .await?;
-                running.start_retry(&mut prepared).await?;
-                running.commit_activation(&prepared, control.as_ref()).await
-            };
-            let fallback_result = tokio::select! {
-                biased;
-                _ = shutdown.recv() => return running.shutdown(&[&prepared, &candidate]).await,
-                result = lifetime.scope(fallback) => result,
-            };
-            if let Err(fallback_error) = fallback_result {
-                let cleanup = running.shutdown(&[&prepared, &candidate]).await;
-                return Err(io::Error::other(format!(
-                    "Reload activation failed: {error}; rollback failed: {fallback_error}; shutdown: {cleanup:?}"
-                )));
+        let admission = CancellationToken::new();
+        let activate_candidate = async {
+            running.configure_runtime(&candidate).await?;
+            candidate.certificates.bind_pending().await?;
+            running.dns_snapshots = Some(candidate.dns.snapshot_task());
+            let desired = active.collect_desired(&mut candidate)?;
+            let newly_bound = ActiveListeners::bind_subset_retry(
+                &desired,
+                &planned.new_keys,
+                &admission,
+                &running.quic_retirements,
+            )
+            .await?;
+            if let Err(error) = running.commit_activation(&candidate, control.as_ref()).await {
+                for (_, listener) in newly_bound {
+                    listener.stop().await;
+                }
+                return Err(error);
             }
-            eprintln!("Reload rejected; previous servers restored: {error}");
-            continue;
+            Ok::<_, io::Error>(newly_bound)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.recv() => return shutdown_active(&mut active, &mut running, &[&prepared, &candidate]).await,
+            result = lifetime.scope(activate_candidate) => result,
+        };
+        match result {
+            Ok(newly_bound) => {
+                active.commit(planned.reused_updates, newly_bound);
+                admission.cancel();
+            }
+            Err(error) => {
+                let removed_set: HashSet<_> = planned.removed_keys.iter().cloned().collect();
+                let fallback = async {
+                    candidate
+                        .certificates
+                        .retire_unused(&prepared.certificates)
+                        .await;
+                    candidate.certificates.shutdown().await;
+                    running.quic_retirements.wait().await?;
+                    if let Err(err) = candidate.dns.checkpoint().await {
+                        log::warn!("Rejected candidate Fake DNS checkpoint failed: {err}");
+                    }
+                    running.configure_runtime(&prepared).await?;
+                    prepared.certificates.bind_pending().await?;
+                    running.dns_snapshots = Some(prepared.dns.snapshot_task());
+                    let prev_desired = active.collect_desired(&mut prepared)?;
+                    let restore_keys: HashSet<_> = prev_desired
+                        .iter()
+                        .filter(|item| removed_set.contains(&item.key))
+                        .map(|item| item.key.clone())
+                        .collect();
+                    let restore_admission = CancellationToken::new();
+                    let restored = ActiveListeners::bind_subset_retry(
+                        &prev_desired,
+                        &restore_keys,
+                        &restore_admission,
+                        &running.quic_retirements,
+                    )
+                    .await?;
+                    running.commit_activation(&prepared, control.as_ref()).await?;
+                    active.entries.extend(restored);
+                    restore_admission.cancel();
+                    Ok::<(), io::Error>(())
+                };
+                let fallback_result = tokio::select! {
+                    biased;
+                    _ = shutdown.recv() => return shutdown_active(&mut active, &mut running, &[&prepared, &candidate]).await,
+                    result = lifetime.scope(fallback) => result,
+                };
+                if let Err(fallback_error) = fallback_result {
+                    let cleanup = shutdown_active(&mut active, &mut running, &[&prepared, &candidate]).await;
+                    return Err(io::Error::other(format!(
+                        "Reload activation failed: {error}; rollback failed: {fallback_error}; shutdown: {cleanup:?}"
+                    )));
+                }
+                eprintln!("Reload rejected; previous servers restored: {error}");
+                continue;
+            }
         }
         watches.activated(&candidate.validated.reload_files);
         let mut retired = std::mem::replace(&mut prepared, candidate);
@@ -844,3 +1449,6 @@ mod retention_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hot_reload_tests;

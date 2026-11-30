@@ -21,7 +21,7 @@ use super::{COMMAND_TYPE_AUTHENTICATE, COMMAND_TYPE_DISSOCIATE, COMMAND_TYPE_PAC
 const MAX_PACKET_LEN: usize = super::MAX_HEADER_LEN + 65535;
 
 #[derive(Clone, Copy)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub uni_streams: usize,
     bi_streams: usize,
     bytes: usize,

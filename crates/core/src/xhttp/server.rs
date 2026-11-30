@@ -23,12 +23,21 @@ use super::{
 };
 use crate::{
     async_stream::AsyncStream,
-    client_proxy_selector::ClientProxySelector,
+    client_proxy_selector::{ClientProxySelector, SharedResolver},
     config::xhttp::{ResolvedXhttpServerConfig, XhttpVersion, XpaddingPlacement},
     resolver::Resolver,
     resources::{Budget, BudgetPermit},
     tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult},
 };
+
+#[derive(Clone)]
+struct HandlerBox(Arc<dyn TcpServerHandler>);
+
+impl std::fmt::Debug for HandlerBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct XhttpServer {
@@ -39,10 +48,10 @@ pub struct XhttpServer {
 mod tests;
 
 struct State {
-    config: ResolvedXhttpServerConfig,
+    config: arc_swap::ArcSwap<ResolvedXhttpServerConfig>,
     path: Path,
-    inner: Arc<dyn TcpServerHandler>,
-    resolver: Arc<dyn Resolver>,
+    inner: arc_swap::ArcSwap<HandlerBox>,
+    resolver: arc_swap::ArcSwap<SharedResolver>,
     memory: Arc<Budget>,
     admission: Arc<Budget>,
     pending: Arc<Budget>,
@@ -244,7 +253,7 @@ impl Drop for DownloadGuard {
                     && state.receiving.is_empty()
                     && self.state.upgrade().is_some_and(|service| {
                         matches!(
-                            service.config.mode,
+                            service.config.load().mode,
                             crate::config::xhttp::XhttpMode::Auto
                                 | crate::config::xhttp::XhttpMode::StreamUp
                         )
@@ -280,17 +289,26 @@ impl XhttpServer {
             bind_ip,
         )?
         .into();
+        Self::from_inner(config, inner, resolver.clone())
+    }
+
+    pub fn from_inner(
+        config: ResolvedXhttpServerConfig,
+        inner: Arc<dyn TcpServerHandler>,
+        resolver: Arc<dyn Resolver>,
+    ) -> io::Result<Self> {
+        config.validate()?;
         let state = Arc::new(State {
             path: Path::new(&config.path)?,
-            inner,
-            resolver: resolver.clone(),
+            inner: arc_swap::ArcSwap::from_pointee(HandlerBox(inner)),
+            resolver: arc_swap::ArcSwap::from_pointee(SharedResolver(resolver)),
             memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),
             admission: Arc::new(Budget::new(config.limits.max_sessions)),
             pending: Arc::new(Budget::new(config.limits.max_pending_sessions)),
             requests: Arc::new(Budget::new(config.limits.max_requests)),
             sessions: parking_lot::Mutex::new(HashMap::new()),
             tasks: Tasks::new(),
-            config,
+            config: arc_swap::ArcSwap::from_pointee(config),
         });
         let weak = Arc::downgrade(&state);
         state.tasks.spawn(async move {
@@ -310,10 +328,32 @@ impl XhttpServer {
         Ok(Self { state })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.state.path
+    }
+
+    pub fn try_update(
+        &self,
+        config: ResolvedXhttpServerConfig,
+        inner: Arc<dyn TcpServerHandler>,
+        resolver: Arc<dyn Resolver>,
+    ) -> io::Result<bool> {
+        config.validate()?;
+        let path = Path::new(&config.path)?;
+        if path != self.state.path {
+            return Ok(false);
+        }
+        self.state.inner.store(Arc::new(HandlerBox(inner)));
+        self.state.resolver.store(Arc::new(SharedResolver(resolver)));
+        self.state.config.store(Arc::new(config));
+        Ok(true)
+    }
+
     pub async fn serve_h3(&self, connection: quinn::Connection) -> io::Result<()> {
         let peer = connection.remote_address();
+        let initial_config = self.state.config.load_full();
         let mut driver = h3::server::builder()
-            .max_field_section_size(self.state.config.header_limit() as u64)
+            .max_field_section_size(initial_config.header_limit() as u64)
             .build(super::h3::Connection::new(connection))
             .await
             .map_err(io::Error::other)?;
@@ -327,7 +367,8 @@ impl XhttpServer {
                 return Ok(());
             };
             while requests.try_join_next().is_some() {}
-            let request_permit = if requests.len() < self.state.config.limits.request_limit() {
+            let config = self.state.config.load_full();
+            let request_permit = if requests.len() < config.limits.request_limit() {
                 self.state.requests.acquire(1)
             } else {
                 None
@@ -340,7 +381,7 @@ impl XhttpServer {
             crate::network_tasks::spawn_in(&mut requests, async move {
                 let _request_permit = request_permit;
                 let Ok(Ok((mut request, stream))) = tokio::time::timeout(
-                    Duration::from_secs(state.config.limits.setup_timeout_secs),
+                    Duration::from_secs(config.limits.setup_timeout_secs),
                     resolver.resolve_request(),
                 )
                 .await
@@ -382,7 +423,7 @@ impl XhttpServer {
                     }
                 });
                 let streaming_upload = matches!(
-                    wire::classify(&state.config, &state.path, &request),
+                    wire::classify(&config, &state.path, &request),
                     Ok(Kind::One | Kind::Upload(_))
                 );
                 let response = state.handle(request, reader).await;
@@ -443,13 +484,14 @@ impl TcpServerHandler for XhttpServer {
         mut stream: Box<dyn AsyncStream>,
     ) -> io::Result<TcpServerSetupResult> {
         let state = self.state.clone();
-        let version = state.config.http_version;
+        let config = state.config.load_full();
+        let version = config.http_version;
         if version == XhttpVersion::H3 {
             return Err(io::Error::other("H3 requires a QUIC listener"));
         }
         let mut prefix = [0; 3];
         let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(state.config.limits.setup_timeout_secs.min(4));
+            + Duration::from_secs(config.limits.setup_timeout_secs.min(4));
         tokio::time::timeout_at(deadline, stream.read_exact(&mut prefix)).await??;
         let h2 = &prefix == b"PRI";
         if (version == XhttpVersion::H1 && h2) || (version == XhttpVersion::H2 && !h2) {
@@ -469,9 +511,57 @@ impl TcpServerHandler for XhttpServer {
     }
 }
 
+#[cfg(test)]
+struct ConfigMutGuard<'a>(
+    &'a arc_swap::ArcSwap<ResolvedXhttpServerConfig>,
+    ResolvedXhttpServerConfig,
+);
+
+#[cfg(test)]
+impl std::ops::Deref for ConfigMutGuard<'_> {
+    type Target = ResolvedXhttpServerConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.1
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for ConfigMutGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.1
+    }
+}
+
+#[cfg(test)]
+impl Drop for ConfigMutGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(Arc::new(self.1.clone()));
+    }
+}
+
 impl State {
+    #[cfg(test)]
+    fn config_mut(&self) -> ConfigMutGuard<'_> {
+        let current = (*self.config.load_full()).clone();
+        ConfigMutGuard(&self.config, current)
+    }
+
+    #[cfg(test)]
+    fn config(&self) -> Arc<ResolvedXhttpServerConfig> {
+        self.config.load_full()
+    }
+
+    #[cfg(test)]
+    fn set_inner(&self, inner: Arc<dyn TcpServerHandler>) {
+        self.inner.store(Arc::new(HandlerBox(inner)));
+    }
+
     fn new_memory(&self) -> Memory {
-        Memory::new(self.memory.clone(), self.config.limits.session_byte_limit())
+        Memory::new(
+            self.memory.clone(),
+            self.config.load().limits.session_byte_limit(),
+        )
     }
 
     #[cfg(test)]
@@ -502,7 +592,7 @@ impl State {
                 state.writer.take();
                 state.reader.take();
             }
-            if self.config.limits.max_sessions.is_some_and(|limit| {
+            if self.config.load().limits.max_sessions.is_some_and(|limit| {
                 sessions
                     .values()
                     .filter(|entry| matches!(entry, Entry::Closed { .. }))
@@ -600,6 +690,7 @@ impl State {
             progress: Notify::new(),
             packet_requests: Arc::new(Budget::new(
                 self.config
+                    .load()
                     .limits
                     .session_request_limit()
                     .map(|limit| limit - 1),
@@ -611,12 +702,13 @@ impl State {
     }
 
     fn success_response(&self, body: Body, downstream: bool) -> Response<Body> {
+        let config = self.config.load_full();
         let mut response = Response::builder()
             .header("cache-control", "no-store")
             .header("x-accel-buffering", "no")
             .header("access-control-allow-origin", "*");
-        let custom_padding_header = self.config.x_padding_header.to_ascii_lowercase();
-        for (k, v) in &self.config.headers {
+        let custom_padding_header = config.x_padding_header.to_ascii_lowercase();
+        for (k, v) in &config.headers {
             let lower = k.to_ascii_lowercase();
             if !matches!(
                 lower.as_str(),
@@ -642,18 +734,18 @@ impl State {
                 response = response.header(name, val);
             }
         }
-        if self.config.x_padding_obfs_mode {
-            let pad = wire::generate_padding(&self.config);
-            match self.config.x_padding_placement {
+        if config.x_padding_obfs_mode {
+            let pad = wire::generate_padding(&config);
+            match config.x_padding_placement {
                 XpaddingPlacement::Header => {
-                    response = response.header(self.config.x_padding_header.as_str(), pad);
+                    response = response.header(config.x_padding_header.as_str(), pad);
                 }
                 XpaddingPlacement::QueryInHeader => {
-                    let val = format!("/?{}={}", self.config.x_padding_key, pad);
-                    response = response.header(self.config.x_padding_header.as_str(), val);
+                    let val = format!("/?{}={}", config.x_padding_key, pad);
+                    response = response.header(config.x_padding_header.as_str(), val);
                 }
                 XpaddingPlacement::Cookie => {
-                    let cookie = format!("{}={}; Path=/", self.config.x_padding_key, pad);
+                    let cookie = format!("{}={}; Path=/", config.x_padding_key, pad);
                     response = response.header(http::header::SET_COOKIE, cookie);
                 }
                 XpaddingPlacement::Query => {}
@@ -662,14 +754,14 @@ impl State {
             response = response.header(
                 "x-padding",
                 "X".repeat(wire::sample(
-                    self.config
+                    config
                         .x_padding_bytes
                         .bounds((100, 1000), false)
                         .unwrap(),
                 ) as usize),
             );
         }
-        if downstream && !self.config.no_sse_header {
+        if downstream && !config.no_sse_header {
             response = response.header("content-type", "text/event-stream");
         }
         response.body(body).unwrap()
@@ -682,9 +774,9 @@ impl State {
         cancel: CancellationToken,
         finished: impl FnOnce() + Send + 'static,
     ) {
-        let inner = self.inner.clone();
-        let resolver = self.resolver.clone();
-        let timeout = Duration::from_secs(self.config.limits.setup_timeout_secs);
+        let inner = Arc::clone(&self.inner.load().0);
+        let resolver = Arc::clone(&self.resolver.load().0);
+        let timeout = Duration::from_secs(self.config.load().limits.setup_timeout_secs);
         self.tasks.spawn(async move {
             // tunnix: the session's payload is metered here (it may span several
             // HTTP connections), and the user is bound to this meter at auth.
@@ -709,15 +801,16 @@ impl State {
         request: &Request<()>,
         body: Reader,
     ) -> Result<(Body, bool), Rejection> {
-        if !wire::has_matching_headers(&self.config, request.headers()) {
+        let config = self.config.load_full();
+        if !wire::has_matching_headers(&config, request.headers()) {
             log::debug!("XHTTP request rejected: headers do not match");
             return Err(StatusCode::NOT_FOUND.into());
         }
         let (kind, obfs_padding_accepted) =
-            wire::classify_with_obfs(&self.config, &self.path, request)?;
+            wire::classify_with_obfs(&config, &self.path, request)?;
         let peer = crate::tunnix::xff::apply_trusted_x_forwarded_for(
             request.headers(),
-            &self.config.trusted_x_forwarded_for,
+            &config.trusted_x_forwarded_for,
             request.extensions().get().copied(),
         );
         match kind {
@@ -809,21 +902,21 @@ impl State {
         let session = self.session(&id)?;
         let mut writer = session.claim_stream_upload()?;
         let (mut padding_writer, padding_reader) = pipe(session.memory.clone());
+        let config = self.config.load_full();
         let interval = if obfs_padding_accepted
             || request
                 .headers()
                 .get("referer")
                 .is_some_and(|v| !v.is_empty())
         {
-            self.config
+            config
                 .sc_stream_up_server_secs
                 .bounds((20, 80), true)
                 .unwrap()
         } else {
             (0, 0)
         };
-        let padding = self
-            .config
+        let padding = config
             .x_padding_bytes
             .bounds((100, 1000), false)
             .unwrap();
@@ -914,8 +1007,8 @@ impl State {
                 return Err(StatusCode::CONFLICT);
             }
         }
-        let max = self
-            .config
+        let config = self.config.load_full();
+        let max = config
             .sc_max_each_post_bytes
             .bounds((1_000_000, 1_000_000), false)
             .unwrap()
@@ -923,8 +1016,7 @@ impl State {
         let initial =
             wire::header_payload(request.headers()).map_err(|_| StatusCode::BAD_REQUEST)?;
         let mut size = initial.len();
-        let session_limit = self
-            .config
+        let session_limit = config
             .limits
             .session_byte_limit()
             .unwrap_or(usize::MAX);
@@ -947,7 +1039,8 @@ impl State {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let arrived = tokio::time::Instant::now();
-        let timeout = Duration::from_secs(self.config.limits.packet_timeout_secs);
+        let timeout = Duration::from_secs(config.limits.packet_timeout_secs);
+        let buffered_posts = config.buffered_posts();
         let ingest = async {
             let admission = async {
                 loop {
@@ -969,7 +1062,7 @@ impl State {
                             return Ok(ControlFlow::Break(()));
                         }
                         if sequence.saturating_sub(state.next)
-                            >= self.config.buffered_posts() as u64
+                            >= buffered_posts as u64
                         {
                             if !state.downloaded {
                                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -1084,7 +1177,7 @@ impl State {
                     }
                     return Err(StatusCode::CONFLICT);
                 }
-                if state.pending.len() >= self.config.buffered_posts() {
+                if state.pending.len() >= buffered_posts {
                     session.cancel.cancel();
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
@@ -1211,7 +1304,7 @@ impl State {
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
         let peer = stream.peer_addr();
-        let header_limit = self.config.header_limit();
+        let header_limit = self.config.load().header_limit();
         let first_header = Arc::new(Notify::new());
         let received_header = first_header.clone();
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
@@ -1233,7 +1326,7 @@ impl State {
                     request.extensions_mut().insert(peer);
                 }
                 let streaming_upload = matches!(
-                    wire::classify(&state.config, &state.path, &request),
+                    wire::classify(&state.config.load(), &state.path, &request),
                     Ok(Kind::One | Kind::Upload(_))
                 );
                 let (writer, mut reader) = pipe(state.new_memory());
@@ -1285,12 +1378,13 @@ impl State {
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
         let peer = stream.peer_addr();
-        let (stream_window, connection_window) = self.config.limits.h2_windows();
+        let config = self.config.load_full();
+        let (stream_window, connection_window) = config.limits.h2_windows();
         let mut connection = tokio::time::timeout_at(
             deadline,
             crate::http2::server_builder()
-                .max_header_list_size(self.config.header_limit().min(u32::MAX as usize) as u32)
-                .max_concurrent_streams(self.config.limits.request_limit() as u32)
+                .max_header_list_size(config.header_limit().min(u32::MAX as usize) as u32)
+                .max_concurrent_streams(config.limits.request_limit() as u32)
                 .initial_window_size(stream_window)
                 .initial_connection_window_size(connection_window)
                 .handshake(stream),
@@ -1308,7 +1402,8 @@ impl State {
             };
             let (request, mut respond) = request.map_err(io::Error::other)?;
             while requests.try_join_next().is_some() {}
-            let request_permit = if requests.len() < self.config.limits.request_limit() {
+            let config = self.config.load_full();
+            let request_permit = if requests.len() < config.limits.request_limit() {
                 self.requests.acquire(1)
             } else {
                 None
@@ -1328,7 +1423,7 @@ impl State {
                 let reset = CancellationToken::new();
                 request.extensions_mut().insert(RequestReset(reset.clone()));
                 let streaming_upload = matches!(
-                    wire::classify(&state.config, &state.path, &request),
+                    wire::classify(&config, &state.path, &request),
                     Ok(Kind::One | Kind::Upload(_))
                 );
                 let (writer, mut reader) = pipe(state.new_memory());
@@ -1430,15 +1525,15 @@ mod m3_tests {
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let state = Arc::new(State {
             path,
-            inner: Arc::new(DummyHandler),
-            resolver,
+            inner: arc_swap::ArcSwap::from_pointee(HandlerBox(Arc::new(DummyHandler))),
+            resolver: arc_swap::ArcSwap::from_pointee(SharedResolver(resolver)),
             memory: Arc::new(Budget::new(cfg.limits.max_buffered_bytes)),
             admission: Arc::new(Budget::new(cfg.limits.max_sessions)),
             pending: Arc::new(Budget::new(cfg.limits.max_pending_sessions)),
             requests: Arc::new(Budget::new(cfg.limits.max_requests)),
             sessions: parking_lot::Mutex::new(HashMap::new()),
             tasks: Tasks::new(),
-            config: cfg,
+            config: arc_swap::ArcSwap::from_pointee(cfg),
         });
 
         let resp = state.success_response(Body::Empty, true);

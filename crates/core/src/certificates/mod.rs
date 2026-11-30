@@ -11,7 +11,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use arc_swap::ArcSwapOption;
+use parking_lot::{Mutex, RwLock};
 use rustls::pki_types::pem::PemObject;
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
@@ -124,7 +125,8 @@ pub struct Source {
     name: String,
     spec: Spec,
     trust_digest: Option<Vec<u8>>,
-    material: RwLock<Option<Material>>,
+    material: ArcSwapOption<Material>,
+    publish_lock: Mutex<()>,
     challenges: RwLock<Vec<challenge::Pending>>,
 }
 
@@ -296,7 +298,8 @@ impl Source {
             name,
             spec,
             trust_digest,
-            material: RwLock::new(None),
+            material: ArcSwapOption::empty(),
+            publish_lock: Mutex::new(()),
             challenges: RwLock::new(Vec::new()),
         });
         if matches!(source.spec, Spec::Files { .. }) {
@@ -329,34 +332,49 @@ impl Source {
     }
 
     fn publish(&self, material: Material) -> bool {
-        let mut current = self.material.write();
-        if current
-            .as_ref()
+        let _guard = self.publish_lock.lock();
+        if self
+            .material
+            .load()
+            .as_deref()
             .is_some_and(|old| old.digest == material.digest)
         {
             return false;
         }
-        *current = Some(material);
+        self.material.store(Some(Arc::new(material)));
         true
     }
 
     fn current(&self) -> Option<Arc<CertifiedKey>> {
-        let material = self.material.read();
-        let material = material.as_ref()?;
+        let material = self.material.load();
+        let material = material.as_deref()?;
         (now() >= material.not_before && now() < material.not_after).then(|| material.key.clone())
     }
 
+    fn active_material(&self) -> Option<Arc<Material>> {
+        let material = self.material.load_full()?;
+        (now() >= material.not_before && now() < material.not_after).then_some(material)
+    }
+
+    #[cfg(test)]
+    fn set_validity_for_test(&self, not_before: Option<i64>, not_after: i64) {
+        let _guard = self.publish_lock.lock();
+        let mut material = (*self.material.load_full().expect("certificate material")).clone();
+        if let Some(nb) = not_before {
+            material.not_before = nb;
+        }
+        material.not_after = not_after;
+        self.material.store(Some(Arc::new(material)));
+    }
+
     pub(crate) fn snapshot(&self, base: &rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
-        let current = self.material.read();
-        let current = current
-            .as_ref()
-            .filter(|material| now() >= material.not_before && now() < material.not_after);
+        let current = self.active_material();
         let mut config = base.clone();
         config.cert_resolver = Arc::new(FixedCertificate(
-            current.map(|material| material.key.clone()),
+            current.as_ref().map(|material| material.key.clone()),
         ));
         config.session_storage = Arc::new(SessionCache {
-            generation: current.map(|material| (material.digest.clone(), material.not_after)),
+            generation: current.as_ref().map(|material| (material.digest.clone(), material.not_after)),
             inner: base.session_storage.clone(),
         });
         Arc::new(config)

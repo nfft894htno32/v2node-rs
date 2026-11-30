@@ -14,7 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
+};
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
@@ -23,7 +25,7 @@ use crate::tcp::ingress::PreparedTcp;
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 
-mod pre_auth;
+pub(crate) mod pre_auth;
 
 const COMMAND_TYPE_AUTHENTICATE: u8 = 0x00;
 const COMMAND_TYPE_CONNECT: u8 = 0x01;
@@ -66,9 +68,31 @@ impl UdpState {
     }
 }
 
+#[cfg(test)]
 async fn process_connection(
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    uuid: Arc<[u8]>,
+    password: Arc<str>,
+    conn: quinn::Connecting,
+    zero_rtt_handshake: bool,
+    pre_auth_settings: pre_auth::Settings,
+) -> std::io::Result<()> {
+    process_connection_live(
+        SelectorSource::Static(client_proxy_selector),
+        ResolverSource::Static(resolver),
+        uuid,
+        password,
+        conn,
+        zero_rtt_handshake,
+        pre_auth_settings,
+    )
+    .await
+}
+
+async fn process_connection_live(
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
     uuid: Arc<[u8]>,
     password: Arc<str>,
     conn: quinn::Connecting,
@@ -154,14 +178,14 @@ async fn process_connection(
     // This reduces task count and avoids spawning separate tasks for the main loops.
     let heartbeat_loop = run_heartbeat_loop(heartbeat_connection, heartbeat_cancel_token);
 
-    let bi_loop = run_bidirectional_loop(
+    let bi_loop = run_bidirectional_loop_live(
         bi_connection,
         bi_client_proxy_selector,
         bi_resolver,
         pending_commands.bi,
     );
 
-    let uni_loop = run_unidirectional_loop(
+    let uni_loop = run_unidirectional_loop_live(
         uni_connection,
         uni_client_proxy_selector,
         uni_resolver,
@@ -170,7 +194,7 @@ async fn process_connection(
         pending_commands.uni,
     );
 
-    let datagram_loop = run_datagram_loop(
+    let datagram_loop = run_datagram_loop_live(
         datagram_connection,
         client_proxy_selector,
         resolver,
@@ -228,10 +252,10 @@ async fn run_heartbeat_loop(
     }
 }
 
-async fn run_bidirectional_loop(
+async fn run_bidirectional_loop_live(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
     pending: Vec<pre_auth::BiReader>,
 ) -> std::io::Result<()> {
     let mut tasks = JoinSet::new();
@@ -274,8 +298,8 @@ async fn run_bidirectional_loop(
         let Some(permit) = crate::resources::try_stream() else {
             continue;
         };
-        let client_proxy_selector = client_proxy_selector.clone();
-        let resolver = resolver.clone();
+        let client_proxy_selector = client_proxy_selector.load_full();
+        let resolver = resolver.load_full();
         let meter = crate::tunnix::meter::quic_meter(conn.stable_id());
         crate::network_tasks::spawn_in(&mut tasks, async move {
             let _permit = permit;
@@ -814,10 +838,10 @@ async fn run_udp_remote_to_local_datagram_loop(
         }
     }
 }
-async fn run_unidirectional_loop(
+async fn run_unidirectional_loop_live(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
     udp_session_map: UdpSessionMap,
     cancel_token: CancellationToken,
     pending_commands: Vec<pre_auth::UniReader>,
@@ -896,7 +920,7 @@ async fn run_unidirectional_loop(
             // The reference implementation (handle_stream.rs) handles one task per stream.
             match timeout(
                 Duration::from_secs(30),
-                process_uni_stream(
+                process_uni_stream_live(
                     &connection,
                     client_proxy_selector,
                     resolver,
@@ -927,10 +951,10 @@ async fn run_unidirectional_loop(
 
 /// Process a single uni stream command. Per TUIC protocol, each uni stream
 /// carries exactly one command (PACKET or DISSOCIATE on server side).
-async fn process_uni_stream(
+async fn process_uni_stream_live(
     connection: &quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
     reader: pre_auth::UniReader,
     udp_session_map: UdpSessionMap,
     cancel_token: CancellationToken,
@@ -965,7 +989,7 @@ async fn process_uni_stream(
 
     let packet = parse_udp_packet(&data)?;
 
-    process_udp_packet(
+    process_udp_packet_live(
         connection,
         &client_proxy_selector,
         &resolver,
@@ -977,11 +1001,34 @@ async fn process_uni_stream(
     .await
 }
 
+#[cfg(test)]
 #[inline]
 async fn process_udp_packet(
     connection: &quinn::Connection,
     client_proxy_selector: &Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
+    udp_session_map: &UdpSessionMap,
+    packet: UdpPacket<'_>,
+    is_uni_stream: bool,
+    cancel_token: &CancellationToken,
+) -> std::io::Result<()> {
+    process_udp_packet_live(
+        connection,
+        &SelectorSource::Static(client_proxy_selector.clone()),
+        &ResolverSource::Static(resolver.clone()),
+        udp_session_map,
+        packet,
+        is_uni_stream,
+        cancel_token,
+    )
+    .await
+}
+
+#[inline]
+async fn process_udp_packet_live(
+    connection: &quinn::Connection,
+    client_proxy_selector: &SelectorSource,
+    resolver: &ResolverSource,
     udp_session_map: &UdpSessionMap,
     packet: UdpPacket<'_>,
     is_uni_stream: bool,
@@ -1031,7 +1078,7 @@ async fn process_udp_packet(
                         "TUIC UDP session limit reached",
                     )
                 })?;
-                let client_socket = UdpRelay::new_with_meter(
+                let client_socket = UdpRelay::new_with_sources(
                     client_proxy_selector.clone(),
                     resolver.clone(),
                     Some(connection.remote_address()),
@@ -1168,10 +1215,10 @@ fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
     })
 }
 
-async fn run_datagram_loop(
+async fn run_datagram_loop_live(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    client_proxy_selector: SelectorSource,
+    resolver: ResolverSource,
     udp_session_map: UdpSessionMap,
     cancel_token: CancellationToken,
 ) -> std::io::Result<()> {
@@ -1204,7 +1251,7 @@ async fn run_datagram_loop(
 
         let packet = parse_udp_packet(&data)?;
 
-        if let Err(e) = process_udp_packet(
+        if let Err(e) = process_udp_packet_live(
             &connection,
             &client_proxy_selector,
             &resolver,
@@ -1285,6 +1332,83 @@ pub(crate) fn apply_congestion_control(
     Ok(())
 }
 
+#[derive(Clone)]
+pub(crate) struct TuicLiveConfig {
+    pub uuid: Arc<[u8]>,
+    pub password: Arc<str>,
+    pub zero_rtt_handshake: bool,
+    pub pre_auth_settings: pre_auth::Settings,
+}
+
+pub(crate) fn build_tuic_server_config(
+    quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
+    congestion_control: Option<&str>,
+) -> std::io::Result<(quinn::ServerConfig, usize, pre_auth::Settings)> {
+    let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
+
+    let (memory_bytes, pre_auth_settings) =
+        configure_transport(&mut server_config, crate::resources::limits());
+    apply_congestion_control(
+        Arc::get_mut(&mut server_config.transport).unwrap(),
+        congestion_control,
+    )?;
+    Ok((server_config, memory_bytes, pre_auth_settings))
+}
+
+pub(crate) fn spawn_tuic_endpoint_loop(
+    endpoint: Arc<crate::listener_tasks::QuicListener>,
+    selector: LiveSelector,
+    resolver: LiveResolver,
+    live: Arc<arc_swap::ArcSwap<TuicLiveConfig>>,
+    admission: Option<tokio_util::sync::CancellationToken>,
+) -> JoinHandle<()> {
+    crate::network_tasks::spawn(async move {
+        if let Some(admission) = admission {
+            admission.cancelled().await;
+        }
+        let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+        loop {
+            let conn = tokio::select! {
+                conn = endpoint.accept() => conn,
+                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            };
+            let Some(conn) = conn else { break };
+            let Some(permit) =
+                crate::resources::try_connection(Some(conn.remote_address().ip()))
+            else {
+                conn.refuse();
+                continue;
+            };
+            let conn = match conn.accept() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    debug!("QUIC accept failed: {e}");
+                    continue;
+                }
+            };
+            let cfg = live.load_full();
+            let cloned_selector = SelectorSource::Live(selector.clone());
+            let cloned_resolver = ResolverSource::Live(resolver.clone());
+            tasks.spawn(async move {
+                let _permit = permit;
+                if let Err(e) = process_connection_live(
+                    cloned_selector,
+                    cloned_resolver,
+                    cfg.uuid.clone(),
+                    cfg.password.clone(),
+                    conn,
+                    cfg.zero_rtt_handshake,
+                    cfg.pre_auth_settings,
+                )
+                .await
+                {
+                    error!("Connection ended with error: {e}");
+                }
+            });
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn start_tuic_server(
     bind_address: SocketAddr,
@@ -1298,14 +1422,8 @@ pub async fn start_tuic_server(
     congestion_control: Option<String>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let mut join_handles = vec![];
-    let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
-
-    let (memory_bytes, pre_auth_settings) =
-        configure_transport(&mut server_config, crate::resources::limits());
-    apply_congestion_control(
-        Arc::get_mut(&mut server_config.transport).unwrap(),
-        congestion_control.as_deref(),
-    )?;
+    let (server_config, memory_bytes, pre_auth_settings) =
+        build_tuic_server_config(quic_server_config, congestion_control.as_deref())?;
 
     for endpoint in crate::listener_tasks::QuicListener::bind_all(
         bind_address,
@@ -1338,13 +1456,13 @@ pub async fn start_tuic_server(
                         continue;
                     }
                 };
-                let cloned_selector = client_proxy_selector.clone();
-                let cloned_resolver = resolver.clone();
+                let cloned_selector = SelectorSource::Static(client_proxy_selector.clone());
+                let cloned_resolver = ResolverSource::Static(resolver.clone());
                 let uuid = uuid.clone();
                 let password = password.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = process_connection(
+                    if let Err(e) = process_connection_live(
                         cloned_selector,
                         cloned_resolver,
                         uuid,

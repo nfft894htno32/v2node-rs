@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use super::users::{User, UserStore};
 use super::{ConnMeter, lookup_store};
 use crate::address::NetLocation;
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{ClientProxySelector, LiveResolver, LiveSelector};
 use crate::config::{
     BindLocation, ResolvedServerConfig, ResolvedServerProxyConfig, ShadowsocksConfig,
 };
@@ -227,8 +227,8 @@ struct Server {
     cipher: ShadowsocksCipher,
     mode: Mode,
     store: Option<Arc<UserStore>>,
-    selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    selector: LiveSelector,
+    resolver: LiveResolver,
     sessions: Mutex<SessionTable>,
     recent_replays: Mutex<LruCache<SessionKey, (ReplayWindow, Instant)>>,
 }
@@ -540,8 +540,8 @@ impl Server {
         cipher: ShadowsocksCipher,
         mode: Mode,
         store: Option<Arc<UserStore>>,
-        selector: Arc<ClientProxySelector>,
-        resolver: Arc<dyn Resolver>,
+        selector: impl Into<LiveSelector>,
+        resolver: impl Into<LiveResolver>,
         max_sessions: usize,
     ) -> Self {
         Self {
@@ -549,8 +549,8 @@ impl Server {
             cipher,
             mode,
             store,
-            selector,
-            resolver,
+            selector: selector.into(),
+            resolver: resolver.into(),
             sessions: Mutex::new(SessionTable::new(max_sessions)),
             recent_replays: Mutex::new(LruCache::new(
                 NonZeroUsize::new(RECENT_REPLAY_CAP).unwrap(),
@@ -1090,7 +1090,7 @@ impl Server {
                     return Err(e);
                 }
 
-                let relay = match UdpRelay::new_with_meter(
+                let relay = match UdpRelay::new_with_sources(
                     self.selector.clone(),
                     self.resolver.clone(),
                     Some(from),
@@ -1213,6 +1213,224 @@ impl Drop for ShutdownGuard {
         }
         self.server.close_all();
     }
+}
+
+pub(crate) struct SsUdpLiveHandle {
+    selector: LiveSelector,
+    resolver: LiveResolver,
+    task: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct StagedSsUdpUpdate {
+    selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+}
+
+impl SsUdpLiveHandle {
+    pub(crate) async fn spawn(
+        addr: SocketAddr,
+        config: &ResolvedServerConfig,
+        resolver: Arc<dyn Resolver>,
+        admission: Option<tokio_util::sync::CancellationToken>,
+    ) -> io::Result<Self> {
+        let (cipher, mode, store, selector_arc) = build_ss_udp_parts(config, &resolver)?;
+        let selector = LiveSelector::new(selector_arc);
+        let live_resolver = LiveResolver::new(resolver);
+        let max_sessions = crate::resources::limits()
+            .max_udp_destinations
+            .unwrap_or(DEFAULT_MAX_UDP_SESSIONS)
+            .max(1);
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 32);
+
+        let socket = Arc::new(UdpSocket::bind(addr).await?);
+        println!("Starting Shadowsocks UDP server at {addr}");
+        let server = Arc::new(Server::new(
+            socket.clone(),
+            cipher,
+            mode,
+            store,
+            selector.clone(),
+            live_resolver.clone(),
+            max_sessions,
+        ));
+
+        let mut worker_txs = Vec::with_capacity(worker_count);
+        let mut child_aborts = Vec::with_capacity(worker_count + 1);
+        for _ in 0..worker_count {
+            let (tx, mut rx) = mpsc::channel::<(Bytes, SocketAddr)>(WORKER_QUEUE_CAP);
+            let srv = server.clone();
+            let worker_handle = crate::network_tasks::spawn(async move {
+                while let Some((pkt, from)) = rx.recv().await {
+                    if let Err(e) = srv.handle(&pkt, from).await {
+                        log::debug!("Shadowsocks UDP from {from}: {e}");
+                    }
+                }
+            });
+            child_aborts.push(worker_handle.abort_handle());
+            worker_txs.push(tx);
+        }
+
+        let sweep_srv = server.clone();
+        let sweep_handle = crate::network_tasks::spawn(async move {
+            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                sweep.tick().await;
+                sweep_srv.sweep_idle();
+            }
+        });
+        child_aborts.push(sweep_handle.abort_handle());
+
+        let task = crate::network_tasks::spawn(async move {
+            let _guard = ShutdownGuard {
+                handles: child_aborts,
+                server,
+            };
+            if let Some(admission) = admission {
+                admission.cancelled().await;
+            }
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let shard = shard_for(from, worker_count);
+                let _ = worker_txs[shard].try_send((Bytes::copy_from_slice(&buf[..n]), from));
+            }
+        });
+
+        Ok(Self {
+            selector,
+            resolver: live_resolver,
+            task: Some(task),
+        })
+    }
+
+    pub(crate) fn prepare_update(
+        &self,
+        config: &ResolvedServerConfig,
+        resolver: Arc<dyn Resolver>,
+    ) -> io::Result<StagedSsUdpUpdate> {
+        let (_, _, _, selector) = build_ss_udp_parts(config, &resolver)?;
+        Ok(StagedSsUdpUpdate { selector, resolver })
+    }
+
+    pub(crate) fn commit_update(&mut self, update: StagedSsUdpUpdate) {
+        self.selector.store(update.selector);
+        self.resolver.store(update.resolver);
+    }
+
+    pub(crate) async fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SsUdpLiveHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub(crate) fn listener_key_parts(
+    config: &ResolvedServerConfig,
+) -> io::Result<(ShadowsocksCipher, [u8; 32])> {
+    let ResolvedServerProxyConfig::Shadowsocks { config: ss, .. } = &config.protocol else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDP listener transport is only supported for Shadowsocks",
+        ));
+    };
+    let (cipher, digest_input): (ShadowsocksCipher, Vec<u8>) = match ss {
+        ShadowsocksConfig::Legacy { cipher, password } => (*cipher, password.as_bytes().to_vec()),
+        ShadowsocksConfig::Aead2022 {
+            cipher, key_bytes, ..
+        } => {
+            if cipher.algorithm().key_len() != key_bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Shadowsocks 2022 key must be {} bytes",
+                        cipher.algorithm().key_len()
+                    ),
+                ));
+            }
+            (*cipher, key_bytes.to_vec())
+        }
+    };
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &digest_input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok((cipher, out))
+}
+
+fn build_ss_udp_parts(
+    config: &ResolvedServerConfig,
+    resolver: &Arc<dyn Resolver>,
+) -> io::Result<(
+    ShadowsocksCipher,
+    Mode,
+    Option<Arc<UserStore>>,
+    Arc<ClientProxySelector>,
+)> {
+    let ResolvedServerProxyConfig::Shadowsocks { config: ss, .. } = &config.protocol else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDP listener transport is only supported for Shadowsocks",
+        ));
+    };
+    let (cipher, mode, store) = match ss {
+        ShadowsocksConfig::Legacy { cipher, password } => {
+            let store = lookup_store(password);
+            let key = store
+                .is_none()
+                .then(|| DefaultKey::new(password, cipher.algorithm().key_len()));
+            (*cipher, Mode::Aead { key }, store)
+        }
+        ShadowsocksConfig::Aead2022 {
+            cipher, key_bytes, ..
+        } => {
+            if cipher.algorithm().key_len() != key_bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Shadowsocks 2022 key must be {} bytes",
+                        cipher.algorithm().key_len()
+                    ),
+                ));
+            }
+            use base64::Engine as _;
+            let store = lookup_store(&base64::engine::general_purpose::STANDARD.encode(key_bytes));
+            let mode = if cipher.name() == "chacha20-ietf-poly1305" {
+                Mode::Aead2022ChaCha {
+                    psk: key_bytes.clone(),
+                }
+            } else {
+                let ecb_dec = Arc::new(aes_ecb_decryptor(key_bytes)?);
+                Mode::Aead2022 {
+                    psk: key_bytes.clone(),
+                    ecb_dec,
+                }
+            };
+            (*cipher, mode, store)
+        }
+    };
+    let selector = Arc::new(
+        crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
+            config.rules.clone().into_vec(),
+            resolver.clone(),
+        )?
+        .with_sniff(config.sniff)
+        .with_route_only(config.route_only)
+        .with_dns_interception(resolver.clone(), super::dns_hijack()),
+    );
+    Ok((cipher, mode, store, selector))
 }
 
 /// Starts the UDP side of a Shadowsocks server entry.

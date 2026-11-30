@@ -6,8 +6,10 @@ use tokio::io::AsyncWriteExt;
 
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::client_proxy_selector::{
+    ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
+};
+use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session_live};
 use crate::resolver::Resolver;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
@@ -28,7 +30,9 @@ pub struct VlessTcpServerHandler {
     user_id: crate::tunnix::UuidAuth,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
+    live_selector: Option<LiveSelector>,
     resolver: Arc<dyn Resolver>,
+    live_resolver: Option<LiveResolver>,
     fallback: Option<NetLocation>,
     encryption: Option<Arc<ServerEncryption>>,
     vision: bool,
@@ -64,11 +68,37 @@ impl VlessTcpServerHandler {
             user_id: crate::tunnix::UuidAuth::from_config(user_id)?,
             udp_enabled,
             proxy_selector,
+            live_selector: None,
             resolver,
+            live_resolver: None,
             fallback,
             encryption,
             vision,
         })
+    }
+
+    pub(crate) fn with_live(
+        mut self,
+        live_selector: Option<LiveSelector>,
+        live_resolver: Option<LiveResolver>,
+    ) -> Self {
+        self.live_selector = live_selector;
+        self.live_resolver = live_resolver;
+        self
+    }
+
+    fn selector_source(&self) -> SelectorSource {
+        match &self.live_selector {
+            Some(live) => SelectorSource::Live(live.clone()),
+            None => SelectorSource::Static(self.proxy_selector.clone()),
+        }
+    }
+
+    fn resolver_source(&self) -> ResolverSource {
+        match &self.live_resolver {
+            Some(live) => ResolverSource::Live(live.clone()),
+            None => ResolverSource::Static(self.resolver.clone()),
+        }
     }
 }
 
@@ -148,7 +178,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
                     stream,
                     &self.user_id,
                     self.udp_enabled,
-                    self.proxy_selector.clone(),
+                    self.selector_source(),
                     &self.resolver,
                     None,
                     VisionWriteErrorPolicy::AcknowledgeAccepted,
@@ -225,15 +255,15 @@ impl TcpServerHandler for VlessTcpServerHandler {
                     write_all(&mut server_stream, SERVER_RESPONSE_HEADER).await?;
                     server_stream.flush().await?;
 
-                    let proxy_selector = self.proxy_selector.clone();
-                    let resolver = self.resolver.clone();
+                    let proxy_selector = self.selector_source();
+                    let resolver = self.resolver_source();
                     let udp_enabled = self.udp_enabled;
 
                     // Pass any unparsed data for the h2mux session
                     let initial_data = stream_reader.unparsed_data_owned();
 
                     return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                        if let Err(e) = handle_h2mux_session(
+                        if let Err(e) = handle_h2mux_session_live(
                             server_stream,
                             initial_data,
                             udp_enabled,
@@ -311,7 +341,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
                 Ok(TcpServerSetupResult::SessionBasedUdp {
                     stream: Box::new(xudp_stream),
                     need_initial_flush: self.encryption.is_some(),
-                    proxy_selector: self.proxy_selector.clone(),
+                    proxy_selector: self.selector_source(),
                 })
             }
             unknown_protocol_type => {
@@ -329,7 +359,7 @@ pub(crate) async fn setup_custom_tls_vision_vless_server_stream<S>(
     tls_stream: S,
     user_id: &crate::tunnix::UuidAuth,
     udp_enabled: bool,
-    proxy_selector: Arc<ClientProxySelector>,
+    proxy_selector: impl Into<SelectorSource>,
     resolver: &Arc<dyn Resolver>,
     fallback: Option<NetLocation>,
 ) -> std::io::Result<TcpServerSetupResult>
@@ -340,7 +370,7 @@ where
         tls_stream,
         user_id,
         udp_enabled,
-        proxy_selector,
+        proxy_selector.into(),
         resolver,
         fallback,
         VisionWriteErrorPolicy::Legacy,
@@ -352,7 +382,7 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
     mut tls_stream: S,
     user_id: &crate::tunnix::UuidAuth,
     udp_enabled: bool,
-    proxy_selector: Arc<ClientProxySelector>,
+    proxy_selector: SelectorSource,
     resolver: &Arc<dyn Resolver>,
     fallback: Option<NetLocation>,
     policy: VisionWriteErrorPolicy,
@@ -428,6 +458,7 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
             let vision_stream = VisionStream::new_server(tls_stream, user_uuid, unparsed_data)?
                 .with_write_error_policy(policy);
 
+            let static_selector = proxy_selector.load_full();
             Ok(TcpServerSetupResult::TcpForward {
                 connection_failure_response: None,
                 remote_location,
@@ -435,7 +466,7 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
                 need_initial_flush: false,
                 connection_success_response: None, // VisionStream will send VLESS response with first write
                 initial_remote_data: None,         // Data fed to VisionStream instead
-                proxy_selector: proxy_selector.clone(),
+                proxy_selector: static_selector,
             })
         }
         COMMAND_UDP => {
@@ -469,7 +500,7 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
                 remote_location,
                 stream: Box::new(vless_stream),
                 need_initial_flush: native_encryption,
-                proxy_selector: proxy_selector.clone(),
+                proxy_selector: proxy_selector.load_full(),
             })
         }
         COMMAND_MUX => {
@@ -492,8 +523,9 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
                         .with_write_error_policy(policy);
 
                 // Wrap VISION stream in XUDP stream
+                let static_selector = proxy_selector.load_full();
                 let xudp_stream = XudpMessageStream::new(Box::new(vision_stream))
-                    .with_legacy_resolution(!proxy_selector.fake_dns_enabled());
+                    .with_legacy_resolution(!static_selector.fake_dns_enabled());
 
                 Ok(TcpServerSetupResult::SessionBasedUdp {
                     stream: Box::new(xudp_stream),
@@ -510,8 +542,9 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
                 write_all(&mut tls_stream, SERVER_RESPONSE_HEADER).await?;
 
                 // Wrap TLS stream in XUDP stream
+                let static_selector = proxy_selector.load_full();
                 let mut xudp_stream = XudpMessageStream::new(Box::new(tls_stream))
-                    .with_legacy_resolution(!proxy_selector.fake_dns_enabled());
+                    .with_legacy_resolution(!static_selector.fake_dns_enabled());
 
                 // Feed any unparsed data to XUDP stream
                 if !unparsed_data.is_empty() {

@@ -13,10 +13,12 @@ use crate::async_stream::{
     AsyncFlushMessage, AsyncPing, AsyncReadTargetedMessage, AsyncShutdownMessage,
     AsyncTargetedMessageStream, AsyncWriteSourcedMessage,
 };
+#[cfg(test)]
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{ResolverSource, SelectorSource};
 use crate::resolver::Resolver;
 
-use super::{ServerStream, run_udp_routing_with_uplink_meter};
+use super::{ServerStream, run_udp_routing_live_with_uplink_meter};
 
 const QUEUE_SIZE: usize = 4;
 type Reply = (Vec<u8>, NetLocation);
@@ -32,7 +34,7 @@ pub struct UdpRelay {
 
 impl UdpRelay {
     pub fn new(
-        selector: Arc<ClientProxySelector>,
+        selector: impl Into<SelectorSource>,
         resolver: Arc<dyn Resolver>,
         peer: Option<std::net::SocketAddr>,
     ) -> io::Result<Self> {
@@ -40,11 +42,22 @@ impl UdpRelay {
     }
 
     pub fn new_with_meter(
-        selector: Arc<ClientProxySelector>,
+        selector: impl Into<SelectorSource>,
         resolver: Arc<dyn Resolver>,
         peer: Option<std::net::SocketAddr>,
         meter: Option<Arc<crate::tunnix::ConnMeter>>,
     ) -> io::Result<Self> {
+        Self::new_with_sources(selector.into(), ResolverSource::Static(resolver), peer, meter)
+    }
+
+    pub fn new_with_sources(
+        selector: impl Into<SelectorSource>,
+        resolver: impl Into<ResolverSource>,
+        peer: Option<std::net::SocketAddr>,
+        meter: Option<Arc<crate::tunnix::ConnMeter>>,
+    ) -> io::Result<Self> {
+        let selector = selector.into();
+        let resolver = resolver.into();
         let permit = crate::resources::try_stream().ok_or_else(crate::resources::exhausted)?;
         let (tx, input) = mpsc::channel(QUEUE_SIZE);
         let (output, rx) = mpsc::channel(QUEUE_SIZE);
@@ -54,7 +67,7 @@ impl UdpRelay {
             peer,
         };
         let task = crate::network_tasks::spawn(async move {
-            let _ = run_udp_routing_with_uplink_meter(
+            let _ = run_udp_routing_live_with_uplink_meter(
                 ServerStream::Targeted(Box::new(stream)),
                 selector,
                 resolver,

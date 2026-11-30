@@ -215,7 +215,7 @@ pub async fn setup_reality_server_stream(
                 tls_stream,
                 &vision_cfg.user_id,
                 vision_cfg.udp_enabled,
-                target.effective_selector.clone(),
+                vision_cfg.selector_source(&target.effective_selector),
                 resolver,
                 vision_cfg.fallback.clone(),
             )

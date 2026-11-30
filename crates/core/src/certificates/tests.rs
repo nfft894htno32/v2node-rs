@@ -74,7 +74,7 @@ fn symlink_replacement_and_expiry() {
     std::fs::rename(dir.path().join("next"), dir.path().join("current")).unwrap();
     assert!(source.refresh_files().unwrap());
     assert_eq!(source.current().unwrap().cert[0], *second.cert.der());
-    source.material.write().as_mut().unwrap().not_after = now() - 1;
+    source.set_validity_for_test(None, now() - 1);
     assert!(source.current().is_none());
 }
 
@@ -600,7 +600,7 @@ fn late_session_tickets_cannot_cross_certificate_generations() {
             .get(b"current-ticket"),
         Some(b"current-session".to_vec())
     );
-    source.material.write().as_mut().unwrap().not_after = now() - 1;
+    source.set_validity_for_test(None, now() - 1);
     assert!(!source.snapshot(&base).session_storage.can_cache());
     assert!(
         source
@@ -742,6 +742,133 @@ async fn live_quic_rotation_keeps_existing_connection_and_endpoint() {
         server.close(0u32.into(), b"done");
         client.wait_idle().await;
         server.wait_idle().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn source_arc_swap_supports_lock_free_concurrent_reads_during_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = certificate();
+    let second = certificate();
+    write_pair(dir.path(), &first);
+    let source = file_source(dir.path());
+    let d1 = first.cert.der().as_ref().to_vec();
+    let d2 = second.cert.der().as_ref().to_vec();
+    assert_ne!(d1, d2);
+    assert_eq!(source.current().unwrap().cert[0].as_ref(), d1.as_slice());
+
+    write_pair(dir.path(), &second);
+    source.refresh_files().unwrap();
+    assert_eq!(source.current().unwrap().cert[0].as_ref(), d2.as_slice());
+    write_pair(dir.path(), &first);
+    source.refresh_files().unwrap();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let src = source.clone();
+        let stop = stop.clone();
+        let d1 = d1.clone();
+        let d2 = d2.clone();
+        readers.push(std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let mat = src.current().expect("material always present");
+                let der = mat.cert[0].as_ref();
+                assert!(der == d1.as_slice() || der == d2.as_slice());
+            }
+        }));
+    }
+
+    for i in 0..16 {
+        let pair = if i % 2 == 0 { &second } else { &first };
+        write_pair(dir.path(), pair);
+        source.refresh_files().unwrap();
+        tokio::task::yield_now().await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert_eq!(source.current().unwrap().cert[0].as_ref(), d1.as_slice());
+}
+
+#[tokio::test]
+async fn quic_endpoint_set_server_config_live_swap_preserves_active_connection() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let first = certificate();
+        let second = certificate();
+
+        let make_server_cfg = |pair: &rcgen::CertifiedKey<rcgen::KeyPair>| {
+            let cert = rustls::pki_types::CertificateDer::from(pair.cert.der().to_vec());
+            let key =
+                rustls::pki_types::PrivateKeyDer::try_from(pair.signing_key.serialize_der())
+                    .unwrap();
+            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+            tls.alpn_protocols = vec![b"test".to_vec()];
+            tls.max_early_data_size = u32::MAX;
+            let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+            quinn::ServerConfig::with_crypto(Arc::new(crypto))
+        };
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let endpoint = crate::quic_endpoint::QuicEndpoint::new(
+            Some(make_server_cfg(&first)),
+            socket,
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_client(
+            &[&first, &second],
+            "test",
+        ))
+        .unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
+
+        let (old, accepted) = tokio::join!(client.connect(address, "proxy.test").unwrap(), async {
+            endpoint.accept().await.unwrap().accept().unwrap().await
+        });
+        let old = old.unwrap();
+        let accepted = accepted.unwrap();
+
+        endpoint.set_server_config(Some(make_server_cfg(&second)));
+
+        let (new, next_accepted) =
+            tokio::join!(client.connect(address, "proxy.test").unwrap(), async {
+                endpoint.accept().await.unwrap().accept().unwrap().await
+            });
+        let new = new.unwrap();
+        let next_accepted = next_accepted.unwrap();
+        let peer = new
+            .peer_identity()
+            .unwrap()
+            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            .unwrap();
+        assert_eq!(peer[0], *second.cert.der());
+
+        for (outgoing, incoming) in [(&old, &accepted), (&new, &next_accepted)] {
+            let mut send = outgoing.open_uni().await.unwrap();
+            send.write_all(b"endpoint-ok").await.unwrap();
+            send.finish().unwrap();
+            let mut recv = incoming.accept_uni().await.unwrap();
+            assert_eq!(recv.read_to_end(1024).await.unwrap(), b"endpoint-ok");
+        }
+        assert!(dir.path().exists());
+        client.close(0u32.into(), b"done");
+        endpoint.close(0u32.into(), b"done");
+        client.wait_idle().await;
     })
     .await
     .unwrap();

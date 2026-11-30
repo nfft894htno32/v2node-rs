@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use rustc_hash::FxHashMap;
 
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
+use crate::client_proxy_selector::{ClientProxySelector, LiveSelector, SelectorSource};
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
 use crate::naiveproxy::UserLookup;
 use crate::reality::{RealityServerTarget, setup_reality_server_stream};
@@ -25,6 +25,16 @@ pub struct VisionVlessConfig {
     pub user_id: crate::tunnix::UuidAuth,
     pub udp_enabled: bool,
     pub fallback: Option<NetLocation>,
+    pub live_selector: Option<LiveSelector>,
+}
+
+impl VisionVlessConfig {
+    pub(crate) fn selector_source(&self, fallback: &Arc<ClientProxySelector>) -> SelectorSource {
+        match &self.live_selector {
+            Some(live) => SelectorSource::Live(live.clone()),
+            None => SelectorSource::Static(fallback.clone()),
+        }
+    }
 }
 
 /// Configuration for NaiveProxy inner protocol
@@ -331,7 +341,7 @@ impl TcpServerHandler for TlsServerHandler {
                             tls_stream,
                             &vision_cfg.user_id,
                             vision_cfg.udp_enabled,
-                            effective_selector.clone(),
+                            vision_cfg.selector_source(effective_selector),
                             &self.fallback_resolver,
                             vision_cfg.fallback.clone(),
                         )
