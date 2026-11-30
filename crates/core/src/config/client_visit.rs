@@ -96,6 +96,9 @@ pub(crate) fn visit_source_configs(
             Config::GlobalSettings(settings) => {
                 if let Some(dns) = &mut settings.default_dns {
                     visit_dns(&mut dns.servers, visitor)?;
+                    for route in &mut dns.routes {
+                        visit_dns(&mut route.servers, visitor)?;
+                    }
                 }
             }
             Config::ClientConfigGroup(group) => {
@@ -120,9 +123,17 @@ pub(crate) fn visit_source_configs(
                 visit_protocol(&mut server.protocol, visitor)?;
                 if let Some(dns) = &mut server.dns {
                     visit_dns(&mut dns.servers, visitor)?;
+                    for route in &mut dns.routes {
+                        visit_dns(&mut route.servers, visitor)?;
+                    }
                 }
             }
-            Config::DnsConfigGroup(group) => visit_dns(&mut group.dns_servers, visitor)?,
+            Config::DnsConfigGroup(group) => {
+                visit_dns(&mut group.dns_servers, visitor)?;
+                for route in &mut group.routes {
+                    visit_dns(&mut route.servers, visitor)?;
+                }
+            }
             _ => {}
         }
     }

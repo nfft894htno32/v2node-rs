@@ -24,11 +24,15 @@ impl<S: AsyncMessageStream> PeekMessageStream<S> {
     }
 
     pub(crate) async fn peek(&mut self) -> io::Result<Option<crate::rules::Protocol>> {
+        Ok(self.peek_sniff().await?.protocol)
+    }
+
+    pub(crate) async fn peek_sniff(&mut self) -> io::Result<crate::sniff::udp::UdpSniffResult> {
         let mut packet = crate::util::allocate_vec(65535);
         let mut buffer = ReadBuf::new(&mut packet);
         let read = poll_fn(|cx| Pin::new(&mut self.inner).poll_read_message(cx, &mut buffer));
         match tokio::time::timeout(crate::sniff::SNIFF_TIMEOUT, read).await {
-            Err(_) => Ok(None),
+            Err(_) => Ok(Default::default()),
             Ok(result) => {
                 result?;
                 let len = buffer.filled().len();
@@ -39,9 +43,9 @@ impl<S: AsyncMessageStream> PeekMessageStream<S> {
                     ));
                 }
                 packet.truncate(len);
-                let protocol = crate::sniff::udp::classify(&packet);
+                let sniffed = crate::sniff::udp::sniff(&packet);
                 self.packet = Some(packet.into_boxed_slice());
-                Ok(protocol)
+                Ok(sniffed)
             }
         }
     }

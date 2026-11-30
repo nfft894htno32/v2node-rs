@@ -1192,7 +1192,11 @@ impl<'a> UdpRouter<'a> {
         };
         super::ingress::classify_target(&self.selector, &mut prepared, data);
         // The destination alone cannot cache a block that depends on the first datagram.
-        let cache_policy_failure = !self.selector.has_protocol_rules()
+        let may_depend_on_packet = matches!(
+            &prepared,
+            IngressTarget::Forward(target) if self.selector.should_sniff_udp(target)
+        );
+        let cache_policy_failure = !may_depend_on_packet
             && matches!(&prepared, IngressTarget::Forward(target) if !target.is_fake_dns());
         if cache_policy_failure && self.blocked.get(&packet.destination).is_some() {
             return;

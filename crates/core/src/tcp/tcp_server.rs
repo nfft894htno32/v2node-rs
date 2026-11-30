@@ -648,6 +648,7 @@ async fn start_tcp_servers(
         protocol,
         rules,
         sniff,
+        route_only,
         ..
     } = config;
 
@@ -662,6 +663,7 @@ async fn start_tcp_servers(
     let client_proxy_selector = Arc::new(
         create_tcp_client_proxy_selector(rules.clone(), resolver.clone())?
             .with_sniff(sniff)
+            .with_route_only(route_only)
             // tunnix: client DNS is answered by the server's resolver.
             .with_dns_interception(resolver.clone(), crate::tunnix::dns_hijack()),
     );

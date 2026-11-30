@@ -4,7 +4,9 @@ use std::sync::Arc;
 use tokio::io::AsyncRead;
 
 use crate::address::NetLocation;
-use crate::client_proxy_selector::{ClientProxySelector, ConnectDecision, IngressTarget};
+use crate::client_proxy_selector::{
+    ClientProxySelector, ConnectDecision, IngressTarget, PreparedRoute,
+};
 use crate::control::connection_notes::{self, ConnectionNotes, Phase};
 use crate::resolver::Resolver;
 use crate::sniff::{SNIFF_TIMEOUT, StreamProbe};
@@ -121,11 +123,11 @@ impl PreparedTcp {
         selector: &'a ClientProxySelector,
         resolver: &Arc<dyn Resolver>,
     ) -> io::Result<TcpRoute<'a>> {
-        let (hostname, prefix) = if let Some(probe) = self.probe {
+        let (hostname, protocol, prefix) = if let Some(probe) = self.probe {
             let result = probe.finish(inbound, SNIFF_TIMEOUT).await?;
-            (result.hostname, result.prefix)
+            (result.hostname, result.protocol, result.prefix)
         } else {
-            (None, self.prefix)
+            (None, None, self.prefix)
         };
         let mut info = crate::control::flows::FlowInfo::default();
         if selector.tracks_flows()
@@ -134,6 +136,7 @@ impl PreparedTcp {
             info = target.flow_info();
             info.source = self.source;
             info.sniff_host = hostname.clone();
+            info.sniff_protocol = protocol.or(info.sniff_protocol);
         }
         info.notes = self.notes;
         let (wire_destination, target) = match self.target {
@@ -141,21 +144,30 @@ impl PreparedTcp {
                 wire_destination,
                 context,
             } => (wire_destination, TcpRouteTarget::LocalDns(context)),
-            IngressTarget::Forward(target) => {
+            IngressTarget::Forward(mut target) => {
+                if let Some(protocol) = protocol {
+                    target.traffic.protocol = Some(protocol);
+                }
                 let resolver =
                     connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
-                let routed = selector
-                    .judge_prepared_with_notes(
+                match selector
+                    .judge_prepared_for_ingress(
                         target,
                         hostname.as_deref(),
                         &resolver,
                         info.notes.as_deref(),
                     )
-                    .await?;
-                (
-                    routed.wire_destination,
-                    TcpRouteTarget::Forward(routed.decision),
-                )
+                    .await?
+                {
+                    PreparedRoute::LocalDns {
+                        wire_destination,
+                        context,
+                    } => (wire_destination, TcpRouteTarget::LocalDns(context)),
+                    PreparedRoute::Forward(routed) => (
+                        routed.wire_destination,
+                        TcpRouteTarget::Forward(routed.decision),
+                    ),
+                }
             }
         };
         Ok(TcpRoute {

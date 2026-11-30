@@ -138,6 +138,7 @@ pub async fn start_quic_servers(
         protocol,
         rules,
         sniff,
+        route_only,
         ..
     } = config;
 
@@ -224,6 +225,7 @@ pub async fn start_quic_servers(
     let client_proxy_selector = Arc::new(
         create_tcp_client_proxy_selector(rules.clone(), resolver.clone())?
             .with_sniff(sniff)
+            .with_route_only(route_only)
             // tunnix: client DNS is answered by the server's resolver.
             .with_dns_interception(resolver.clone(), crate::tunnix::dns_hijack()),
     );
@@ -441,6 +443,7 @@ mod tests {
         let config = ResolvedServerConfig {
             name: None,
             sniff: false,
+            route_only: false,
             bind_location: BindLocation::Address(OneOrSome::Some(
                 [first_addr, occupied_addr]
                     .into_iter()

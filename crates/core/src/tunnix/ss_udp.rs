@@ -633,6 +633,8 @@ pub async fn start(
         bind_location,
         protocol,
         rules,
+        sniff,
+        route_only,
         ..
     } = config;
     let ResolvedServerProxyConfig::Shadowsocks { config: ss, .. } = protocol else {
@@ -686,6 +688,8 @@ pub async fn start(
             rules.into_vec(),
             resolver.clone(),
         )?
+        .with_sniff(sniff)
+        .with_route_only(route_only)
         .with_dns_interception(resolver.clone(), super::dns_hijack()),
     );
     let mut handles = Vec::new();

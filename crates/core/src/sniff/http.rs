@@ -17,6 +17,7 @@ pub(super) struct HttpProbe {
     scanned: usize,
     line_start: usize,
     request_line_complete: bool,
+    is_http: bool,
     method_end: Option<usize>,
     #[cfg(test)]
     work: ProbeWork,
@@ -31,6 +32,10 @@ struct ProbeWork {
 }
 
 impl HttpProbe {
+    pub(super) fn is_http(&self) -> bool {
+        self.is_http
+    }
+
     pub(super) fn inspect(&mut self, prefix: &[u8]) -> Inspection {
         // Scan each byte once, then parse the completed head once. Tiny TCP fragments
         // must not repeatedly reparse an ever-growing header section.
@@ -80,7 +85,9 @@ impl HttpProbe {
                 {
                     self.work.head_parses += 1;
                 }
-                return Inspection::Finished(parse_host(&prefix[..end]));
+                let (is_http, host) = parse_head(&prefix[..end]);
+                self.is_http = is_http;
+                return Inspection::Finished(host);
             }
             self.line_start = end;
         }
@@ -120,33 +127,42 @@ fn valid_origin_form(target: &str) -> bool {
     true
 }
 
-fn parse_host(bytes: &[u8]) -> Option<String> {
+fn parse_head(bytes: &[u8]) -> (bool, Option<String>) {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut request = httparse::Request::new(&mut headers);
-    if !request.parse(bytes).ok()?.is_complete() || !supported_request(&request) {
-        return None;
-    }
-    let mut hosts = request
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("host"));
-    let value = hosts.next()?.value;
-    if hosts.next().is_some() {
-        return None;
-    }
-    let authority = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
-    if let Some((_, port)) = authority.rsplit_once(':')
-        && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+    if !request
+        .parse(bytes)
+        .ok()
+        .is_some_and(|status| status.is_complete())
+        || !supported_request(&request)
     {
-        return None;
+        return (false, None);
     }
-    let location = NetLocation::from_authority(authority, Some(80)).ok()?;
-    let name = location.address().hostname()?;
-    let name = name.strip_suffix('.').unwrap_or(name);
-    if name.ends_with('.') || name.parse::<IpAddr>().is_ok() || DnsName::try_from(name).is_err() {
-        return None;
-    }
-    Some(name.to_ascii_lowercase())
+    let host = (|| -> Option<String> {
+        let mut hosts = request
+            .headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("host"));
+        let value = hosts.next()?.value;
+        if hosts.next().is_some() {
+            return None;
+        }
+        let authority = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
+        if let Some((_, port)) = authority.rsplit_once(':')
+            && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        let location = NetLocation::from_authority(authority, Some(80)).ok()?;
+        let name = location.address().hostname()?;
+        let name = name.strip_suffix('.').unwrap_or(name);
+        if name.ends_with('.') || name.parse::<IpAddr>().is_ok() || DnsName::try_from(name).is_err()
+        {
+            return None;
+        }
+        Some(name.to_ascii_lowercase())
+    })();
+    (true, host)
 }
 
 #[cfg(test)]

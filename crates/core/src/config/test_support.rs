@@ -281,6 +281,7 @@ impl Inline for ResolvedServerConfig {
         Self {
             name: source.name,
             sniff: source.sniff,
+            route_only: source.route_only,
             bind_location: source.bind_location,
             protocol: ResolvedServerProxyConfig::inline(source.protocol),
             transport: source.transport,

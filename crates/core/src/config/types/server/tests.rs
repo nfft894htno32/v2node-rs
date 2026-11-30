@@ -45,6 +45,7 @@ fn create_test_server_config_http() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
             .into(),
         protocol: ServerProxyConfig::Http {
@@ -66,6 +67,7 @@ fn create_test_server_config_socks() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1080)
             .into(),
         protocol: ServerProxyConfig::Socks {
@@ -85,6 +87,7 @@ fn create_test_server_config_shadowsocks() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: BindLocation::Path(PathBuf::from("/tmp/ss.sock")),
         protocol: ServerProxyConfig::Shadowsocks {
             config: ShadowsocksConfig::Legacy {
@@ -105,6 +108,7 @@ fn create_test_server_config_vless() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(
             IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
             443,
@@ -143,6 +147,7 @@ fn create_test_server_config_trojan() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 443)
             .into(),
         protocol: ServerProxyConfig::Trojan {
@@ -189,6 +194,7 @@ fn create_test_server_config_tls() -> ServerConfig {
             .into(),
         name: None,
         sniff: false,
+        route_only: false,
         protocol: ServerProxyConfig::Tls {
             tls_targets,
             default_tls_target: Some(Box::new(TlsServerConfig {
@@ -225,6 +231,7 @@ fn create_test_server_config_vmess() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 10086)
             .into(),
         protocol: ServerProxyConfig::Vmess {
@@ -244,6 +251,7 @@ fn create_test_server_config_websocket() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
             .into(),
         protocol: ServerProxyConfig::Websocket {
@@ -275,6 +283,7 @@ fn create_test_server_config_port_forward() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090)
             .into(),
         protocol: ServerProxyConfig::PortForward {
@@ -295,6 +304,7 @@ fn create_test_server_config_hysteria2() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443)
             .into(),
         protocol: ServerProxyConfig::Hysteria2 {
@@ -328,6 +338,7 @@ fn create_test_server_config_tuic() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8443)
             .into(),
         protocol: ServerProxyConfig::TuicV5 {

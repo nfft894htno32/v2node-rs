@@ -53,10 +53,11 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
     if vision && info.protocol != Protocol::Vless {
         bail!("flow xtls-rprx-vision requires VLESS");
     }
-    let rules = rules(info, ctx);
+    let (rules, outbounds) = rules_and_outbounds(info, ctx);
+    let dns = build_dns_config(&info.routes, ctx);
     let address = bind_address(&info.listen_ip, info.port);
 
-    let server = match info.protocol {
+    let mut server = match info.protocol {
         Protocol::Hysteria2 | Protocol::Tuic => {
             let (cert, key) = certificate(info, ctx)?;
             let mut quic_settings = json!({"cert": cert, "key": key, "alpn_protocols": ["h3"]});
@@ -67,6 +68,8 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
                 "transport": "quic",
                 "quic_settings": quic_settings,
                 "protocol": inner,
+                "sniff": true,
+                "route_only": true,
                 "rules": rules,
             })
         }
@@ -102,6 +105,8 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
                 "address": address,
                 "transport": "tcp",
                 "protocol": protocol,
+                "sniff": true,
+                "route_only": true,
                 "rules": rules,
             });
             if setting_bool(&info.network_settings, &["acceptProxyProtocol", "accept_proxy_protocol"]) {
@@ -110,6 +115,9 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
             entry
         }
     };
+    if let Some(dns_cfg) = dns {
+        server["dns"] = dns_cfg;
+    }
     let mut servers = vec![server];
     // Shadowsocks clients send UDP natively on the same port unless HTTP obfs is active.
     if info.protocol == Protocol::Shadowsocks && ss_http_obfs(info).is_none() {
@@ -121,6 +129,7 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
         }
         servers.push(udp);
     }
+    servers.extend(outbounds);
     Ok(servers)
 }
 
@@ -765,7 +774,19 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn rules(info: &NodeInfo, ctx: &BuildContext<'_>) -> Value {
+enum DetourTarget {
+    Block,
+    Direct {
+        tag: Option<String>,
+        override_address: Option<String>,
+    },
+    Client {
+        tag: Option<String>,
+        config: Value,
+    },
+}
+
+fn rules_and_outbounds(info: &NodeInfo, ctx: &BuildContext<'_>) -> (Value, Vec<Value>) {
     // TUNNIX_ALLOW_PRIVATE=1 lifts the private-range block (local testing only).
     let allow_private = std::env::var("TUNNIX_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
     let mut rules = if allow_private {
@@ -773,16 +794,790 @@ fn rules(info: &NodeInfo, ctx: &BuildContext<'_>) -> Value {
     } else {
         vec![json!({"masks": BLOCKED_RANGES, "action": "block"})]
     };
-    let block = block_conditions(&info.routes, ctx);
-    if !block.is_empty() {
-        rules.push(json!({"conditions": {"any": block}, "action": "block"}));
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut seen_tags: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+
+    for route in &info.routes {
+        let action = route.action.as_str();
+        match action {
+            "block" => {
+                if let Some(cond) = combine_conditions(domain_conditions(&route.matches, action, ctx)) {
+                    rules.push(json!({
+                        "conditions": cond,
+                        "action": "block",
+                        "overrides_dns_interception": true,
+                    }));
+                }
+            }
+            "block_ip" => {
+                if let Some(cond) = combine_conditions(ip_conditions(&route.matches, action, ctx)) {
+                    rules.push(json!({
+                        "conditions": cond,
+                        "no_resolve": true,
+                        "action": "block",
+                        "overrides_dns_interception": true,
+                    }));
+                }
+            }
+            "block_port" => {
+                if let Some(cond) = combine_conditions(port_conditions(&route.matches, action)) {
+                    rules.push(json!({
+                        "conditions": cond,
+                        "action": "block",
+                        "overrides_dns_interception": true,
+                    }));
+                }
+            }
+            "protocol" => {
+                if let Some(cond) = combine_conditions(protocol_conditions(&route.matches, action)) {
+                    rules.push(json!({
+                        "conditions": cond,
+                        "action": "block",
+                        "overrides_dns_interception": true,
+                    }));
+                }
+            }
+            "dns" | "" => {}
+            "route" => {
+                let Some(cond) = combine_conditions(domain_conditions(&route.matches, action, ctx))
+                else {
+                    continue;
+                };
+                if let Some(raw) = route.action_value.as_deref()
+                    && let Some(detour) = parse_outbound_detour(raw, action)
+                {
+                    emit_detour_rule(
+                        cond,
+                        false,
+                        detour,
+                        &mut rules,
+                        &mut outbounds,
+                        &mut seen_tags,
+                    );
+                } else if route.action_value.is_none() {
+                    warn!("route rule (route) missing action_value; skipped");
+                }
+            }
+            "route_ip" => {
+                let Some(cond) = combine_conditions(ip_conditions(&route.matches, action, ctx)) else {
+                    continue;
+                };
+                if let Some(raw) = route.action_value.as_deref()
+                    && let Some(detour) = parse_outbound_detour(raw, action)
+                {
+                    emit_detour_rule(
+                        cond,
+                        true,
+                        detour,
+                        &mut rules,
+                        &mut outbounds,
+                        &mut seen_tags,
+                    );
+                } else if route.action_value.is_none() {
+                    warn!("route rule (route_ip) missing action_value; skipped");
+                }
+            }
+            "default_out" => {
+                if let Some(raw) = route.action_value.as_deref()
+                    && let Some(detour) = parse_outbound_detour(raw, action)
+                {
+                    emit_detour_rule(
+                        json!({"any_destination": true}),
+                        false,
+                        detour,
+                        &mut rules,
+                        &mut outbounds,
+                        &mut seen_tags,
+                    );
+                } else if route.action_value.is_none() {
+                    warn!("route rule (default_out) missing action_value; skipped");
+                }
+            }
+            other => {
+                warn!("route action {other:?} is not supported; skipped");
+            }
+        }
     }
+
     rules.push(json!({
         "conditions": {"any_destination": true},
         "action": "allow",
         "client_chain": {"protocol": {"type": "direct"}},
     }));
-    Value::Array(rules)
+    (Value::Array(rules), outbounds)
+}
+
+fn register_client_group(
+    base_tag: String,
+    chains: Value,
+    outbounds: &mut Vec<Value>,
+    seen_tags: &mut std::collections::HashMap<String, Value>,
+) -> String {
+    if let Some(existing) = seen_tags.get(&base_tag) {
+        if *existing == chains {
+            return base_tag;
+        }
+        let mut idx = 2usize;
+        loop {
+            let candidate = format!("{base_tag}__{idx}");
+            match seen_tags.get(&candidate) {
+                Some(existing_cand) if *existing_cand == chains => return candidate,
+                Some(_) => idx += 1,
+                None => {
+                    seen_tags.insert(candidate.clone(), chains.clone());
+                    outbounds.push(json!({
+                        "client_group": candidate,
+                        "client_chains": chains,
+                    }));
+                    return candidate;
+                }
+            }
+        }
+    }
+    seen_tags.insert(base_tag.clone(), chains.clone());
+    outbounds.push(json!({
+        "client_group": base_tag,
+        "client_chains": chains,
+    }));
+    base_tag
+}
+
+fn emit_detour_rule(
+    conditions: Value,
+    no_resolve: bool,
+    detour: DetourTarget,
+    rules: &mut Vec<Value>,
+    outbounds: &mut Vec<Value>,
+    seen_tags: &mut std::collections::HashMap<String, Value>,
+) {
+    let mut rule = match detour {
+        DetourTarget::Block => json!({
+            "conditions": conditions,
+            "action": "block",
+            "overrides_dns_interception": true,
+        }),
+        DetourTarget::Direct {
+            tag,
+            override_address,
+        } => {
+            let client_chain = match tag {
+                Some(t) if t != "direct" => {
+                    let group_name = register_client_group(
+                        t,
+                        json!([{"protocol": {"type": "direct"}}]),
+                        outbounds,
+                        seen_tags,
+                    );
+                    json!(group_name)
+                }
+                _ => json!({"protocol": {"type": "direct"}}),
+            };
+            let mut r = json!({
+                "conditions": conditions,
+                "action": "allow",
+                "client_chain": client_chain,
+                "overrides_dns_interception": true,
+            });
+            if let Some(addr) = override_address {
+                r["override_address"] = json!(addr);
+            }
+            r
+        }
+        DetourTarget::Client { tag, config } => {
+            let client_chain = match tag {
+                Some(mut t) => {
+                    if t == "direct" {
+                        t = "__detour_direct".to_string();
+                    }
+                    let group_name =
+                        register_client_group(t, json!([config]), outbounds, seen_tags);
+                    json!(group_name)
+                }
+                None => config,
+            };
+            json!({
+                "conditions": conditions,
+                "action": "allow",
+                "client_chain": client_chain,
+                "overrides_dns_interception": true,
+            })
+        }
+    };
+    if no_resolve {
+        rule["no_resolve"] = json!(true);
+    }
+    rules.push(rule);
+}
+
+fn combine_conditions(mut conds: Vec<Value>) -> Option<Value> {
+    match conds.len() {
+        0 => None,
+        1 => conds.pop(),
+        _ => Some(json!({"any": conds})),
+    }
+}
+
+fn build_dns_config(routes: &[crate::panel::Route], ctx: &BuildContext<'_>) -> Option<Value> {
+    let mut default_servers: Vec<String> = Vec::new();
+    let mut dns_routes: Vec<Value> = Vec::new();
+    for route in routes {
+        if route.action != "dns" {
+            continue;
+        }
+        let Some(raw) = route.action_value.as_deref() else {
+            warn!("route rule (dns) missing action_value; skipped");
+            continue;
+        };
+        let Some(server_url) = normalize_dns_server(raw) else {
+            warn!("route rule (dns) server {raw:?} is not supported; skipped");
+            continue;
+        };
+        if route.matches.is_empty() {
+            if !default_servers.contains(&server_url) {
+                default_servers.push(server_url);
+            }
+        } else if let Some(cond) = combine_conditions(domain_conditions(&route.matches, "dns", ctx)) {
+            dns_routes.push(json!({
+                "conditions": cond,
+                "servers": [server_url],
+                "skip_fallback": true,
+            }));
+        }
+    }
+    if default_servers.is_empty() && dns_routes.is_empty() {
+        return None;
+    }
+    if default_servers.is_empty() {
+        default_servers.push("system".to_string());
+    }
+    let mut cfg = json!({"servers": default_servers});
+    if !dns_routes.is_empty() {
+        cfg["routes"] = Value::Array(dns_routes);
+    }
+    Some(cfg)
+}
+
+fn normalize_dns_server(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("localhost") || s.eq_ignore_ascii_case("system") {
+        return Some("system".to_string());
+    }
+    let candidate = if let Some(rest) = s.strip_prefix("tcp+local://") {
+        format!("tcp://{rest}")
+    } else if let Some(rest) = s.strip_prefix("udp+local://") {
+        format!("udp://{rest}")
+    } else if let Some(rest) = s.strip_prefix("tls+local://") {
+        format!("tls://{rest}")
+    } else if let Some(rest) = s.strip_prefix("https+local://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = s.strip_prefix("h3+local://") {
+        format!("h3://{rest}")
+    } else if let Some(rest) = s.strip_prefix("quic+local://") {
+        format!("h3://{rest}")
+    } else if s.contains("://") {
+        s.to_string()
+    } else if let Ok(addr) = s.parse::<std::net::SocketAddr>() {
+        format!("udp://{addr}")
+    } else if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        if ip.is_ipv6() {
+            format!("udp://[{ip}]")
+        } else {
+            format!("udp://{ip}")
+        }
+    } else {
+        return None;
+    };
+    shoes::dns::ParsedDnsUrl::parse(&candidate)
+        .ok()
+        .map(|_| candidate)
+}
+
+fn format_host_port(address: &str, port: u16) -> String {
+    let address = address.trim();
+    if address.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    }
+}
+
+fn is_allowed_shoes_client_proxy(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match kind.to_ascii_lowercase().as_str() {
+        "direct" | "http" | "socks" | "socks5" | "shadowsocks" | "ss" | "vless" => true,
+        "tls" | "reality" | "websocket" | "ws" | "xhttp" | "splithttp" => obj
+            .get("protocol")
+            .is_some_and(is_allowed_shoes_client_proxy),
+        _ => false,
+    }
+}
+
+fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        warn!("route rule ({action}) has empty action_value; skipped");
+        return None;
+    }
+    let mut value: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("route rule ({action}) invalid action_value JSON ({e}); skipped");
+            return None;
+        }
+    };
+    let Some(obj) = value.as_object_mut() else {
+        warn!("route rule ({action}) action_value must be a JSON object; skipped");
+        return None;
+    };
+
+    // Form A: shoes-native ClientConfig JSON (`{"address": ..., "protocol": {"type": ...}}`).
+    if obj.get("protocol").is_some_and(|p| p.is_object()) {
+        if !is_allowed_shoes_client_proxy(&obj["protocol"]) {
+            warn!("route rule ({action}) shoes outbound protocol is not allowed; skipped");
+            return None;
+        }
+        let tag = obj
+            .remove("tag")
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let is_plain_direct = obj
+            .get("protocol")
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("direct"))
+            && obj.get("bind_interface").is_none();
+        if let Err(e) = serde_json::from_value::<shoes::config::ClientConfig>(value.clone()) {
+            warn!("route rule ({action}) invalid shoes ClientConfig JSON ({e}); skipped");
+            return None;
+        }
+        if is_plain_direct {
+            return Some(DetourTarget::Direct {
+                tag,
+                override_address: None,
+            });
+        }
+        return Some(DetourTarget::Client { tag, config: value });
+    }
+
+    // Form B: Xray OutboundDetourConfig JSON (`{"tag": ..., "protocol": ..., "settings": ..., "streamSettings": ...}`).
+    let tag = obj
+        .get("tag")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(proto) = obj.get("protocol").and_then(Value::as_str) else {
+        warn!("route rule ({action}) outbound missing protocol; skipped");
+        return None;
+    };
+    let settings = obj.get("settings").and_then(Value::as_object);
+    let stream = obj
+        .get("streamSettings")
+        .or_else(|| obj.get("stream_settings"))
+        .and_then(Value::as_object);
+
+    match proto.to_ascii_lowercase().as_str() {
+        "blackhole" | "block" => Some(DetourTarget::Block),
+        "freedom" | "direct" => {
+            let override_address = settings
+                .and_then(|s| s.get("redirect"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(DetourTarget::Direct {
+                tag,
+                override_address,
+            })
+        }
+        "socks" | "socks5" => {
+            let server = extract_xray_server(settings, "servers")?;
+            let (addr, port) = extract_addr_port(server, action, "socks")?;
+            let (username, password) = extract_user_pass(server);
+            let mut inner = json!({"type": "socks"});
+            if let Some(u) = username {
+                inner["username"] = json!(u);
+            }
+            if let Some(p) = password {
+                inner["password"] = json!(p);
+            }
+            let wrapped = wrap_detour_stream(inner, stream, false, action)?;
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+        }
+        "http" => {
+            let server = extract_xray_server(settings, "servers")?;
+            let (addr, port) = extract_addr_port(server, action, "http")?;
+            let (username, password) = extract_user_pass(server);
+            let mut inner = json!({"type": "http"});
+            if let Some(u) = username {
+                inner["username"] = json!(u);
+            }
+            if let Some(p) = password {
+                inner["password"] = json!(p);
+            }
+            let wrapped = wrap_detour_stream(inner, stream, false, action)?;
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+        }
+        "shadowsocks" | "ss" => {
+            let server = extract_xray_server(settings, "servers")?;
+            let (addr, port) = extract_addr_port(server, action, "shadowsocks")?;
+            let Some(cipher) = map_str(server, &["method", "cipher"]) else {
+                warn!("route rule ({action}) shadowsocks outbound missing method/cipher; skipped");
+                return None;
+            };
+            let Some(password) = map_str(server, &["password"]) else {
+                warn!("route rule ({action}) shadowsocks outbound missing password; skipped");
+                return None;
+            };
+            let udp_enabled = server
+                .get("uot")
+                .and_then(Value::as_bool)
+                .or_else(|| server.get("udp_enabled").and_then(Value::as_bool))
+                .unwrap_or(true);
+            let inner = json!({
+                "type": "shadowsocks",
+                "cipher": cipher,
+                "password": password,
+                "udp_enabled": udp_enabled,
+            });
+            let wrapped = wrap_detour_stream(inner, stream, false, action)?;
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+        }
+        "vless" => {
+            let server = extract_xray_server(settings, "vnext")
+                .or_else(|| extract_xray_server(settings, "servers"))?;
+            let (addr, port) = extract_addr_port(server, action, "vless")?;
+            let user = server
+                .get("users")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_object)
+                .unwrap_or(server);
+            let Some(user_id) = map_str(user, &["id", "user_id"]) else {
+                warn!("route rule ({action}) vless outbound missing user id; skipped");
+                return None;
+            };
+            let encryption = map_str(user, &["encryption"])
+                .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("none"));
+            let flow = map_str(user, &["flow"]);
+            let vision = flow.is_some_and(|f| f.eq_ignore_ascii_case("xtls-rprx-vision"));
+            let network = stream
+                .and_then(|s| map_str(s, &["network"]))
+                .unwrap_or("tcp")
+                .to_ascii_lowercase();
+            let security = stream
+                .and_then(|s| map_str(s, &["security"]))
+                .unwrap_or("none")
+                .to_ascii_lowercase();
+            let vision_on_tls = vision
+                && matches!(network.as_str(), "tcp" | "raw" | "")
+                && encryption.is_none()
+                && matches!(security.as_str(), "tls" | "reality");
+            let vision_on_vless = vision && encryption.is_some();
+
+            let mut inner = json!({
+                "type": "vless",
+                "user_id": user_id,
+                "udp_enabled": true,
+            });
+            if let Some(enc) = encryption {
+                inner["encryption"] = json!(enc);
+            }
+            if vision_on_vless {
+                inner["vision"] = json!(true);
+            }
+            let wrapped = wrap_detour_stream(inner, stream, vision_on_tls, action)?;
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+        }
+        other => {
+            warn!("route rule ({action}) outbound protocol {other:?} is not supported; skipped");
+            None
+        }
+    }
+}
+
+fn validate_detour_client(
+    tag: Option<String>,
+    address: String,
+    protocol: Value,
+    action: &str,
+) -> Option<DetourTarget> {
+    let config = json!({
+        "address": address,
+        "protocol": protocol,
+    });
+    if let Err(e) = serde_json::from_value::<shoes::config::ClientConfig>(config.clone()) {
+        warn!("route rule ({action}) generated invalid ClientConfig ({e}); skipped");
+        return None;
+    }
+    Some(DetourTarget::Client { tag, config })
+}
+
+fn extract_xray_server<'a>(
+    settings: Option<&'a serde_json::Map<String, Value>>,
+    list_key: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    let s = settings?;
+    if let Some(arr) = s.get(list_key).and_then(Value::as_array) {
+        return arr.first().and_then(Value::as_object);
+    }
+    if s.contains_key("address") {
+        return Some(s);
+    }
+    None
+}
+
+fn extract_addr_port(
+    server: &serde_json::Map<String, Value>,
+    action: &str,
+    proto: &str,
+) -> Option<(String, u16)> {
+    let Some(addr) = map_str(server, &["address"]) else {
+        warn!("route rule ({action}) {proto} outbound missing address; skipped");
+        return None;
+    };
+    let port_u64 = server
+        .get("port")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+    let Some(port) = port_u64.and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0) else {
+        warn!("route rule ({action}) {proto} outbound missing valid port; skipped");
+        return None;
+    };
+    Some((addr.to_string(), port))
+}
+
+fn extract_user_pass(server: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>) {
+    let user_obj = server
+        .get("users")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_object)
+        .unwrap_or(server);
+    let user = map_str(user_obj, &["user", "username"]).map(str::to_string);
+    let pass = map_str(user_obj, &["pass", "password"]).map(str::to_string);
+    (user, pass)
+}
+
+fn wrap_detour_stream(
+    inner: Value,
+    stream: Option<&serde_json::Map<String, Value>>,
+    vision_on_tls: bool,
+    action: &str,
+) -> Option<Value> {
+    let Some(stream) = stream else {
+        return Some(inner);
+    };
+    let network = map_str(stream, &["network"])
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let transported = match network.as_str() {
+        "tcp" | "raw" | "" => inner,
+        "ws" | "websocket" => {
+            let ws = stream
+                .get("wsSettings")
+                .or_else(|| stream.get("ws_settings"))
+                .and_then(Value::as_object);
+            let raw_path = ws
+                .and_then(|m| map_str(m, &["path"]))
+                .unwrap_or("/");
+            let (path, early) = split_early_data(raw_path);
+            let mut headers = ws
+                .and_then(|m| m.get("headers"))
+                .map(string_map)
+                .unwrap_or_default();
+            if let Some(host) = ws.and_then(|m| map_str(m, &["host", "Host"]))
+                && !headers.keys().any(|k| k.eq_ignore_ascii_case("host"))
+            {
+                headers.insert("Host".to_string(), json!(host));
+            }
+            let mut v = json!({
+                "type": "websocket",
+                "matching_path": path,
+                "protocol": inner,
+            });
+            if !headers.is_empty() {
+                v["matching_headers"] = Value::Object(headers);
+            }
+            if let Some(max) = early {
+                v["max_early_data"] = json!(max);
+                v["early_data_header_name"] = json!("sec-websocket-protocol");
+            }
+            v
+        }
+        "xhttp" | "splithttp" => {
+            let xh = stream
+                .get("xhttpSettings")
+                .or_else(|| stream.get("splithttpSettings"))
+                .or_else(|| stream.get("xhttp_settings"))
+                .and_then(Value::as_object);
+            let extra = xh
+                .and_then(|m| match m.get("extra") {
+                    Some(Value::Object(obj)) => Some(obj.clone()),
+                    Some(Value::String(s)) => {
+                        serde_json::from_str::<serde_json::Map<String, Value>>(s).ok()
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let path = xh
+                .and_then(|m| map_str(m, &["path"]))
+                .or_else(|| map_str(&extra, &["path"]))
+                .unwrap_or("/");
+            let mut v = json!({
+                "type": "xhttp",
+                "path": path,
+                "protocol": inner,
+            });
+            if let Some(host) = xh
+                .and_then(|m| map_str(m, &["host", "Host"]))
+                .or_else(|| map_str(&extra, &["host", "Host"]))
+            {
+                v["host"] = json!(host);
+            }
+            if let Some(mode) = xh
+                .and_then(|m| map_str(m, &["mode"]))
+                .or_else(|| map_str(&extra, &["mode"]))
+            {
+                v["mode"] = json!(mode);
+            }
+            let mut headers = extra
+                .get("headers")
+                .map(string_map)
+                .unwrap_or_default();
+            if let Some(xh_headers) = xh.and_then(|m| m.get("headers")) {
+                for (k, val) in string_map(xh_headers) {
+                    headers.insert(k, val);
+                }
+            }
+            if !headers.is_empty() {
+                v["headers"] = Value::Object(headers);
+            }
+            for (dst, keys) in [
+                ("http_version", &["httpVersion", "http_version"][..]),
+                ("x_padding_bytes", &["xPaddingBytes", "x_padding_bytes"][..]),
+                ("no_grpc_header", &["noGRPCHeader", "no_grpc_header"][..]),
+                ("sc_max_each_post_bytes", &["scMaxEachPostBytes", "sc_max_each_post_bytes"][..]),
+                ("sc_min_posts_interval_ms", &["scMinPostsIntervalMs", "sc_min_posts_interval_ms"][..]),
+                ("download_idle_timeout_secs", &["downloadIdleTimeoutSecs", "download_idle_timeout_secs"][..]),
+                ("packet_pipeline_depth", &["packetPipelineDepth", "packet_pipeline_depth"][..]),
+                ("limits", &["limits"][..]),
+                ("pool", &["pool"][..]),
+            ] {
+                if let Some(val) = keys
+                    .iter()
+                    .filter_map(|k| xh.and_then(|m| m.get(*k)).or_else(|| extra.get(*k)))
+                    .find(|val| !val.is_null())
+                {
+                    if dst == "http_version"
+                        && let Some(raw_ver) = val.as_str()
+                    {
+                        let lower = raw_ver.trim().to_ascii_lowercase();
+                        let norm = match lower.as_str() {
+                            "1" | "1.1" | "http/1.1" | "h1" => "h1",
+                            "2" | "http/2" | "h2" => "h2",
+                            "3" | "http/3" | "h3" => "h3",
+                            "auto" => "auto",
+                            other => other,
+                        };
+                        v[dst] = json!(norm);
+                    } else {
+                        v[dst] = val.clone();
+                    }
+                }
+            }
+            v
+        }
+        other => {
+            warn!("route rule ({action}) outbound stream network {other:?} is not supported; skipped");
+            return None;
+        }
+    };
+
+    let security = map_str(stream, &["security"])
+        .unwrap_or("none")
+        .to_ascii_lowercase();
+    match security.as_str() {
+        "none" | "" => Some(transported),
+        "tls" => {
+            let tls = stream
+                .get("tlsSettings")
+                .or_else(|| stream.get("tls_settings"))
+                .and_then(Value::as_object);
+            let allow_insecure = tls
+                .map(|m| setting_bool(m, &["allowInsecure", "allow_insecure"]))
+                .unwrap_or(false);
+            let mut v = json!({
+                "type": "tls",
+                "verify": !allow_insecure,
+                "protocol": transported,
+            });
+            if vision_on_tls {
+                v["vision"] = json!(true);
+            }
+            if let Some(tls) = tls {
+                if let Some(sni) = map_str(tls, &["serverName", "server_name"]) {
+                    v["sni_hostname"] = json!(sni);
+                }
+                if let Some(alpn) = tls.get("alpn").or_else(|| tls.get("alpn_protocols")) {
+                    let list = string_or_array(alpn);
+                    if !list.is_empty() {
+                        v["alpn_protocols"] = json!(list);
+                    }
+                }
+            }
+            Some(v)
+        }
+        "reality" => {
+            let reality = stream
+                .get("realitySettings")
+                .or_else(|| stream.get("reality_settings"))
+                .and_then(Value::as_object);
+            let Some(reality) = reality else {
+                warn!("route rule ({action}) REALITY outbound missing realitySettings; skipped");
+                return None;
+            };
+            let Some(public_key) = map_str(reality, &["publicKey", "public_key", "password"]) else {
+                warn!("route rule ({action}) REALITY outbound missing publicKey; skipped");
+                return None;
+            };
+            let short_id = map_str(reality, &["shortId", "short_id"]).unwrap_or("");
+            let mut v = json!({
+                "type": "reality",
+                "public_key": public_key,
+                "short_id": short_id,
+                "protocol": transported,
+            });
+            if vision_on_tls {
+                v["vision"] = json!(true);
+            }
+            if let Some(sni) = map_str(reality, &["serverName", "server_name"]) {
+                v["sni_hostname"] = json!(sni);
+            }
+            if let Some(pq) = map_str(reality, &["mldsa65Verify", "mldsa65_verify"]) {
+                v["mldsa65_verify"] = json!(pq);
+            }
+            Some(v)
+        }
+        other => {
+            warn!("route rule ({action}) outbound stream security {other:?} is not supported; skipped");
+            None
+        }
+    }
 }
 
 fn resolve_geo_path(filename: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> PathBuf {
@@ -892,125 +1687,126 @@ fn parse_geo_match(m: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> Option<Va
     shoes::tunnix::is_valid_condition(&expr).then_some(expr)
 }
 
-/// Translates panel block routes into core rule conditions, following Xray semantics as v2node
-/// does: `block` matches domains, `block_ip` addresses, `block_port` ports and `protocol`
-/// sniffed protocols. Entries the core cannot express are skipped with a warning, so an
-/// unsupported rule never prevents the node from starting.
-fn block_conditions(routes: &[crate::panel::Route], ctx: &BuildContext<'_>) -> Vec<Value> {
+fn domain_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -> Vec<Value> {
     let mut lists: std::collections::BTreeMap<&'static str, Vec<Value>> = Default::default();
     let mut extra_conditions: Vec<Value> = Vec::new();
-    let skip = |action: &str, m: &str| {
-        warn!("route rule ({action}) match {m:?} is not supported; skipped");
-    };
-    for route in routes {
-        let action = route.action.as_str();
-        for m in route
-            .matches
-            .iter()
-            .map(|m| m.trim())
-            .filter(|m| !m.is_empty())
-        {
-            let entry: Option<(&'static str, Value)> = match action {
-                "block" => {
-                    if let Some(v) = m.strip_prefix("domain:") {
-                        Some(("domain_suffix", json!(v)))
-                    } else if let Some(v) = m.strip_prefix("full:") {
-                        Some(("domain", json!(v)))
-                    } else if let Some(v) = m.strip_prefix("keyword:") {
-                        Some(("domain_keyword", json!(v)))
-                    } else if let Some(v) = m.strip_prefix("regexp:") {
-                        Some(("domain_regex", json!(v)))
-                    } else if m.starts_with("geosite:") || m.starts_with("ext:") {
-                        if let Some(expr) = parse_geo_match(m, false, ctx) {
-                            extra_conditions.push(expr);
-                        } else {
-                            skip(action, m);
-                        }
-                        continue;
-                    } else if m.contains(':') {
-                        None
-                    } else {
-                        // Xray treats a bare string as a substring match.
-                        Some(("domain_keyword", json!(m)))
-                    }
-                }
-                "block_ip" => {
-                    if (m.starts_with("geoip:") || m.starts_with("ext:"))
-                        && m.parse::<std::net::Ipv6Addr>().is_err()
-                        && !m.contains('/')
-                    {
-                        if let Some(expr) = parse_geo_match(m, true, ctx) {
-                            extra_conditions.push(expr);
-                        } else {
-                            skip(action, m);
-                        }
-                        continue;
-                    } else if m.contains(':')
-                        && m.parse::<std::net::Ipv6Addr>().is_err()
-                        && !m.contains('/')
-                    {
-                        None
-                    } else if let Ok(ip) = m.parse::<std::net::IpAddr>() {
-                        let bits = if ip.is_ipv4() { 32 } else { 128 };
-                        Some(("ip_cidr", json!(format!("{ip}/{bits}"))))
-                    } else {
-                        Some(("ip_cidr", json!(m)))
-                    }
-                }
-                "block_port" => {
-                    for part in m.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                        match part.parse::<u16>() {
-                            Ok(port) => lists
-                                .entry("destination_port")
-                                .or_default()
-                                .push(json!(port)),
-                            Err(_) => push_checked(
-                                &mut lists,
-                                "destination_port_range",
-                                json!(part.replace('-', ":")),
-                                action,
-                                part,
-                            ),
-                        }
-                    }
-                    continue;
-                }
-                // QUIC is UDP to port 443; other sniffed protocols are not available.
-                "protocol" if m.eq_ignore_ascii_case("quic") => {
-                    lists.entry("quic").or_default().push(json!(true));
-                    continue;
-                }
-                "protocol" => None,
-                "dns" => continue,
-                _ => {
-                    skip(action, m);
-                    continue;
-                }
-            };
-            match entry {
-                Some((key, value)) => push_checked(&mut lists, key, value, action, m),
-                None => skip(action, m),
+    for m in matches.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+        let entry: Option<(&'static str, Value)> = if let Some(v) = m.strip_prefix("domain:") {
+            Some(("domain_suffix", json!(v)))
+        } else if let Some(v) = m.strip_prefix("full:") {
+            Some(("domain", json!(v)))
+        } else if let Some(v) = m.strip_prefix("keyword:") {
+            Some(("domain_keyword", json!(v)))
+        } else if let Some(v) = m.strip_prefix("regexp:") {
+            Some(("domain_regex", json!(v)))
+        } else if m.starts_with("geosite:") || m.starts_with("ext:") {
+            if let Some(expr) = parse_geo_match(m, false, ctx) {
+                extra_conditions.push(expr);
+            } else {
+                warn!("route rule ({action}) match {m:?} is not supported; skipped");
             }
-        }
-        if !matches!(
-            action,
-            "block" | "block_ip" | "block_port" | "protocol" | "dns" | ""
-        ) && route.matches.is_empty()
-        {
-            warn!("route action {action:?} is not supported; skipped");
-        }
-    }
-
-    let mut conditions = Vec::new();
-    for (key, values) in lists {
-        if key == "quic" {
-            conditions.push(json!({"all": [{"network": "udp"}, {"destination_port": [443]}]}));
+            continue;
+        } else if m.contains(':') {
+            None
         } else {
-            conditions.push(json!({ key: values }));
+            // Xray treats a bare string as a substring match.
+            Some(("domain_keyword", json!(m)))
+        };
+        match entry {
+            Some((key, value)) => push_checked(&mut lists, key, value, action, m),
+            None => warn!("route rule ({action}) match {m:?} is not supported; skipped"),
         }
     }
+    let mut conditions: Vec<Value> = lists
+        .into_iter()
+        .map(|(key, values)| json!({ key: values }))
+        .collect();
     conditions.extend(extra_conditions);
     conditions
+}
+
+fn ip_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -> Vec<Value> {
+    let mut lists: std::collections::BTreeMap<&'static str, Vec<Value>> = Default::default();
+    let mut extra_conditions: Vec<Value> = Vec::new();
+    for m in matches.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+        if (m.starts_with("geoip:") || m.starts_with("ext:"))
+            && m.parse::<std::net::Ipv6Addr>().is_err()
+            && !m.contains('/')
+        {
+            if let Some(expr) = parse_geo_match(m, true, ctx) {
+                extra_conditions.push(expr);
+            } else {
+                warn!("route rule ({action}) match {m:?} is not supported; skipped");
+            }
+            continue;
+        }
+        let entry: Option<(&'static str, Value)> =
+            if m.contains(':') && m.parse::<std::net::Ipv6Addr>().is_err() && !m.contains('/') {
+                None
+            } else if let Ok(ip) = m.parse::<std::net::IpAddr>() {
+                let bits = if ip.is_ipv4() { 32 } else { 128 };
+                Some(("ip_cidr", json!(format!("{ip}/{bits}"))))
+            } else {
+                Some(("ip_cidr", json!(m)))
+            };
+        match entry {
+            Some((key, value)) => push_checked(&mut lists, key, value, action, m),
+            None => warn!("route rule ({action}) match {m:?} is not supported; skipped"),
+        }
+    }
+    let mut conditions: Vec<Value> = lists
+        .into_iter()
+        .map(|(key, values)| json!({ key: values }))
+        .collect();
+    conditions.extend(extra_conditions);
+    conditions
+}
+
+fn port_conditions(matches: &[String], action: &str) -> Vec<Value> {
+    let mut lists: std::collections::BTreeMap<&'static str, Vec<Value>> = Default::default();
+    for m in matches.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+        for part in m.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match part.parse::<u16>() {
+                Ok(port) if port > 0 => lists
+                    .entry("destination_port")
+                    .or_default()
+                    .push(json!(port)),
+                Ok(_) => warn!("route rule ({action}) match {part:?} is not valid; skipped"),
+                Err(_) => push_checked(
+                    &mut lists,
+                    "destination_port_range",
+                    json!(part.replace('-', ":")),
+                    action,
+                    part,
+                ),
+            }
+        }
+    }
+    lists
+        .into_iter()
+        .map(|(key, values)| json!({ key: values }))
+        .collect()
+}
+
+fn protocol_conditions(matches: &[String], action: &str) -> Vec<Value> {
+    let mut protos: Vec<Value> = Vec::new();
+    for m in matches.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+        let normalized = m.to_ascii_lowercase();
+        match normalized.as_str() {
+            "http" | "tls" | "quic" | "bittorrent" | "stun" | "dtls" => {
+                let val = json!(normalized);
+                if !protos.contains(&val) {
+                    protos.push(val);
+                }
+            }
+            _ => warn!("route rule ({action}) match {m:?} is not supported; skipped"),
+        }
+    }
+    if protos.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({"protocol": protos})]
+    }
 }
 
 /// Adds `value` to the `key` list only if the core accepts it on its own.
@@ -1065,44 +1861,70 @@ mod tests {
 
     #[tokio::test]
     async fn routes_follow_xray_semantics_and_skip_unsupported() {
+        let socks_out = json!({
+            "tag": "ai",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "198.51.100.10", "port": 1080}]}
+        })
+        .to_string();
         let info = node(json!({"protocol": "vless", "server_port": 8443, "tls": 0,
         "network": "tcp",
         "routes": [
-            {"id": 1, "action": "protocol", "match": ["quic", "bittorrent"]},
-            {"id": 2, "action": "route", "match": ["geosite:google", "domain:gemini.google.com"],
-             "action_value": "{\"tag\":\"ai\",\"protocol\":\"socks\"}"},
+            {"id": 1, "action": "protocol", "match": ["quic", "bittorrent", "http", "tls", "unknown_proto"]},
+            {"id": 2, "action": "route", "match": ["domain:gemini.google.com"], "action_value": socks_out},
             {"id": 3, "action": "block", "match": ["domain:ads.example.com", "full:x.example",
-             "keyword:tracker", "regexp:^bad\\.", "regexp:(", "geosite:category-ads",
+             "keyword:tracker", "regexp:^bad\\.", "regexp:(",
              "*.wild.example", "doubleclick", " "]},
-            {"id": 4, "action": "block_ip", "match": ["10.1.0.0/16", "1.2.3.4", "2001:db8::1",
-             "geoip:cn", "1.2.3.0/abc"]},
+            {"id": 4, "action": "block_ip", "match": ["10.1.0.0/16", "1.2.3.4", "2001:db8::1", "1.2.3.0/abc"]},
             {"id": 5, "action": "block_port", "match": ["25,465", "6881-6889", "x"]},
-            {"id": 6, "action": "default_out", "match": []},
-            {"id": 7, "action": "dns", "match": ["example.com"], "action_value": "1.1.1.1"},
+            {"id": 6, "action": "route", "match": ["domain:bad.example"], "action_value": "{\"tag\":\"wg\",\"protocol\":\"wireguard\"}"},
+            {"id": 7, "action": "default_out", "match": [], "action_value": "{bad json"},
+            {"id": 8, "action": "dns", "match": ["example.com"], "action_value": "1.1.1.1"},
         ]}));
-        let r = rules(&info, &ctx(&std::env::temp_dir()));
-        let block = r
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|rule| {
-                rule.get("conditions")
-                    .is_some_and(|c| c.get("any").is_some())
-            })
-            .unwrap();
+        let (r, outbounds) = rules_and_outbounds(&info, &ctx(&std::env::temp_dir()));
+        let arr = r.as_array().unwrap();
+        // Rule 0: BLOCKED_RANGES; Rule 1: protocol; Rule 2: route(ai); Rule 3: block; Rule 4: block_ip; Rule 5: block_port; Rule 6: fallback direct.
+        assert_eq!(arr.len(), 7);
         assert_eq!(
-            block["conditions"]["any"],
+            arr[1]["conditions"],
+            json!({"protocol": ["quic", "bittorrent", "http", "tls"]})
+        );
+        assert_eq!(arr[1]["action"], "block");
+        assert_eq!(arr[1]["overrides_dns_interception"], true);
+
+        assert_eq!(arr[2]["conditions"], json!({"domain_suffix": ["gemini.google.com"]}));
+        assert_eq!(arr[2]["action"], "allow");
+        assert_eq!(arr[2]["client_chain"], "ai");
+        assert_eq!(arr[2]["overrides_dns_interception"], true);
+
+        assert_eq!(
+            arr[3]["conditions"]["any"],
             json!([
-                {"destination_port": [25, 465]},
-                {"destination_port_range": ["6881:6889"]},
                 {"domain": ["x.example"]},
                 {"domain_keyword": ["tracker", "*.wild.example", "doubleclick"]},
                 {"domain_regex": ["^bad\\."]},
                 {"domain_suffix": ["ads.example.com"]},
-                {"ip_cidr": ["10.1.0.0/16", "1.2.3.4/32", "2001:db8::1/128"]},
-                {"all": [{"network": "udp"}, {"destination_port": [443]}]},
             ])
         );
+        assert_eq!(arr[3]["action"], "block");
+        assert_eq!(
+            arr[4]["conditions"],
+            json!({"ip_cidr": ["10.1.0.0/16", "1.2.3.4/32", "2001:db8::1/128"]})
+        );
+        assert_eq!(arr[4]["no_resolve"], true);
+        assert_eq!(
+            arr[5]["conditions"]["any"],
+            json!([
+                {"destination_port": [25, 465]},
+                {"destination_port_range": ["6881:6889"]},
+            ])
+        );
+        assert_eq!(arr[6]["conditions"], json!({"any_destination": true}));
+        assert_eq!(arr[6]["action"], "allow");
+        assert!(arr[6].get("overrides_dns_interception").is_none());
+
+        assert_eq!(outbounds.len(), 1);
+        assert_eq!(outbounds[0]["client_group"], "ai");
 
         let dir = std::env::temp_dir().join(format!("tunnix-routes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1111,6 +1933,11 @@ mod tests {
             ..ctx(&dir)
         };
         let servers = build_servers(&info, &ctx).unwrap();
+        assert_eq!(servers[0]["sniff"], true);
+        assert_eq!(servers[0]["route_only"], true);
+        assert_eq!(servers[0]["dns"]["servers"], json!(["system"]));
+        assert_eq!(servers[0]["dns"]["routes"][0]["servers"], json!(["udp://1.1.1.1"]));
+        assert_eq!(servers[0]["dns"]["routes"][0]["skip_fallback"], true);
         let path = dir.join("config.json");
         std::fs::write(&path, serde_json::to_string(&servers).unwrap()).unwrap();
         let checked = shoes::tunnix::check_config(vec![path.display().to_string()]).await;
@@ -1122,7 +1949,10 @@ mod tests {
     fn no_routes_adds_no_block_rule() {
         let info =
             node(json!({"protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp"}));
-        assert!(block_conditions(&info.routes, &ctx(&std::env::temp_dir())).is_empty());
+        let (r, outbounds) = rules_and_outbounds(&info, &ctx(&std::env::temp_dir()));
+        assert!(outbounds.is_empty());
+        assert_eq!(r.as_array().unwrap().len(), 2); // BLOCKED_RANGES + fallback direct
+        assert!(build_dns_config(&info.routes, &ctx(&std::env::temp_dir())).is_none());
     }
 
     fn ctx(dir: &Path) -> BuildContext<'_> {
@@ -1316,13 +2146,15 @@ mod tests {
         let block_any = servers[0]["rules"][1]["conditions"]["any"]
             .as_array()
             .unwrap();
-        assert_eq!(block_any.len(), 3);
+        assert_eq!(block_any.len(), 2);
         assert_eq!(block_any[0]["format"], "geosite_dat");
         assert_eq!(block_any[0]["code"], "ads");
         assert_eq!(block_any[0]["attributes"], json!(["cn"]));
         assert_eq!(block_any[1]["format"], "geosite_dat");
-        assert_eq!(block_any[2]["format"], "geoip_dat");
-        assert_eq!(block_any[2]["code"], "cn");
+        let block_ip = &servers[0]["rules"][2];
+        assert_eq!(block_ip["no_resolve"], true);
+        assert_eq!(block_ip["conditions"]["format"], "geoip_dat");
+        assert_eq!(block_ip["conditions"]["code"], "cn");
     }
 
     #[test]
@@ -1505,5 +2337,276 @@ mod tests {
         assert_eq!(tuic_srv[0]["protocol"]["congestion_control"], "bbr");
         assert_eq!(tuic_srv[0]["protocol"]["zero_rtt_handshake"], true);
         validate_cfg("tuic", &tuic_srv);
+    }
+
+    #[test]
+    fn m4_all_eight_route_actions_outbounds_and_dns_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let vless_reality_vision = json!({
+            "tag": "proxy-vless",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "198.51.100.1",
+                    "port": 443,
+                    "users": [{"id": "550e8400-e29b-41d4-a716-446655440000", "flow": "xtls-rprx-vision"}]
+                }]
+            },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "reality",
+                "realitySettings": {
+                    "publicKey": "k7vB4a1I9dO4R2pZ0H_V6dZ2xX3cE5sM8uI9nL2jM1U",
+                    "shortId": "ab",
+                    "serverName": "www.apple.com"
+                }
+            }
+        });
+        let vless_ws_tls = json!({
+            "tag": "proxy-vless-ws",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "198.51.100.2",
+                    "port": 443,
+                    "users": [{"id": "550e8400-e29b-41d4-a716-446655440000"}]
+                }]
+            },
+            "streamSettings": {
+                "network": "ws",
+                "security": "tls",
+                "wsSettings": {"path": "/ws?ed=2048", "headers": {"Host": "ws.example.com"}},
+                "tlsSettings": {"serverName": "ws.example.com", "allowInsecure": true, "alpn": ["http/1.1"]}
+            }
+        });
+        let ss_2022 = json!({
+            "tag": "proxy-ss22",
+            "protocol": "shadowsocks",
+            "settings": {
+                "servers": [{
+                    "address": "198.51.100.3",
+                    "port": 8388,
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": "AAAAAAAAAAAAAAAAAAAAAA==",
+                    "uot": true
+                }]
+            }
+        });
+        let http_out = json!({
+            "tag": "proxy-http",
+            "protocol": "http",
+            "settings": {"servers": [{"address": "198.51.100.4", "port": 8080, "users": [{"user": "u", "pass": "p"}]}]}
+        });
+        let socks_out = json!({
+            "tag": "proxy-socks",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "198.51.100.5", "port": 1080, "users": [{"user": "su", "pass": "sp"}]}]}
+        });
+        let shoes_native_xhttp = json!({
+            "tag": "proxy-shoes-xhttp",
+            "address": "198.51.100.6:443",
+            "protocol": {
+                "type": "tls",
+                "sni_hostname": "x.example.com",
+                "protocol": {
+                    "type": "xhttp",
+                    "path": "/xh",
+                    "host": "x.example.com",
+                    "protocol": {
+                        "type": "vless",
+                        "user_id": "550e8400-e29b-41d4-a716-446655440000"
+                    }
+                }
+            }
+        });
+        let freedom_out = json!({"tag": "direct-out", "protocol": "freedom"});
+        let blackhole_out = json!({"tag": "bh", "protocol": "blackhole"});
+
+        let info = node(json!({
+            "protocol": "vless",
+            "server_port": 8443,
+            "tls": 0,
+            "network": "tcp",
+            "routes": [
+                {"id": 1, "action": "block", "match": ["domain:ads.example"]},
+                {"id": 2, "action": "block_ip", "match": ["192.0.2.0/24"]},
+                {"id": 3, "action": "block_port", "match": ["53", "25,465"]},
+                {"id": 4, "action": "protocol", "match": ["http", "tls", "quic", "bittorrent"]},
+                {"id": 5, "action": "dns", "match": ["domain:cn.example"], "action_value": "223.5.5.5"},
+                {"id": 6, "action": "dns", "match": [], "action_value": "localhost"},
+                {"id": 7, "action": "route", "match": ["domain:vless.example"], "action_value": vless_reality_vision.to_string()},
+                {"id": 8, "action": "route", "match": ["full:ws.example"], "action_value": vless_ws_tls.to_string()},
+                {"id": 9, "action": "route", "match": ["keyword:ss22"], "action_value": ss_2022.to_string()},
+                {"id": 10, "action": "route", "match": ["regexp:^http\\."], "action_value": http_out.to_string()},
+                {"id": 11, "action": "route", "match": ["domain:xhttp.example"], "action_value": shoes_native_xhttp.to_string()},
+                {"id": 12, "action": "route_ip", "match": ["203.0.113.0/24"], "action_value": socks_out.to_string()},
+                {"id": 13, "action": "route", "match": ["domain:bh.example"], "action_value": blackhole_out.to_string()},
+                {"id": 14, "action": "route", "match": ["domain:bypass.example"], "action_value": freedom_out.to_string()},
+                {"id": 15, "action": "route", "match": ["domain:skip1.example"], "action_value": "{\"tag\":\"vm\",\"protocol\":\"vmess\"}"},
+                {"id": 16, "action": "route", "match": ["domain:skip2.example"], "action_value": "{\"tag\":\"tr\",\"protocol\":\"trojan\"}"},
+                {"id": 17, "action": "route", "match": ["domain:skip3.example"], "action_value": "{\"tag\":\"wg\",\"protocol\":\"wireguard\"}"},
+                {"id": 18, "action": "route", "match": ["domain:skip4.example"], "action_value": "{\"address\":\"1.2.3.4:443\",\"protocol\":{\"type\":\"trojan\",\"password\":\"x\"}}"},
+                {"id": 19, "action": "default_out", "match": [], "action_value": socks_out.to_string()}
+            ]
+        }));
+
+        let servers = build_servers(&info, &ctx).unwrap();
+        let srv = &servers[0];
+        assert_eq!(srv["sniff"], true);
+        assert_eq!(srv["route_only"], true);
+        assert_eq!(srv["dns"]["servers"], json!(["system"]));
+        assert_eq!(
+            srv["dns"]["routes"][0],
+            json!({
+                "conditions": {"domain_suffix": ["cn.example"]},
+                "servers": ["udp://223.5.5.5"],
+                "skip_fallback": true,
+            })
+        );
+
+        let rules = srv["rules"].as_array().unwrap();
+        // BLOCKED_RANGES + 13 valid rules (dns x2 and disallowed x4 skipped from routing rules) + fallback direct = 15
+        assert_eq!(rules.len(), 15);
+        assert_eq!(rules[1]["action"], "block");
+        assert_eq!(rules[1]["overrides_dns_interception"], true);
+        assert_eq!(rules[2]["no_resolve"], true);
+        assert_eq!(rules[3]["conditions"], json!({"destination_port": [53, 25, 465]}));
+        assert_eq!(rules[4]["conditions"], json!({"protocol": ["http", "tls", "quic", "bittorrent"]}));
+        assert_eq!(rules[5]["client_chain"], "proxy-vless");
+        assert_eq!(rules[6]["client_chain"], "proxy-vless-ws");
+        assert_eq!(rules[7]["client_chain"], "proxy-ss22");
+        assert_eq!(rules[8]["client_chain"], "proxy-http");
+        assert_eq!(rules[9]["client_chain"], "proxy-shoes-xhttp");
+        assert_eq!(rules[10]["client_chain"], "proxy-socks");
+        assert_eq!(rules[10]["no_resolve"], true);
+        assert_eq!(rules[11]["action"], "block"); // blackhole
+        assert_eq!(rules[12]["client_chain"], "direct-out"); // freedom
+        assert_eq!(rules[13]["conditions"], json!({"any_destination": true})); // default_out -> proxy-socks
+        assert_eq!(rules[13]["client_chain"], "proxy-socks");
+        assert_eq!(rules[13]["overrides_dns_interception"], true);
+
+        // proxy-socks was referenced by both route_ip (#12) and default_out (#19) -> deduplicated to 1 client_group!
+        let sock_groups = servers
+            .iter()
+            .filter(|v| v.get("client_group").and_then(Value::as_str) == Some("proxy-socks"))
+            .count();
+        assert_eq!(sock_groups, 1);
+
+        let path = dir.path().join("m4_full.json");
+        std::fs::write(&path, serde_json::to_string(&servers).unwrap()).unwrap();
+        rt.block_on(shoes::tunnix::check_config(vec![
+            path.to_string_lossy().into_owned(),
+        ]))
+        .unwrap();
+    }
+
+    #[test]
+    fn m4_intra_node_colliding_tags_dns_schemes_and_xhttp_extra() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            normalize_dns_server("tls+local://1.1.1.1").as_deref(),
+            Some("tls://1.1.1.1")
+        );
+        assert_eq!(
+            normalize_dns_server("quic+local://dns.adguard-dns.com/dns-query").as_deref(),
+            Some("h3://dns.adguard-dns.com/dns-query")
+        );
+
+        let proxy_a = json!({
+            "tag": "shared-tag",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "198.51.100.1", "port": 1080}]}
+        });
+        let proxy_b_diff = json!({
+            "tag": "shared-tag",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "198.51.100.2", "port": 1080}]}
+        });
+        let xhttp_extra_out = json!({
+            "tag": "xh-extra",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "198.51.100.9",
+                    "port": 443,
+                    "users": [{"id": "550e8400-e29b-41d4-a716-446655440000"}]
+                }]
+            },
+            "streamSettings": {
+                "network": "xhttp",
+                "security": "tls",
+                "tlsSettings": {"serverName": "xh.example.com"},
+                "xhttpSettings": {
+                    "path": "/xh",
+                    "mode": "stream-one",
+                    "extra": {
+                        "httpVersion": "2",
+                        "xPaddingBytes": "100-200",
+                        "noGRPCHeader": true,
+                        "packetPipelineDepth": 16,
+                        "headers": {"X-Custom": "1"}
+                    }
+                }
+            }
+        });
+
+        let info = node(json!({
+            "protocol": "vless",
+            "server_port": 8444,
+            "tls": 0,
+            "network": "tcp",
+            "routes": [
+                {"id": 1, "action": "dns", "match": ["domain:dot.example"], "action_value": "tls+local://1.1.1.1"},
+                {"id": 2, "action": "dns", "match": ["domain:doq.example"], "action_value": "quic+local://dns.adguard-dns.com/dns-query"},
+                {"id": 3, "action": "route", "match": ["domain:a1.example"], "action_value": proxy_a.to_string()},
+                {"id": 4, "action": "route", "match": ["domain:a2.example"], "action_value": proxy_a.to_string()},
+                {"id": 5, "action": "route", "match": ["domain:b.example"], "action_value": proxy_b_diff.to_string()},
+                {"id": 6, "action": "route", "match": ["domain:xh.example"], "action_value": xhttp_extra_out.to_string()}
+            ]
+        }));
+
+        let servers = build_servers(&info, &ctx).unwrap();
+        let rules = servers[0]["rules"].as_array().unwrap();
+        // BLOCKED_RANGES + 4 route rules + fallback direct = 6
+        assert_eq!(rules.len(), 6);
+        assert_eq!(rules[1]["client_chain"], "shared-tag");
+        assert_eq!(rules[2]["client_chain"], "shared-tag");
+        assert_eq!(rules[3]["client_chain"], "shared-tag__2");
+        assert_eq!(rules[4]["client_chain"], "xh-extra");
+
+        let groups: Vec<&Value> = servers
+            .iter()
+            .filter(|v| v.get("client_group").is_some())
+            .collect();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0]["client_group"], "shared-tag");
+        assert_eq!(groups[1]["client_group"], "shared-tag__2");
+        assert_eq!(groups[2]["client_group"], "xh-extra");
+        assert_eq!(groups[2]["client_chains"][0]["protocol"]["protocol"]["http_version"], "h2");
+        assert_eq!(groups[2]["client_chains"][0]["protocol"]["protocol"]["packet_pipeline_depth"], 16);
+        assert_eq!(groups[2]["client_chains"][0]["protocol"]["protocol"]["x_padding_bytes"], "100-200");
+        assert_eq!(groups[2]["client_chains"][0]["protocol"]["protocol"]["no_grpc_header"], true);
+        assert_eq!(groups[2]["client_chains"][0]["protocol"]["protocol"]["headers"]["X-Custom"], "1");
+
+        let path = dir.path().join("m4_intra.json");
+        std::fs::write(&path, serde_json::to_string(&servers).unwrap()).unwrap();
+        rt.block_on(shoes::tunnix::check_config(vec![
+            path.to_string_lossy().into_owned(),
+        ]))
+        .unwrap();
     }
 }

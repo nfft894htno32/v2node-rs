@@ -2397,3 +2397,537 @@ fn test_netmask_value_for_cidr_24() {
         "172.17.0.0/24 should have netmask != 0"
     );
 }
+
+#[tokio::test]
+async fn route_only_sniffs_supplied_hostname_without_overriding_dialed_target() {
+    use crate::rules::{Expression, Protocol};
+
+    let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
+    let block_domain = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["blocked.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::Block,
+    );
+    let block_bt = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::Protocol(vec![Protocol::Bittorrent]))
+            .unwrap(),
+        false,
+        ConnectAction::Block,
+    );
+    let route_proxy = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["proxy.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::new_allow(
+            None,
+            mock_chain_group(),
+        ),
+    );
+    let fallback = allow_rule(vec!["0.0.0.0/0"]);
+
+    let selector = ClientProxySelector::new(vec![block_domain, block_bt, route_proxy, fallback])
+        .with_sniff(true)
+        .with_route_only(true);
+
+    // 1. SuppliedHostname IS eligible for sniffing when route_only is enabled.
+    let target = prepared(&selector, "allowed.example:443");
+    assert!(selector.should_sniff(&target));
+    assert!(selector.should_sniff_udp(&target));
+
+    // 2. Forged SuppliedHostname carrying blocked TLS SNI -> Blocked!
+    let blocked = selector
+        .judge_prepared(target, Some("blocked.example"), &resolver)
+        .await
+        .unwrap();
+    assert!(matches!(blocked.decision, ConnectDecision::Block));
+
+    // 3. SuppliedHostname carrying proxy.example SNI -> matches proxy rule, preserves remote_location!
+    let target = prepared(&selector, "allowed.example:443");
+    let routed = selector
+        .judge_prepared(target, Some("proxy.example"), &resolver)
+        .await
+        .unwrap();
+    let ConnectDecision::Allow {
+        remote_location, ..
+    } = routed.decision
+    else {
+        panic!("expected Allow");
+    };
+    assert_eq!(remote_location.location().to_string(), "allowed.example:443");
+
+    // 4. Literal IP carrying proxy.example SNI -> preserves literal IP for dialing!
+    let ip_target = prepared(&selector, "198.51.100.5:443");
+    let ip_routed = selector
+        .judge_prepared(ip_target, Some("proxy.example"), &resolver)
+        .await
+        .unwrap();
+    let ConnectDecision::Allow {
+        remote_location, ..
+    } = ip_routed.decision
+    else {
+        panic!("expected Allow");
+    };
+    assert_eq!(remote_location.location().to_string(), "198.51.100.5:443");
+
+    // 5. SuppliedHostname with BitTorrent protocol -> Blocked!
+    let mut bt_target = prepared(&selector, "allowed.example:6881");
+    bt_target.traffic.protocol = Some(Protocol::Bittorrent);
+    let bt_routed = selector
+        .judge_prepared(bt_target, None, &resolver)
+        .await
+        .unwrap();
+    assert!(matches!(bt_routed.decision, ConnectDecision::Block));
+}
+
+#[tokio::test]
+async fn udp53_precedence_respects_overriding_rules_and_falls_back_to_local_dns() {
+    use crate::rules::Expression;
+
+    let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
+    let fallback_direct = allow_rule(vec!["0.0.0.0/0"]);
+
+    // Helper to build a selector with one overriding rule before fallback_direct + dns_interception.
+    let make_selector = |overriding: ConnectRule| {
+        ClientProxySelector::new(vec![
+            overriding,
+            ConnectRule::compiled(
+                fallback_direct.predicate.clone(),
+                false,
+                ConnectAction::new_allow(
+                    None,
+                    mock_chain_group(),
+                ),
+            ),
+        ])
+        .with_sniff(true)
+        .with_route_only(true)
+        .with_dns_interception(resolver.clone(), true)
+    };
+
+    // 1. block_port: [53] overrides LocalDns
+    let sel_port = make_selector(
+        ConnectRule::compiled(
+            Compiler::default()
+                .compile(Expression::DestinationPort(vec![53]))
+                .unwrap(),
+            false,
+            ConnectAction::Block,
+        )
+        .with_overrides_dns_interception(true),
+    );
+    for dst in ["8.8.8.8:53", "dns.google:53"] {
+        let mut target = prepared(&sel_port, dst);
+        target.traffic = Traffic::UDP;
+        let res = sel_port
+            .judge_prepared_for_ingress(target, None, &resolver, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            res,
+            PreparedRoute::Forward(RoutedDestination {
+                decision: ConnectDecision::Block,
+                ..
+            })
+        ));
+    }
+
+    // 2. block_ip: 8.8.8.8/32 blocks 8.8.8.8:53, while 1.1.1.1:53 still hits LocalDns
+    let sel_ip = make_selector(
+        ConnectRule::compiled(
+            Compiler::default()
+                .compile(Expression::IpCidr(vec!["8.8.8.8/32".into()]))
+                .unwrap(),
+            true,
+            ConnectAction::Block,
+        )
+        .with_overrides_dns_interception(true),
+    );
+    let mut t_blocked = prepared(&sel_ip, "8.8.8.8:53");
+    t_blocked.traffic = Traffic::UDP;
+    assert!(matches!(
+        sel_ip
+            .judge_prepared_for_ingress(t_blocked, None, &resolver, None)
+            .await
+            .unwrap(),
+        PreparedRoute::Forward(RoutedDestination {
+            decision: ConnectDecision::Block,
+            ..
+        })
+    ));
+    assert!(matches!(
+        sel_ip
+            .prepare(NetLocation::from_str("1.1.1.1:53", None).unwrap().into())
+            .unwrap(),
+        IngressTarget::LocalDns { .. }
+    ));
+
+    // 3. route_ip: 8.8.8.8/32 -> Forward Allow, while 1.1.1.1:53 -> LocalDns
+    let sel_route_ip = make_selector(
+        ConnectRule::compiled(
+            Compiler::default()
+                .compile(Expression::IpCidr(vec!["8.8.8.8/32".into()]))
+                .unwrap(),
+            true,
+            ConnectAction::new_allow(
+                Some(NetLocation::from_str("203.0.113.53:53", None).unwrap()),
+                mock_chain_group(),
+            ),
+        )
+        .with_overrides_dns_interception(true),
+    );
+    let mut t_route_ip = prepared(&sel_route_ip, "8.8.8.8:53");
+    t_route_ip.traffic = Traffic::UDP;
+    assert!(matches!(
+        sel_route_ip
+            .judge_prepared_for_ingress(t_route_ip, None, &resolver, None)
+            .await
+            .unwrap(),
+        PreparedRoute::Forward(RoutedDestination {
+            decision: ConnectDecision::Allow { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        sel_route_ip
+            .prepare(NetLocation::from_str("1.1.1.1:53", None).unwrap().into())
+            .unwrap(),
+        IngressTarget::LocalDns { .. }
+    ));
+
+    // 4. route: dns.google -> Forward Allow, while 1.1.1.1:53 -> LocalDns
+    let sel_route = make_selector(
+        ConnectRule::compiled(
+            Compiler::default()
+                .compile(Expression::DomainSuffix(vec!["dns.google".into()]))
+                .unwrap(),
+            false,
+            ConnectAction::new_allow(
+                None,
+                mock_chain_group(),
+            ),
+        )
+        .with_overrides_dns_interception(true),
+    );
+    let mut t_route = prepared(&sel_route, "dns.google:53");
+    t_route.traffic = Traffic::UDP;
+    assert!(matches!(
+        sel_route
+            .judge_prepared_for_ingress(t_route, None, &resolver, None)
+            .await
+            .unwrap(),
+        PreparedRoute::Forward(RoutedDestination {
+            decision: ConnectDecision::Allow { .. },
+            ..
+        })
+    ));
+    let IngressTarget::Forward(mut t_ip_53) = sel_route
+        .prepare(NetLocation::from_str("1.1.1.1:53", None).unwrap().into())
+        .unwrap()
+    else {
+        panic!("expected Forward so port-53 can be sniffed when route_only domain rule overrides DNS");
+    };
+    t_ip_53.traffic = Traffic::UDP;
+    assert!(matches!(
+        sel_route
+            .judge_prepared_for_ingress(t_ip_53, None, &resolver, None)
+            .await
+            .unwrap(),
+        PreparedRoute::LocalDns { .. }
+    ));
+
+    // 5. default_out -> overrides LocalDns on all port-53 destinations
+    let sel_default_out = make_selector(
+        ConnectRule::compiled(
+            Predicate::any_destination(),
+            false,
+            ConnectAction::new_allow(
+                Some(NetLocation::from_str("203.0.113.99:53", None).unwrap()),
+                mock_chain_group(),
+            ),
+        )
+        .with_overrides_dns_interception(true),
+    );
+    let mut t_def = prepared(&sel_default_out, "1.1.1.1:53");
+    t_def.traffic = Traffic::UDP;
+    let res = sel_default_out
+        .judge_prepared_for_ingress(t_def, None, &resolver, None)
+        .await
+        .unwrap();
+    let PreparedRoute::Forward(RoutedDestination {
+        decision: ConnectDecision::Allow {
+            remote_location, ..
+        },
+        ..
+    }) = res
+    else {
+        panic!("expected default_out to override LocalDns");
+    };
+    assert_eq!(remote_location.location().to_string(), "203.0.113.99:53");
+}
+
+#[tokio::test]
+async fn port53_route_only_sniffs_quic_initial_sni_and_falls_back_on_plain_dns() {
+    use crate::rules::Expression;
+
+    let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
+    let block_domain = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["blocked.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::Block,
+    )
+    .with_overrides_dns_interception(true);
+    let route_domain = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["route-me.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::new_allow(None, mock_chain_group()),
+    )
+    .with_overrides_dns_interception(true);
+    let fallback_direct = allow_rule(vec!["0.0.0.0/0"]);
+
+    let selector = ClientProxySelector::new(vec![block_domain, route_domain, fallback_direct])
+        .with_sniff(true)
+        .with_route_only(true)
+        .with_dns_interception(resolver.clone(), true);
+
+    let dst = NetLocation::from_str("1.1.1.1:53", None).unwrap();
+
+    // 1. QUIC Initial carrying route-me.example on 1.1.1.1:53 overrides LocalDns and routes Allow.
+    let quic_route = crate::sniff::udp::tests::quic_initial_packet("route-me.example");
+    let mut prep_route = selector.prepare(dst.clone().into()).unwrap();
+    crate::routing::ingress::classify_target(&selector, &mut prep_route, &quic_route);
+    let IngressTarget::Forward(mut fwd_route) = prep_route else {
+        panic!("expected Forward for sniffable port-53");
+    };
+    fwd_route.traffic.network = crate::rules::Network::Udp;
+    let sniffed_host = fwd_route.sniffed_hostname.take();
+    assert_eq!(sniffed_host.as_deref(), Some("route-me.example"));
+    let routed = selector
+        .judge_prepared_for_ingress(fwd_route, sniffed_host.as_deref(), &resolver, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        routed,
+        PreparedRoute::Forward(RoutedDestination {
+            decision: ConnectDecision::Allow { .. },
+            ..
+        })
+    ));
+
+    // 2. QUIC Initial carrying blocked.example on 1.1.1.1:53 overrides LocalDns and Blocks.
+    let quic_block = crate::sniff::udp::tests::quic_initial_packet("blocked.example");
+    let mut prep_block = selector.prepare(dst.clone().into()).unwrap();
+    crate::routing::ingress::classify_target(&selector, &mut prep_block, &quic_block);
+    let IngressTarget::Forward(mut fwd_block) = prep_block else {
+        panic!("expected Forward for sniffable port-53");
+    };
+    fwd_block.traffic.network = crate::rules::Network::Udp;
+    let sniffed_host = fwd_block.sniffed_hostname.take();
+    let blocked = selector
+        .judge_prepared_for_ingress(fwd_block, sniffed_host.as_deref(), &resolver, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked,
+        PreparedRoute::Forward(RoutedDestination {
+            decision: ConnectDecision::Block,
+            ..
+        })
+    ));
+
+    // 3. Plain 29-byte UDP DNS query on 1.1.1.1:53 yields (None, None) and falls back to LocalDns.
+    let plain_dns = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e', b'x',
+        b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+    ];
+    let mut prep_dns = selector.prepare(dst.into()).unwrap();
+    crate::routing::ingress::classify_target(&selector, &mut prep_dns, &plain_dns);
+    let IngressTarget::Forward(mut fwd_dns) = prep_dns else {
+        panic!("expected Forward before packet inspection");
+    };
+    fwd_dns.traffic.network = crate::rules::Network::Udp;
+    let sniffed_host = fwd_dns.sniffed_hostname.take();
+    assert_eq!(sniffed_host, None);
+    let dns_res = selector
+        .judge_prepared_for_ingress(fwd_dns, None, &resolver, None)
+        .await
+        .unwrap();
+    assert!(matches!(dns_res, PreparedRoute::LocalDns { .. }));
+}
+
+#[tokio::test]
+async fn reverse_forged_sni_cannot_bypass_block_rules_under_route_only() {
+    use crate::rules::Expression;
+
+    let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
+    let block_domain = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["blocked.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::Block,
+    );
+    let route_proxy = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["proxy.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::new_allow(None, mock_chain_group()),
+    );
+    let fallback_direct = allow_rule(vec!["0.0.0.0/0"]);
+
+    let selector = ClientProxySelector::new(vec![block_domain, route_proxy, fallback_direct])
+        .with_sniff(true)
+        .with_route_only(true);
+
+    // Reverse forged-SNI: SuppliedHostname=blocked.example + forged SNI allowed.example -> Block!
+    let target = prepared(&selector, "blocked.example:443");
+    let res = selector
+        .judge_prepared(target, Some("allowed.example"), &resolver)
+        .await
+        .unwrap();
+    assert!(matches!(res.decision, ConnectDecision::Block));
+
+    // Subdomain + forged SNI matching a downstream Allow rule -> still Blocked!
+    let sub_target = prepared(&selector, "sub.blocked.example:443");
+    let sub_res = selector
+        .judge_prepared(sub_target, Some("proxy.example"), &resolver)
+        .await
+        .unwrap();
+    assert!(matches!(sub_res.decision, ConnectDecision::Block));
+
+    // Normal Allow/route rule still uses sniffed hostname while keeping ob.Target intact.
+    let allow_target = prepared(&selector, "allowed.example:443");
+    let allow_res = selector
+        .judge_prepared(allow_target, Some("proxy.example"), &resolver)
+        .await
+        .unwrap();
+    let ConnectDecision::Allow {
+        remote_location, ..
+    } = allow_res.decision
+    else {
+        panic!("expected Allow");
+    };
+    assert_eq!(remote_location.location().to_string(), "allowed.example:443");
+}
+
+#[tokio::test]
+async fn mixed_order_route_before_block_cannot_bypass_via_forged_sni_under_route_only() {
+    use crate::control::catalog::RuleDescription;
+    use crate::control::flows::{FlowContext, FlowRegistry};
+    use crate::rules::{Expression, Protocol};
+
+    let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
+    let registry = Arc::new(FlowRegistry::new(false));
+    let named_group = |name: &str| {
+        mock_chain_group().with_description(Some(Arc::new(RuleDescription {
+            payload: name.into(),
+            proxy: name.into(),
+            context: Some(Arc::new(FlowContext {
+                registry: registry.clone(),
+                generation: 1,
+                inbound: "test".into(),
+                scope: "root".into(),
+                protocol: "Vless".into(),
+            })),
+        })))
+    };
+
+    let route_allowed = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["allowed.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::new_allow(None, named_group("proxy")),
+    );
+    let route_proxy_sni = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["proxy.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::new_allow(None, named_group("proxy")),
+    );
+    let block_domain = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::DomainSuffix(vec!["blocked.example".into()]))
+            .unwrap(),
+        false,
+        ConnectAction::Block,
+    );
+    // Downstream non-hostname Block rule (protocol: ["tls"]) must NOT fire when an earlier
+    // `route` rule matches via sniffed_name and alt_supplied_name is not blocked.
+    let block_tls = ConnectRule::compiled(
+        Compiler::default()
+            .compile(Expression::Protocol(vec![Protocol::Tls]))
+            .unwrap(),
+        false,
+        ConnectAction::Block,
+    );
+    let fallback_direct = ConnectRule::compiled(
+        Predicate::any_destination(),
+        false,
+        ConnectAction::new_allow(None, named_group("direct")),
+    );
+
+    let selector = ClientProxySelector::new(vec![
+        route_allowed,
+        route_proxy_sni,
+        block_domain,
+        block_tls,
+        fallback_direct,
+    ])
+    .with_sniff(true)
+    .with_route_only(true);
+
+    // 1. Mixed order (route before block): SuppliedHostname=blocked.example + forged SNI allowed.example -> Block!
+    let mut forged = prepared(&selector, "blocked.example:443");
+    forged.traffic.protocol = Some(Protocol::Tls);
+    let forged_res = selector
+        .judge_prepared(forged, Some("allowed.example"), &resolver)
+        .await
+        .unwrap();
+    assert!(matches!(forged_res.decision, ConnectDecision::Block));
+
+    // 2. Normal un-forged match: SuppliedHostname=allowed.example + SNI allowed.example -> Allow(proxy),
+    // and downstream non-hostname block_tls rule is NOT triggered.
+    let mut legit = prepared(&selector, "allowed.example:443");
+    legit.traffic.protocol = Some(Protocol::Tls);
+    let legit_res = selector
+        .judge_prepared(legit, Some("allowed.example"), &resolver)
+        .await
+        .unwrap();
+    let ConnectDecision::Allow {
+        chain_group,
+        remote_location,
+    } = legit_res.decision
+    else {
+        panic!("expected Allow for allowed.example");
+    };
+    assert_eq!(chain_group.tracking().unwrap().0.proxy, "proxy");
+    assert_eq!(remote_location.location().to_string(), "allowed.example:443");
+
+    // 3. Target preservation under route_only: SuppliedHostname=allowed.example + SNI proxy.example
+    // -> Allow(proxy) dialing "allowed.example:443" (not overridden by SNI and not blocked by block_tls).
+    let mut preserved = prepared(&selector, "allowed.example:443");
+    preserved.traffic.protocol = Some(Protocol::Tls);
+    let preserved_res = selector
+        .judge_prepared(preserved, Some("proxy.example"), &resolver)
+        .await
+        .unwrap();
+    let ConnectDecision::Allow {
+        chain_group,
+        remote_location,
+    } = preserved_res.decision
+    else {
+        panic!("expected Allow for allowed.example with SNI proxy.example");
+    };
+    assert_eq!(chain_group.tracking().unwrap().0.proxy, "proxy");
+    assert_eq!(remote_location.location().to_string(), "allowed.example:443");
+}

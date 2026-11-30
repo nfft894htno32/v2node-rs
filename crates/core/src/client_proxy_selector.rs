@@ -133,6 +133,7 @@ impl RoutingCache {
 pub struct ConnectRule {
     pub predicate: Arc<Predicate>,
     pub no_resolve: bool,
+    pub overrides_dns_interception: bool,
     pub action: ConnectAction,
 }
 
@@ -152,8 +153,14 @@ impl ConnectRule {
         Self {
             predicate,
             no_resolve,
+            overrides_dns_interception: false,
             action,
         }
+    }
+
+    pub fn with_overrides_dns_interception(mut self, enabled: bool) -> Self {
+        self.overrides_dns_interception = enabled;
+        self
     }
 }
 
@@ -230,7 +237,9 @@ pub struct ClientProxySelector {
     has_ip_rules: bool,
     has_hostname_rules: bool,
     has_protocol_rules: bool,
+    has_overrides_dns_rules: bool,
     sniff_enabled: bool,
+    route_only: bool,
     tracks_flows: bool,
     notes_registry: Option<Arc<FlowRegistry>>,
     fake_dns: Option<Arc<DnsContext>>,
@@ -259,6 +268,7 @@ pub(crate) struct PreparedDestination {
     connection_target: ResolvedLocation,
     source: DestinationSource,
     pub(crate) traffic: Traffic,
+    pub(crate) sniffed_hostname: Option<String>,
 }
 
 impl PreparedDestination {
@@ -271,6 +281,7 @@ impl PreparedDestination {
                 .hostname()
                 .map(str::to_owned),
             fake_dns: self.is_fake_dns(),
+            sniff_host: self.sniffed_hostname.clone(),
             sniff_protocol: self.traffic.protocol,
             ..Default::default()
         }
@@ -288,6 +299,15 @@ impl PreparedDestination {
 pub(crate) struct RoutedDestination<'a> {
     pub wire_destination: NetLocation,
     pub decision: ConnectDecision<'a>,
+}
+
+#[derive(Debug)]
+pub(crate) enum PreparedRoute<'a> {
+    LocalDns {
+        wire_destination: NetLocation,
+        context: Arc<DnsContext>,
+    },
+    Forward(RoutedDestination<'a>),
 }
 
 #[derive(Debug)]
@@ -348,13 +368,16 @@ impl ClientProxySelector {
         let has_hostname_rules = rules
             .iter()
             .any(|rule| rule.predicate.dependencies.hostname);
+        let has_overrides_dns_rules = rules.iter().any(|rule| rule.overrides_dns_interception);
         Self {
             rules,
             cache,
             has_ip_rules,
             has_hostname_rules,
             has_protocol_rules,
+            has_overrides_dns_rules,
             sniff_enabled: false,
+            route_only: false,
             tracks_flows,
             notes_registry,
             fake_dns: None,
@@ -364,6 +387,11 @@ impl ClientProxySelector {
 
     pub(crate) fn with_sniff(mut self, enabled: bool) -> Self {
         self.sniff_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn with_route_only(mut self, enabled: bool) -> Self {
+        self.route_only = enabled;
         self
     }
 
@@ -377,6 +405,7 @@ impl ClientProxySelector {
 
     pub(crate) fn inherit_inbound_policy(mut self, parent: &Self) -> std::io::Result<Self> {
         self.sniff_enabled = parent.sniff_enabled;
+        self.route_only = parent.route_only;
         let mut selector = self.with_fake_dns_context(parent.fake_dns.clone())?;
         selector.dns_interception = parent.dns_interception.clone();
         Ok(selector)
@@ -436,6 +465,54 @@ impl ClientProxySelector {
         Ok(())
     }
 
+    fn may_override_dns_interception(
+        &self,
+        target: &ResolvedLocation,
+        allow_hostname_sniff: bool,
+    ) -> bool {
+        if !self.has_overrides_dns_rules {
+            return false;
+        }
+        let name = target
+            .address()
+            .hostname()
+            .and_then(|h| domain::normalize(h).ok())
+            .map(|s| s.into_owned());
+        let ip = target
+            .resolved_addr()
+            .or_else(|| target.location().to_socket_addr_nonblocking())
+            .map(|a| a.ip().to_canonical());
+        let port = target.location().port();
+        for rule in &self.rules {
+            if !rule.overrides_dns_interception {
+                continue;
+            }
+            for network in [crate::rules::Network::Tcp, crate::rules::Network::Udp] {
+                let traffic = Traffic {
+                    network,
+                    protocol: None,
+                };
+                match rule
+                    .predicate
+                    .evaluate_with_traffic(name.as_deref(), ip, port, Some(traffic))
+                {
+                    Outcome::Match => return true,
+                    Outcome::Unknown { may_resolve } if may_resolve && !rule.no_resolve => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if self.sniff_enabled
+                && (rule.predicate.dependencies.protocol
+                    || (allow_hostname_sniff && rule.predicate.dependencies.hostname))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn prepare(&self, mut location: ResolvedLocation) -> std::io::Result<IngressTarget> {
         let wire_destination = location.location().clone();
         if let Some(hostname) = wire_destination.address().hostname() {
@@ -448,38 +525,99 @@ impl ClientProxySelector {
         if wire_destination.port() == 53
             && let Some(context) = &self.dns_interception
         {
+            if !self.has_overrides_dns_rules {
+                return Ok(IngressTarget::LocalDns {
+                    wire_destination,
+                    context: context.clone(),
+                });
+            }
+            if let Some(fake) = &self.fake_dns
+                && let Some(addr) = location.location().to_socket_addr_nonblocking()
+                && fake.contains(addr.ip())
+            {
+                match fake.restore(addr.ip()) {
+                    Ok(Some(name)) => {
+                        let target: ResolvedLocation =
+                            NetLocation::new(Address::Hostname(name), addr.port()).into();
+                        if !self.may_override_dns_interception(&target, self.sniff_enabled) {
+                            return Ok(IngressTarget::LocalDns {
+                                wire_destination,
+                                context: context.clone(),
+                            });
+                        }
+                        return Ok(IngressTarget::Forward(PreparedDestination {
+                            wire_destination,
+                            connection_target: target,
+                            source: DestinationSource::FakeDns,
+                            traffic: Traffic::TCP,
+                            sniffed_hostname: None,
+                        }));
+                    }
+                    Ok(None) | Err(_) => {
+                        if !self.may_override_dns_interception(&location, false) {
+                            return Ok(IngressTarget::LocalDns {
+                                wire_destination,
+                                context: context.clone(),
+                            });
+                        }
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "unknown synthetic address",
+                        ));
+                    }
+                }
+            }
+        }
+        let (connection_target, source) = if let Some(context) = &self.fake_dns
+            && let Some(addr) = location.location().to_socket_addr_nonblocking()
+            && let Some(name) = context.restore(addr.ip())?
+        {
+            (
+                NetLocation::new(Address::Hostname(name), addr.port()).into(),
+                DestinationSource::FakeDns,
+            )
+        } else {
+            self.validate_real_target(&location)?;
+            let source = if location.address().hostname().is_some() {
+                DestinationSource::SuppliedHostname
+            } else {
+                DestinationSource::LiteralIp
+            };
+            (location, source)
+        };
+        if wire_destination.port() == 53
+            && let Some(context) = &self.dns_interception
+            && !self.may_override_dns_interception(
+                &connection_target,
+                self.sniff_enabled
+                    && (self.route_only || source != DestinationSource::SuppliedHostname),
+            )
+        {
             return Ok(IngressTarget::LocalDns {
                 wire_destination,
                 context: context.clone(),
             });
         }
-        if let Some(context) = &self.fake_dns
-            && let Some(addr) = location.location().to_socket_addr_nonblocking()
-            && let Some(name) = context.restore(addr.ip())?
-        {
-            return Ok(IngressTarget::Forward(PreparedDestination {
-                wire_destination,
-                connection_target: NetLocation::new(Address::Hostname(name), addr.port()).into(),
-                source: DestinationSource::FakeDns,
-                traffic: Traffic::TCP,
-            }));
-        }
-        self.validate_real_target(&location)?;
-        let source = if location.address().hostname().is_some() {
-            DestinationSource::SuppliedHostname
-        } else {
-            DestinationSource::LiteralIp
-        };
         Ok(IngressTarget::Forward(PreparedDestination {
             wire_destination,
-            connection_target: location,
+            connection_target,
             source,
             traffic: Traffic::TCP,
+            sniffed_hostname: None,
         }))
     }
 
     pub(crate) fn should_sniff(&self, target: &PreparedDestination) -> bool {
-        self.sniff_enabled && self.has_hostname_rules && target.is_sniffable()
+        self.sniff_enabled
+            && (self.has_hostname_rules || self.has_protocol_rules)
+            && (self.route_only || target.is_sniffable())
+    }
+
+    pub(crate) fn should_sniff_udp(&self, target: &PreparedDestination) -> bool {
+        self.has_protocol_rules
+            || (self.sniff_enabled
+                && self.has_hostname_rules
+                && (self.route_only || target.is_sniffable()))
     }
 
     pub(crate) fn has_protocol_rules(&self) -> bool {
@@ -496,34 +634,16 @@ impl ClientProxySelector {
         hostname: Option<&str>,
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<RoutedDestination<'a>> {
-        let decision = if let Some(name) = hostname.filter(|name| domain::normalize(name).is_ok()) {
-            if !target.is_sniffable() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "sniffed hostname requires a prepared IP-origin destination",
-                ));
-            }
-            self.judge_uncached(
-                target.connection_target,
-                resolver,
-                Some(name),
-                target.traffic,
-            )
+        match self
+            .judge_prepared_for_ingress(target, hostname, resolver, None)
             .await?
-        } else {
-            self.judge_ordinary(target.connection_target, resolver, target.traffic)
-                .await?
-        };
-        if let ConnectDecision::Allow {
-            remote_location, ..
-        } = &decision
         {
-            self.validate_real_target(remote_location)?;
+            PreparedRoute::Forward(routed) => Ok(routed),
+            PreparedRoute::LocalDns { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "local DNS request bypassed ingress dispatch",
+            )),
         }
-        Ok(RoutedDestination {
-            wire_destination: target.wire_destination,
-            decision,
-        })
     }
 
     pub(crate) async fn judge_prepared_with_notes<'a>(
@@ -533,6 +653,25 @@ impl ClientProxySelector {
         resolver: &Arc<dyn Resolver>,
         notes: Option<&ConnectionNotes>,
     ) -> std::io::Result<RoutedDestination<'a>> {
+        match self
+            .judge_prepared_for_ingress(target, hostname, resolver, notes)
+            .await?
+        {
+            PreparedRoute::Forward(routed) => Ok(routed),
+            PreparedRoute::LocalDns { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "local DNS request bypassed ingress dispatch",
+            )),
+        }
+    }
+
+    pub(crate) async fn judge_prepared_for_ingress<'a>(
+        &'a self,
+        target: PreparedDestination,
+        hostname: Option<&str>,
+        resolver: &Arc<dyn Resolver>,
+        notes: Option<&ConnectionNotes>,
+    ) -> std::io::Result<PreparedRoute<'a>> {
         if let Some(notes) = notes {
             notes.event(
                 Phase::Routing,
@@ -555,7 +694,57 @@ impl ClientProxySelector {
                 );
             }
         }
-        let routed = self.judge_prepared(target, hostname, resolver).await?;
+        let wire_port = target.wire_destination.port();
+        let route = if let Some(name) = hostname.filter(|name| domain::normalize(name).is_ok()) {
+            if !self.route_only && !target.is_sniffable() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sniffed hostname requires a prepared IP-origin destination",
+                ));
+            }
+            self.judge_uncached_for_port(
+                target.connection_target,
+                resolver,
+                Some(name),
+                target.traffic,
+                wire_port,
+            )
+            .await?
+        } else if wire_port == 53 && self.dns_interception.is_some() {
+            self.judge_uncached_for_port(
+                target.connection_target,
+                resolver,
+                None,
+                target.traffic,
+                wire_port,
+            )
+            .await?
+        } else {
+            PreparedRoute::Forward(RoutedDestination {
+                wire_destination: target.wire_destination.clone(),
+                decision: self
+                    .judge_ordinary(target.connection_target, resolver, target.traffic)
+                    .await?,
+            })
+        };
+        let routed = match route {
+            PreparedRoute::LocalDns { context, .. } => {
+                return Ok(PreparedRoute::LocalDns {
+                    wire_destination: target.wire_destination,
+                    context,
+                });
+            }
+            PreparedRoute::Forward(mut routed) => {
+                routed.wire_destination = target.wire_destination;
+                if let ConnectDecision::Allow {
+                    remote_location, ..
+                } = &routed.decision
+                {
+                    self.validate_real_target(remote_location)?;
+                }
+                routed
+            }
+        };
         if let Some(notes) = notes
             && let ConnectDecision::Allow {
                 chain_group,
@@ -577,7 +766,7 @@ impl ClientProxySelector {
                 ),
             );
         }
-        Ok(routed)
+        Ok(PreparedRoute::Forward(routed))
     }
 
     /// Judge a connection request, using the cache for faster repeated lookups.
@@ -635,7 +824,7 @@ impl ClientProxySelector {
 
         // Slow path: full rule matching (may resolve and update the location)
         let mut location = location;
-        match match_rule(&self.rules, &mut location, resolver, None, traffic).await? {
+        match match_rule(&self.rules, &mut location, resolver, None, traffic, self.route_only).await? {
             Some(rule_index) => {
                 // Cache the result
                 cache.insert(location.location(), CachedDecision::Allow(rule_index));
@@ -659,9 +848,44 @@ impl ClientProxySelector {
         traffic: Traffic,
     ) -> std::io::Result<ConnectDecision<'a>> {
         let mut location = location;
-        match match_rule(&self.rules, &mut location, resolver, hostname, traffic).await? {
+        match match_rule(&self.rules, &mut location, resolver, hostname, traffic, self.route_only).await? {
             Some(rule_index) => Ok(self.rules[rule_index].action.to_decision(location)),
             None => Ok(ConnectDecision::Block),
+        }
+    }
+
+    #[inline]
+    async fn judge_uncached_for_port<'a>(
+        &'a self,
+        location: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+        hostname: Option<&str>,
+        traffic: Traffic,
+        wire_port: u16,
+    ) -> std::io::Result<PreparedRoute<'a>> {
+        let mut location = location;
+        let wire_destination = location.location().clone();
+        match match_rule(&self.rules, &mut location, resolver, hostname, traffic, self.route_only).await? {
+            Some(rule_index) => {
+                if wire_port == 53
+                    && let Some(context) = &self.dns_interception
+                    && !self.rules[rule_index].overrides_dns_interception
+                    && matches!(self.rules[rule_index].action, ConnectAction::Allow { .. })
+                {
+                    return Ok(PreparedRoute::LocalDns {
+                        wire_destination,
+                        context: context.clone(),
+                    });
+                }
+                Ok(PreparedRoute::Forward(RoutedDestination {
+                    wire_destination,
+                    decision: self.rules[rule_index].action.to_decision(location),
+                }))
+            }
+            None => Ok(PreparedRoute::Forward(RoutedDestination {
+                wire_destination,
+                decision: ConnectDecision::Block,
+            })),
         }
     }
 
@@ -729,12 +953,27 @@ async fn match_rule(
     resolver: &Arc<dyn Resolver>,
     sniffed_hostname: Option<&str>,
     traffic: Traffic,
+    route_only: bool,
 ) -> std::io::Result<Option<usize>> {
-    let name = sniffed_hostname
-        .or_else(|| location.address().hostname())
+    let sniffed_name = sniffed_hostname
         .map(domain::normalize)
         .transpose()?
         .map(|s| s.into_owned());
+    let supplied_name = location
+        .address()
+        .hostname()
+        .map(domain::normalize)
+        .transpose()?
+        .map(|s| s.into_owned());
+    let primary_name = sniffed_name.as_deref().or(supplied_name.as_deref());
+    let alt_supplied_name = if route_only
+        && sniffed_name.is_some()
+        && supplied_name.as_deref() != sniffed_name.as_deref()
+    {
+        supplied_name.as_deref()
+    } else {
+        None
+    };
     let mut ip: Option<IpAddr> = location
         .resolved_addr()
         .or_else(|| location.location().to_socket_addr_nonblocking())
@@ -743,7 +982,7 @@ async fn match_rule(
     for (rule_index, rule) in rules.iter().enumerate() {
         let mut outcome =
             rule.predicate
-                .evaluate_with_traffic(name.as_deref(), ip, port, Some(traffic));
+                .evaluate_with_traffic(primary_name, ip, port, Some(traffic));
         if outcome == (Outcome::Unknown { may_resolve: true }) && !rule.no_resolve {
             // Resolve the connection target, never the routing hint, and pin this answer.
             ip = Some(
@@ -754,15 +993,88 @@ async fn match_rule(
             );
             outcome =
                 rule.predicate
-                    .evaluate_with_traffic(name.as_deref(), ip, port, Some(traffic));
+                    .evaluate_with_traffic(primary_name, ip, port, Some(traffic));
             debug_assert!(!matches!(outcome, Outcome::Unknown { .. }));
         }
         if outcome == Outcome::Match {
+            // Under route_only, if an Allow rule matches via sniffed_name, still check any
+            // downstream hostname-predicated Block rules against alt_supplied_name so mixed-order
+            // rules (e.g. `route` before `block`) cannot be bypassed by forging SNI/Host.
+            if matches!(rule.action, ConnectAction::Allow { .. })
+                && let Some(alt_name) = alt_supplied_name
+            {
+                for (offset, downstream) in rules[rule_index + 1..].iter().enumerate() {
+                    if !matches!(downstream.action, ConnectAction::Block)
+                        || !downstream.predicate.dependencies.hostname
+                    {
+                        continue;
+                    }
+                    let mut alt_outcome = downstream.predicate.evaluate_with_traffic(
+                        Some(alt_name),
+                        ip,
+                        port,
+                        Some(traffic),
+                    );
+                    if alt_outcome == (Outcome::Unknown { may_resolve: true })
+                        && !downstream.no_resolve
+                    {
+                        ip = Some(
+                            resolve_location(location, resolver)
+                                .await?
+                                .ip()
+                                .to_canonical(),
+                        );
+                        alt_outcome = downstream.predicate.evaluate_with_traffic(
+                            Some(alt_name),
+                            ip,
+                            port,
+                            Some(traffic),
+                        );
+                        debug_assert!(!matches!(alt_outcome, Outcome::Unknown { .. }));
+                    }
+                    if alt_outcome == Outcome::Match {
+                        let block_index = rule_index + 1 + offset;
+                        debug!(
+                            "Matched downstream block rule {block_index} via supplied hostname for {}",
+                            location.location()
+                        );
+                        return Ok(Some(block_index));
+                    }
+                }
+            }
             debug!(
                 "Matched routing rule {rule_index} for {}",
                 location.location()
             );
             return Ok(Some(rule_index));
+        }
+        // Under route_only, prevent reverse forged-SNI bypasses on Block rules:
+        // a client supplying a blocked hostname with a benign spoofed SNI/Host must still be blocked.
+        if matches!(rule.action, ConnectAction::Block)
+            && let Some(alt_name) = alt_supplied_name
+        {
+            let mut alt_outcome =
+                rule.predicate
+                    .evaluate_with_traffic(Some(alt_name), ip, port, Some(traffic));
+            if alt_outcome == (Outcome::Unknown { may_resolve: true }) && !rule.no_resolve {
+                ip = Some(
+                    resolve_location(location, resolver)
+                        .await?
+                        .ip()
+                        .to_canonical(),
+                );
+                alt_outcome =
+                    rule.predicate
+                        .evaluate_with_traffic(Some(alt_name), ip, port, Some(traffic));
+                debug_assert!(!matches!(alt_outcome, Outcome::Unknown { .. }));
+            }
+            if alt_outcome == Outcome::Match {
+                debug!(
+                    "Matched block rule {rule_index} via supplied hostname for {}",
+                    location.location()
+                );
+                return Ok(Some(rule_index));
+            }
         }
     }
     Ok(None)

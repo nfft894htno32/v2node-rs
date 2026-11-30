@@ -267,6 +267,31 @@ fn build_native_bootstrap(
     ))
 }
 
+fn spec_uses_system(
+    spec: &mut crate::config::ExpandedDnsSpec,
+    system_groups: &std::collections::HashMap<String, bool>,
+) -> std::io::Result<bool> {
+    if spec.url == "system" {
+        return Ok(true);
+    }
+    let mut proxy_hostname = false;
+    for chain in &mut spec.client_chains {
+        for hop in chain.hops.iter_mut() {
+            crate::config::resolved_visit::visit_hop(hop, &mut |client| {
+                proxy_hostname |= client.address.address().hostname().is_some();
+                Ok(())
+            })?;
+        }
+    }
+    Ok((proxy_hostname || ParsedDnsUrl::parse(&spec.url).is_ok_and(|url| url.has_hostname()))
+        && spec.bootstrap_url.as_ref().is_none_or(|bootstrap| {
+            system_groups
+                .get(bootstrap)
+                .copied()
+                .unwrap_or(bootstrap == "system")
+        }))
+}
+
 fn group_uses_system(
     group: &mut ExpandedDnsGroup,
     system_groups: &std::collections::HashMap<String, bool>,
@@ -275,27 +300,15 @@ fn group_uses_system(
         return Ok(true);
     }
     for spec in &mut group.specs {
-        if spec.url == "system" {
+        if spec_uses_system(spec, system_groups)? {
             return Ok(true);
         }
-        let mut proxy_hostname = false;
-        for chain in &mut spec.client_chains {
-            for hop in chain.hops.iter_mut() {
-                crate::config::resolved_visit::visit_hop(hop, &mut |client| {
-                    proxy_hostname |= client.address.address().hostname().is_some();
-                    Ok(())
-                })?;
+    }
+    for route in &mut group.routes {
+        for spec in &mut route.specs {
+            if spec_uses_system(spec, system_groups)? {
+                return Ok(true);
             }
-        }
-        if (proxy_hostname || ParsedDnsUrl::parse(&spec.url).is_ok_and(|url| url.has_hostname()))
-            && spec.bootstrap_url.as_ref().is_none_or(|bootstrap| {
-                system_groups
-                    .get(bootstrap)
-                    .copied()
-                    .unwrap_or(bootstrap == "system")
-            })
-        {
-            return Ok(true);
         }
     }
     Ok(false)
@@ -857,7 +870,11 @@ pub async fn build_dns_registry_for_runtime(
         }
         let system = group_uses_system(&mut group, &registry.system_groups)?;
         registry.system_groups.insert(group.name.clone(), system);
-        for spec in &group.specs {
+        for spec in group
+            .specs
+            .iter()
+            .chain(group.routes.iter().flat_map(|route| route.specs.iter()))
+        {
             for endpoint in std::iter::once(spec.url.as_str()).chain(spec.bootstrap_url.as_deref())
             {
                 if let Ok(url) = url::Url::parse(endpoint) {
@@ -881,13 +898,42 @@ pub async fn build_dns_registry_for_runtime(
                 }
             }
         }
-        if group.fake_ip.is_some() && group.specs.iter().any(|spec| spec.url == "system") {
+        if group.fake_ip.is_some()
+            && group
+                .specs
+                .iter()
+                .chain(group.routes.iter().flat_map(|r| r.specs.iter()))
+                .any(|spec| spec.url == "system")
+        {
             SystemResolver::check_configuration(registry.forbidden.clone()).await?;
         }
-        let resolver = if group.use_default_resolver {
+        let default_resolver = if group.use_default_resolver {
             registry.get_or_create_default()
         } else {
             build_resolver_from_specs(&group.specs, &registry, &group.name, &mut bootstraps).await?
+        };
+        let resolver: Arc<dyn Resolver> = if group.routes.is_empty() {
+            default_resolver
+        } else {
+            let mut entries = Vec::with_capacity(group.routes.len());
+            for route in &group.routes {
+                let route_resolver = build_resolver_from_specs(
+                    &route.specs,
+                    &registry,
+                    &group.name,
+                    &mut bootstraps,
+                )
+                .await?;
+                entries.push(super::routed_resolver::DnsRouteEntry {
+                    predicate: route.predicate.clone(),
+                    resolver: route_resolver,
+                    skip_fallback: route.skip_fallback,
+                });
+            }
+            Arc::new(super::routed_resolver::DomainRoutedResolver::new(
+                entries,
+                default_resolver,
+            ))
         };
         let hosts = Arc::new(group.hosts);
         let real = real_only(

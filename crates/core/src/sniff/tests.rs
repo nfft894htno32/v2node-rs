@@ -470,3 +470,58 @@ async fn large_padded_hello_and_ech_extension_use_the_visible_name() {
     assert_eq!(result.hostname.as_deref(), Some("sniff.example"));
     assert_eq!(result.prefix, bytes);
 }
+
+#[tokio::test]
+async fn stream_probe_classifies_http_tls_and_bittorrent_protocols() {
+    use crate::rules::Protocol;
+
+    // 1. BitTorrent handshake (complete and byte-by-byte partial prefix)
+    let mut bt = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x05".to_vec();
+    bt.extend_from_slice(&[0xaa; 20]); // info_hash
+    bt.extend_from_slice(&[0xbb; 20]); // peer_id
+    for split in 0..=25 {
+        let probe = StreamProbe::from_prefix(bt[..split].to_vec());
+        if split < 20 {
+            assert!(probe.needs_more(), "bt split {split} must wait for 20-byte prefix");
+        } else {
+            assert!(!probe.needs_more());
+        }
+        let mut rest = &bt[split..];
+        let res = probe.finish(&mut rest, SNIFF_TIMEOUT).await.unwrap();
+        assert_eq!(res.protocol, Some(Protocol::Bittorrent));
+        assert_eq!(res.hostname, None);
+    }
+
+    // 2. TLS with SNI and without SNI both classify Protocol::Tls
+    for with_sni in [true, false] {
+        let tls = hello(&rustls::version::TLS13, with_sni);
+        let res = StreamProbe::from_prefix(tls)
+            .finish(&mut NoRead, SNIFF_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(res.protocol, Some(Protocol::Tls));
+        assert_eq!(res.hostname.as_deref(), with_sni.then_some("sniff.example"));
+    }
+
+    // 3. HTTP with Host and HTTP/1.0 without Host both classify Protocol::Http
+    for (req, expected_host) in [
+        (b"GET /index.html HTTP/1.1\r\nHost: web.example\r\n\r\n".as_slice(), Some("web.example")),
+        (b"GET /index.html HTTP/1.0\r\n\r\n".as_slice(), None),
+    ] {
+        let res = StreamProbe::from_prefix(req.to_vec())
+            .finish(&mut NoRead, SNIFF_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(res.protocol, Some(Protocol::Http));
+        assert_eq!(res.hostname.as_deref(), expected_host);
+    }
+
+    // 4. Non-HTTP / invalid header does not falsely classify as Http
+    let bad = b"GET / HTTP/1.1\r\nMissing colon\r\n\r\n";
+    let res = StreamProbe::from_prefix(bad.to_vec())
+        .finish(&mut NoRead, SNIFF_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(res.protocol, None);
+    assert_eq!(res.hostname, None);
+}

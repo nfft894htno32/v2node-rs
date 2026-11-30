@@ -629,3 +629,146 @@ async fn local_dns_is_ready_without_a_query_and_fake_names_are_probed() {
     assert!(routed.setup.is_none());
     assert_eq!(routed.prefix, hello);
 }
+
+#[tokio::test]
+async fn route_only_sniffs_forged_sni_http_and_bittorrent_on_prepared_tcp() {
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let rules = crate::config::test_support::from_yaml(
+        r#"
+- conditions:
+    domain_suffix: ["sniff.example"]
+  action: block
+- conditions:
+    protocol: ["bittorrent"]
+  action: block
+- conditions:
+    domain_suffix: ["routed.example"]
+  action: allow
+- conditions:
+    any_destination: true
+  action: allow
+"#,
+    )
+    .unwrap();
+    let selector =
+        crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+            .unwrap()
+            .with_sniff(true)
+            .with_route_only(true);
+
+    let mut bt = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x05".to_vec();
+    bt.resize(68, 0xaa);
+    for payload in [
+        crate::sniff::tests::hello(&rustls::version::TLS13, true),
+        crate::sniff::tests::http_request(),
+        bt,
+    ] {
+        let prepared = PreparedTcp::new(
+            &selector,
+            NetLocation::from_str("allowed.example:443", None).unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(prepared.needs_sniff_read());
+        let mut cursor = std::io::Cursor::new(payload);
+        let route = prepared
+            .route(&mut cursor, &selector, &resolver)
+            .await
+            .unwrap();
+        assert!(matches!(
+            route.target,
+            TcpRouteTarget::Forward(ConnectDecision::Block)
+        ));
+    }
+
+    for target in ["allowed.example:443", "203.0.113.1:443"] {
+        let prepared = PreparedTcp::new(
+            &selector,
+            NetLocation::from_str(target, None).unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut cursor = std::io::Cursor::new(b"GET / HTTP/1.1\r\nHost: routed.example\r\n\r\n");
+        let route = prepared
+            .route(&mut cursor, &selector, &resolver)
+            .await
+            .unwrap();
+        let TcpRouteTarget::Forward(ConnectDecision::Allow {
+            remote_location, ..
+        }) = route.target
+        else {
+            panic!("expected Allow for {target}");
+        };
+        assert_eq!(remote_location.location().to_string(), target);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn port53_tcp_sniffs_tls_sni_and_http_host_while_plain_dns_fails_fast() {
+    use tokio::io::AsyncWriteExt;
+
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let rules = crate::config::test_support::from_yaml(
+        r#"
+- conditions:
+    domain_suffix: ["blocked.example"]
+  action: block
+  overrides_dns_interception: true
+- conditions:
+    domain_suffix: ["sniff.example"]
+  action: allow
+  overrides_dns_interception: true
+- conditions:
+    any_destination: true
+  action: allow
+"#,
+    )
+    .unwrap();
+    let selector =
+        crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
+            .unwrap()
+            .with_sniff(true)
+            .with_route_only(true)
+            .with_dns_interception(resolver.clone(), true);
+
+    let dst = NetLocation::from_str("1.1.1.1:53", None).unwrap();
+
+    // 1. TCP:53 carrying TLS ClientHello with SNI sniff.example -> overrides LocalDns and routes Forward Allow.
+    let tls_hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
+    let prepared_tls = PreparedTcp::new(&selector, dst.clone(), Vec::new()).unwrap();
+    assert!(prepared_tls.needs_sniff_read());
+    let mut cursor = std::io::Cursor::new(tls_hello);
+    let route_tls = prepared_tls.route(&mut cursor, &selector, &resolver).await.unwrap();
+    assert!(matches!(
+        route_tls.target,
+        TcpRouteTarget::Forward(ConnectDecision::Allow { .. })
+    ));
+
+    // 2. TCP:53 carrying HTTP Host: blocked.example -> overrides LocalDns and Blocks.
+    let prepared_http = PreparedTcp::new(&selector, dst.clone(), Vec::new()).unwrap();
+    let mut cursor = std::io::Cursor::new(b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n");
+    let route_http = prepared_http
+        .route(&mut cursor, &selector, &resolver)
+        .await
+        .unwrap();
+    assert!(matches!(
+        route_http.target,
+        TcpRouteTarget::Forward(ConnectDecision::Block)
+    ));
+
+    // 3. Plain 2-byte length-prefixed TCP:53 DNS query on an open duplex stream fails fast (0ms, no 300ms stall)
+    //    and falls back to LocalDns with full query prefix intact.
+    let (mut client, mut server) = tokio::io::duplex(256);
+    let dns_wire = [
+        0x00, 0x1d, 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01,
+        0x00, 0x01,
+    ];
+    client.write_all(&dns_wire).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let prepared_dns = PreparedTcp::new(&selector, dst, Vec::new()).unwrap();
+    let route_dns = prepared_dns.route(&mut server, &selector, &resolver).await.unwrap();
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    assert!(matches!(route_dns.target, TcpRouteTarget::LocalDns(_)));
+    assert_eq!(route_dns.prefix, dns_wire);
+}

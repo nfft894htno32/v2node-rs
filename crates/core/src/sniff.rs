@@ -14,6 +14,7 @@ const MAX_INSPECTED_BYTES: usize = 64 * 1024;
 
 pub(crate) struct SniffResult {
     pub hostname: Option<String>,
+    pub protocol: Option<crate::rules::Protocol>,
     pub prefix: Vec<u8>,
 }
 
@@ -23,6 +24,7 @@ pub(crate) struct StreamProbe {
     fed: usize,
     finished: bool,
     hostname: Option<String>,
+    protocol: Option<crate::rules::Protocol>,
     http: http::HttpProbe,
 }
 
@@ -34,6 +36,7 @@ impl StreamProbe {
             fed: 0,
             finished: false,
             hostname: None,
+            protocol: None,
             http: http::HttpProbe::default(),
         };
         probe.inspect();
@@ -45,13 +48,26 @@ impl StreamProbe {
     }
 
     fn inspect(&mut self) {
+        const BT_PREFIX: &[u8; 20] = b"\x13BitTorrent protocol";
         if self.finished || self.prefix.is_empty() {
             return;
         }
         let limit = self.prefix.len().min(MAX_INSPECTED_BYTES);
+        if limit < BT_PREFIX.len() && BT_PREFIX.starts_with(&self.prefix[..limit]) {
+            self.finished |= limit == MAX_INSPECTED_BYTES;
+            return;
+        }
+        if limit >= BT_PREFIX.len() && &self.prefix[..BT_PREFIX.len()] == BT_PREFIX {
+            self.protocol = Some(crate::rules::Protocol::Bittorrent);
+            self.finished = true;
+            return;
+        }
         if self.prefix[0] != 0x16 {
             if let http::Inspection::Finished(hostname) = self.http.inspect(&self.prefix[..limit]) {
                 self.hostname = hostname;
+                if self.http.is_http() {
+                    self.protocol = Some(crate::rules::Protocol::Http);
+                }
                 self.finished = true;
             }
             self.finished |= limit == MAX_INSPECTED_BYTES;
@@ -70,6 +86,7 @@ impl StreamProbe {
             match acceptor.accept() {
                 Ok(None) => {}
                 Ok(Some(accepted)) => {
+                    self.protocol = Some(crate::rules::Protocol::Tls);
                     self.hostname = accepted
                         .client_hello()
                         .server_name()
@@ -113,6 +130,7 @@ impl StreamProbe {
         }
         Ok(SniffResult {
             hostname: self.hostname,
+            protocol: self.protocol,
             prefix: self.prefix,
         })
     }

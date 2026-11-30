@@ -1168,16 +1168,78 @@ impl HttpClient for ReqwestClient {
     }
 }
 
+fn split_quote_aware<'a>(input: &'a str, delims: &[char]) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote == Some('"') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if delims.contains(&ch) {
+            parts.push(&input[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
 /// Parses lego-style `dns_env` ("KEY=value,KEY2=value2").
+/// Quote-aware on `'\n'`, `';'`, and `','`, strips matching outer `"` / `'` quotes,
+/// and joins unquoted comma-separated segments lacking `=` (such as `DNSPOD_API_KEY=12345,abcdef`)
+/// back onto the preceding `KEY=VALUE` entry on the same line/semicolon item.
 pub fn parse_dns_env(raw: Option<&str>) -> HashMap<String, String> {
-    raw.unwrap_or("")
-        .split([',', '\n', ';'])
-        .filter_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            Some((k.trim().to_string(), v.trim().to_string()))
-        })
-        .filter(|(k, _)| !k.is_empty())
-        .collect()
+    let mut map = HashMap::new();
+    for line in split_quote_aware(raw.unwrap_or(""), &['\n', ';']) {
+        let mut last_key: Option<String> = None;
+        for part in split_quote_aware(line, &[',']) {
+            if let Some((k, v)) = part.split_once('=') {
+                let k = k.trim();
+                let v = strip_outer_quotes(v.trim());
+                if !k.is_empty() {
+                    let key = k.to_string();
+                    map.insert(key.clone(), v.to_string());
+                    last_key = Some(key);
+                } else {
+                    last_key = None;
+                }
+            } else {
+                let seg = strip_outer_quotes(part.trim());
+                if !seg.is_empty()
+                    && let Some(key) = &last_key
+                    && let Some(val) = map.get_mut(key)
+                {
+                    val.push(',');
+                    val.push_str(seg);
+                }
+            }
+        }
+    }
+    map
 }
 
 #[cfg(test)]
@@ -1189,6 +1251,36 @@ mod tests {
         let env = parse_dns_env(Some("CF_DNS_API_TOKEN=abc, OTHER = x=y"));
         assert_eq!(env["CF_DNS_API_TOKEN"], "abc");
         assert_eq!(env["OTHER"], "x=y");
+
+        let dnspod = parse_dns_env(Some("DNSPOD_API_KEY=12345,abcdef"));
+        assert_eq!(dnspod.len(), 1);
+        assert_eq!(dnspod["DNSPOD_API_KEY"], "12345,abcdef");
+
+        let double_quoted = parse_dns_env(Some(r#"DNSPOD_API_KEY="12345,abcdef""#));
+        assert_eq!(double_quoted.len(), 1);
+        assert_eq!(double_quoted["DNSPOD_API_KEY"], "12345,abcdef");
+
+        let single_quoted = parse_dns_env(Some("CF_DNS_API_TOKEN='abc'"));
+        assert_eq!(single_quoted.len(), 1);
+        assert_eq!(single_quoted["CF_DNS_API_TOKEN"], "abc");
+
+        let eq_and_comma = parse_dns_env(Some("KEY=val=with=eq,part2"));
+        assert_eq!(eq_and_comma["KEY"], "val=with=eq,part2");
+
+        let leading_comma = parse_dns_env(Some("KEY=,part2"));
+        assert_eq!(leading_comma["KEY"], ",part2");
+
+        let multi = parse_dns_env(Some(
+            "CF_DNS_API_TOKEN='abc', DNSPOD_API_KEY=\"12345,abcdef\", SEMI=\"a;b\nc\", OTHER = x=y,\nBAD_NO_EQ;ALICLOUD_ACCESS_KEY=ak,ALICLOUD_SECRET_KEY='sk',",
+        ));
+        assert_eq!(multi["CF_DNS_API_TOKEN"], "abc");
+        assert_eq!(multi["DNSPOD_API_KEY"], "12345,abcdef");
+        assert_eq!(multi["SEMI"], "a;b\nc");
+        assert_eq!(multi["OTHER"], "x=y");
+        assert!(!multi.contains_key("BAD_NO_EQ"));
+        assert_eq!(multi["ALICLOUD_ACCESS_KEY"], "ak");
+        assert_eq!(multi["ALICLOUD_SECRET_KEY"], "sk");
+        assert_eq!(multi.len(), 6);
     }
 
     #[test]

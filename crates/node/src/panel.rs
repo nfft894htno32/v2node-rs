@@ -637,8 +637,14 @@ fn get_str_list(obj: &Map<String, Value>, keys: &[&str]) -> Vec<String> {
     match get(obj, keys) {
         Some(Value::Array(items)) => items
             .iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .map(str::to_string)
+            .filter_map(|v| match v {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
             .collect(),
         Some(Value::String(s)) if !s.trim().is_empty() => s
             .split(',')
@@ -646,6 +652,7 @@ fn get_str_list(obj: &Map<String, Value>, keys: &[&str]) -> Vec<String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect(),
+        Some(Value::Number(n)) => vec![n.to_string()],
         _ => Vec::new(),
     }
 }
@@ -1414,5 +1421,25 @@ mod tests {
         assert_eq!(hy2.up_mbps, 100);
         assert_eq!(hy2.down_mbps, 0);
         assert!(hy2.ignore_client_bandwidth);
+    }
+
+    #[test]
+    fn route_match_accepts_numeric_ports() {
+        let info = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 443,
+                "tls": 0,
+                "network": "tcp",
+                "routes": [
+                    {"id": 1, "action": "block_port", "match": [53, 8080, "6881-6889"]}
+                ]
+            }),
+            PanelType::V2board,
+            "",
+        )
+        .unwrap();
+        assert_eq!(info.routes.len(), 1);
+        assert_eq!(info.routes[0].matches, vec!["53", "8080", "6881-6889"]);
     }
 }

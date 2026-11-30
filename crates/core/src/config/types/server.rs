@@ -162,6 +162,8 @@ pub struct ServerRecord<P, R, D> {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub sniff: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route_only: bool,
     #[serde(flatten)]
     pub bind_location: BindLocation,
     pub protocol: P,
@@ -214,6 +216,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
             "rule",
             "dns",
             "sniff",
+            "route_only",
         ];
 
         // Check for unknown fields
@@ -301,6 +304,13 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
             .map_err(|e| Error::custom(format!("invalid sniff: {e}")))?
             .unwrap_or(false);
 
+        let route_only = map
+            .get("route_only")
+            .map(|v| serde_yaml::from_value(v.clone()))
+            .transpose()
+            .map_err(|e| Error::custom(format!("invalid route_only: {e}")))?
+            .unwrap_or(false);
+
         Ok(ServerConfig {
             name: map
                 .get("name")
@@ -308,6 +318,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
                 .transpose()
                 .map_err(Error::custom)?,
             sniff,
+            route_only,
             bind_location,
             protocol,
             transport,

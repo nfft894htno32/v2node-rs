@@ -19,7 +19,8 @@ use super::pem::{embed_optional_pem_from_map, embed_pem_from_map};
 use super::types::{
     BindLocation, ClientChain, ClientChainHop, ClientConfig, ClientProxyConfig, Config,
     ConfigSelection, DEFAULT_REALITY_SHORT_ID, DnsConfig, DnsConfigGroup, DnsServerSpec,
-    ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, PemSource, RuleActionConfig, RuleConfig,
+    ExpandedDnsGroup, ExpandedDnsRoute, ExpandedDnsSpec, GlobalLimits, PemSource, RuleActionConfig,
+    RuleConfig,
     ServerConfig, ServerProxyConfig, ServerQuicConfig, ShadowTlsServerHandshakeConfig,
     ShadowsocksConfig, TlsServerConfig, Transport, direct_allow_rule,
 };
@@ -312,12 +313,37 @@ pub(super) fn create_server_configs_with_memory(
             &group_names,
             global_limits,
         )?;
+        let mut expanded_routes = Vec::with_capacity(group.routes.len());
+        for route in &group.routes {
+            let predicate = route.compiled.clone().ok_or_else(|| {
+                crate::rules::invalid("DNS route predicate must be compiled during preparation")
+            })?;
+            let route_specs = expand_dns_specs(
+                &route.servers.clone().into_vec(),
+                &client_groups,
+                &named_pems,
+                &group_names,
+                global_limits,
+            )?;
+            if route_specs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("DNS route in group '{name}' requires at least one server"),
+                ));
+            }
+            expanded_routes.push(ExpandedDnsRoute {
+                predicate,
+                specs: route_specs,
+                skip_fallback: route.skip_fallback,
+            });
+        }
         final_dns_groups.push(ExpandedDnsGroup {
             hosts: group.hosts.clone(),
             fake_ip: fake_policies.remove(&name).flatten(),
             use_default_resolver: default_dns_groups.contains(&name),
             name,
             specs: expanded_specs,
+            routes: expanded_routes,
         });
     }
 
@@ -707,6 +733,7 @@ fn topological_sort(dependencies: &HashMap<String, Vec<String>>) -> std::io::Res
 struct ComposedDnsGroup {
     specs: Vec<DnsServerSpec>,
     hosts: crate::dns::StaticHosts,
+    routes: Vec<super::DnsRouteConfig>,
 }
 
 /// Expands DNS group references and inherits static hosts in reference order.
@@ -720,6 +747,7 @@ fn expand_dns_groups_composition(
         let deps: Vec<String> = group
             .dns_servers
             .iter()
+            .chain(group.routes.iter().flat_map(|r| r.servers.iter()))
             .filter_map(|spec| {
                 spec.as_group_ref().map(|ref_name| {
                     if !dns_groups.contains_key(ref_name) {
@@ -755,17 +783,40 @@ fn expand_dns_groups_composition(
         let group = dns_groups.get(&name).unwrap();
         let mut hosts = group.hosts.clone();
         let mut specs = Vec::new();
+        let mut routes = Vec::new();
+        for mut route in group.routes.iter().cloned() {
+            let mut expanded_route_specs = Vec::new();
+            for spec in route.servers.iter() {
+                match spec.as_group_ref() {
+                    Some(ref_name) => {
+                        let referenced = expanded.get(ref_name).unwrap();
+                        expanded_route_specs.extend_from_slice(&referenced.specs);
+                    }
+                    None => expanded_route_specs.push(spec.clone()),
+                }
+            }
+            route.servers = NoneOrSome::Some(expanded_route_specs);
+            routes.push(route);
+        }
         for spec in group.dns_servers.iter() {
             match spec.as_group_ref() {
                 Some(ref_name) => {
                     let referenced = expanded.get(ref_name).unwrap();
                     hosts.inherit(&referenced.hosts);
                     specs.extend_from_slice(&referenced.specs);
+                    routes.extend(referenced.routes.iter().cloned());
                 }
                 None => specs.push(spec.clone()),
             }
         }
-        expanded.insert(name, ComposedDnsGroup { specs, hosts });
+        expanded.insert(
+            name,
+            ComposedDnsGroup {
+                specs,
+                hosts,
+                routes,
+            },
+        );
     }
 
     Ok(expanded)
@@ -783,6 +834,7 @@ fn topological_sort_dns_groups_by_bootstrap(
             let deps: Vec<String> = group
                 .specs
                 .iter()
+                .chain(group.routes.iter().flat_map(|r| r.servers.iter()))
                 .filter_map(|spec| spec.bootstrap_url())
                 .filter(|url| expanded_groups.contains_key(*url))
                 .map(String::from)
@@ -815,7 +867,11 @@ fn extract_inline_dns(
     };
 
     // Empty means use default resolver - nothing to extract
-    if config.servers.is_empty() && config.fake_ip.is_none() && config.hosts.is_empty() {
+    if config.servers.is_empty()
+        && config.fake_ip.is_none()
+        && config.hosts.is_empty()
+        && config.routes.is_empty()
+    {
         config.servers = NoneOrSome::None;
         return Ok(());
     }
@@ -825,6 +881,7 @@ fn extract_inline_dns(
         && spec.as_group_ref().is_some()
         && config.fake_ip.is_none()
         && config.hosts.is_empty()
+        && config.routes.is_empty()
     {
         return Ok(());
     }
@@ -857,6 +914,7 @@ fn extract_inline_dns(
         } else {
             servers
         },
+        routes: std::mem::take(&mut config.routes),
     };
     dns_groups.insert(generated_name.clone(), group);
 
@@ -1148,6 +1206,7 @@ fn resolve_server_config(
     Ok(ResolvedServerConfig {
         name: server_config.name,
         sniff: server_config.sniff,
+        route_only: server_config.route_only,
         bind_location: server_config.bind_location,
         protocol,
         transport: server_config.transport,

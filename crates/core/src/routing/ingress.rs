@@ -4,7 +4,9 @@ use std::sync::Arc;
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_chain::ClientChainGroup;
-use crate::client_proxy_selector::{ClientProxySelector, ConnectDecision, IngressTarget};
+use crate::client_proxy_selector::{
+    ClientProxySelector, ConnectDecision, IngressTarget, PreparedRoute,
+};
 use crate::control::connection_notes::{self, Phase};
 use crate::resolver::{Resolver, resolve_location};
 
@@ -26,7 +28,10 @@ impl PreparedUdp {
     }
 
     pub(crate) fn needs_sniff(&self, selector: &ClientProxySelector) -> bool {
-        selector.has_protocol_rules() && matches!(self.target, IngressTarget::Forward(_))
+        match &self.target {
+            IngressTarget::Forward(target) => selector.should_sniff_udp(target),
+            IngressTarget::LocalDns { .. } => false,
+        }
     }
 
     pub(crate) async fn route<'a, S: AsyncMessageStream>(
@@ -38,7 +43,9 @@ impl PreparedUdp {
         if self.needs_sniff(selector)
             && let IngressTarget::Forward(target) = &mut self.target
         {
-            target.traffic.protocol = inbound.peek().await?;
+            let sniffed = inbound.peek_sniff().await?;
+            target.traffic.protocol = sniffed.protocol;
+            target.sniffed_hostname = sniffed.hostname;
         }
         route_prepared_udp(selector, self.target, resolver, false).await
     }
@@ -49,10 +56,12 @@ pub(crate) fn classify_target(
     target: &mut IngressTarget,
     packet: &[u8],
 ) {
-    if selector.has_protocol_rules()
-        && let IngressTarget::Forward(target) = target
+    if let IngressTarget::Forward(target) = target
+        && selector.should_sniff_udp(target)
     {
-        target.traffic.protocol = crate::sniff::udp::classify(packet);
+        let sniffed = crate::sniff::udp::sniff(packet);
+        target.traffic.protocol = sniffed.protocol;
+        target.sniffed_hostname = sniffed.hostname;
     }
 }
 
@@ -172,7 +181,7 @@ async fn route_prepared_udp<'a>(
     resolver: &Arc<dyn Resolver>,
     require_ip_reply: bool,
 ) -> io::Result<UdpRoute<'a>> {
-    let target = match target {
+    let mut target = match target {
         IngressTarget::LocalDns {
             wire_destination,
             context,
@@ -202,9 +211,30 @@ async fn route_prepared_udp<'a>(
     };
     info.notes = selector.start_notes();
     let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
-    let routed = selector
-        .judge_prepared_with_notes(target, None, &resolver, info.notes.as_deref())
-        .await?;
+    let sniff_host = target.sniffed_hostname.take();
+    let routed = match selector
+        .judge_prepared_for_ingress(target, sniff_host.as_deref(), &resolver, info.notes.as_deref())
+        .await?
+    {
+        PreparedRoute::LocalDns {
+            wire_destination,
+            context,
+        } => {
+            let wire_destination = reply_destination(wire_destination, require_ip_reply);
+            let reply_identity =
+                if require_ip_reply && wire_destination.address().hostname().is_some() {
+                    let address = resolve_location(&mut wire_destination.into(), &resolver).await?;
+                    NetLocation::from_ip_addr(address.ip(), address.port())
+                } else {
+                    wire_destination
+                };
+            return Ok(UdpRoute::Local(UdpSetup {
+                stream: context.udp_stream(),
+                reply_identity,
+            }));
+        }
+        PreparedRoute::Forward(routed) => routed,
+    };
     match routed.decision {
         ConnectDecision::Allow {
             chain_group,

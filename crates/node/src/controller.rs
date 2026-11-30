@@ -79,7 +79,67 @@ impl CoreConfig {
             // Nothing to serve; keep the last good file so the core stays valid.
             return Ok(());
         }
-        let combined: Vec<&Value> = all.values().flatten().collect();
+        let mut seen_groups: HashMap<String, Value> = HashMap::new();
+        let mut combined: Vec<Value> = Vec::new();
+        for (node_tag, entries) in all.iter() {
+            let mut rewrites: HashMap<String, String> = HashMap::new();
+            let mut node_entries: Vec<Option<Value>> = Vec::with_capacity(entries.len());
+
+            for entry in entries {
+                if let Some(group_name) = entry.get("client_group").and_then(Value::as_str) {
+                    let chains = entry.get("client_chains").cloned().unwrap_or(Value::Null);
+                    match seen_groups.get(group_name) {
+                        None => {
+                            seen_groups.insert(group_name.to_string(), chains);
+                            node_entries.push(Some(entry.clone()));
+                        }
+                        Some(existing) if *existing == chains => {
+                            node_entries.push(None);
+                        }
+                        Some(_) => {
+                            let mut candidate = format!("{group_name}__{node_tag}");
+                            let mut idx = 2usize;
+                            let mut emit = false;
+                            loop {
+                                match seen_groups.get(&candidate) {
+                                    None => {
+                                        seen_groups.insert(candidate.clone(), chains);
+                                        emit = true;
+                                        break;
+                                    }
+                                    Some(existing) if *existing == chains => {
+                                        break;
+                                    }
+                                    Some(_) => {
+                                        candidate = format!("{group_name}__{node_tag}__{idx}");
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                            rewrites.insert(group_name.to_string(), candidate.clone());
+                            if emit {
+                                let mut cloned = entry.clone();
+                                cloned["client_group"] = Value::String(candidate);
+                                node_entries.push(Some(cloned));
+                            } else {
+                                node_entries.push(None);
+                            }
+                        }
+                    }
+                } else {
+                    node_entries.push(Some(entry.clone()));
+                }
+            }
+
+            for mut entry in node_entries.into_iter().flatten() {
+                if !rewrites.is_empty() && entry.get("client_group").is_none() {
+                    if let Some(rules) = entry.get_mut("rules") {
+                        rewrite_rule_client_chains(rules, &rewrites);
+                    }
+                }
+                combined.push(entry);
+            }
+        }
         let text = serde_json::to_string_pretty(&combined)?;
         if let Some(dir) = self.candidate.parent() {
             std::fs::create_dir_all(dir)?;
@@ -110,6 +170,25 @@ impl CoreConfig {
 
     pub async fn remove(&self, tag: &str) {
         self.servers.lock().await.remove(tag);
+    }
+}
+
+fn rewrite_rule_client_chains(rules: &mut Value, rewrites: &HashMap<String, String>) {
+    let Some(arr) = rules.as_array_mut() else {
+        return;
+    };
+    for rule in arr {
+        let Some(obj) = rule.as_object_mut() else {
+            continue;
+        };
+        if let Some(Value::String(chain_name)) = obj.get_mut("client_chain")
+            && let Some(new_name) = rewrites.get(chain_name.as_str())
+        {
+            *chain_name = new_name.clone();
+        }
+        if let Some(nested) = obj.get_mut("rules") {
+            rewrite_rule_client_chains(nested, rewrites);
+        }
     }
 }
 
@@ -822,5 +901,196 @@ mod tests {
 
         unregister_store_if_same(&ctl.placeholder, &ctl.store);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn update_many_deduplicates_client_groups_and_isolates_node_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let shared_socks = json!({
+            "tag": "shared-socks",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "198.51.100.20", "port": 1080}]}
+        })
+        .to_string();
+        let n1 = crate::panel::NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 49201,
+                "tls": 0,
+                "network": "tcp",
+                "routes": [
+                    {"id": 1, "action": "route", "match": ["domain:only-node1.example"], "action_value": shared_socks},
+                    {"id": 2, "action": "block", "match": ["domain:blocked-on-node1.example"]}
+                ]
+            }),
+            crate::config::PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        let n2 = crate::panel::NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 49202,
+                "tls": 0,
+                "network": "tcp",
+                "routes": [
+                    {"id": 1, "action": "default_out", "match": [], "action_value": shared_socks}
+                ]
+            }),
+            crate::config::PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        let ctx1 = BuildContext {
+            tag: "node-1",
+            placeholder: "11111111-1111-4111-8111-111111111111",
+            cert_dir: dir.path(),
+            acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
+        };
+        let ctx2 = BuildContext {
+            tag: "node-2",
+            placeholder: "22222222-2222-4222-8222-222222222222",
+            cert_dir: dir.path(),
+            acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
+        };
+        let s1 = build_servers(&n1, &ctx1).unwrap();
+        let s2 = build_servers(&n2, &ctx2).unwrap();
+        core.update_many(
+            vec![("node-1".to_string(), s1), ("node-2".to_string(), s2)],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let written: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(core.path()).unwrap()).unwrap();
+        let group_count = written
+            .iter()
+            .filter(|v| v.get("client_group").and_then(Value::as_str) == Some("shared-socks"))
+            .count();
+        assert_eq!(group_count, 1, "shared client_group must be deduplicated");
+        let server_entries: Vec<&Value> = written
+            .iter()
+            .filter(|v| v.get("address").is_some())
+            .collect();
+        assert_eq!(server_entries.len(), 2);
+        // Node 1 has blocked-on-node1.example; Node 2 does not.
+        assert!(server_entries[0]["rules"]
+            .to_string()
+            .contains("blocked-on-node1.example"));
+        assert!(!server_entries[1]["rules"]
+            .to_string()
+            .contains("blocked-on-node1.example"));
+    }
+
+    #[tokio::test]
+    async fn update_many_disambiguates_conflicting_client_groups_and_preserves_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let socks_1 = json!({
+            "tag": "shared-proxy",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "198.51.100.1", "port": 1080}]}
+        })
+        .to_string();
+        let socks_2 = json!({
+            "tag": "shared-proxy",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "198.51.100.2", "port": 1080}]}
+        })
+        .to_string();
+
+        let n1 = crate::panel::NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 49211,
+                "tls": 0,
+                "network": "tcp",
+                "routes": [
+                    {"id": 1, "action": "route", "match": ["domain:n1.example"], "action_value": socks_1}
+                ]
+            }),
+            crate::config::PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        let n2 = crate::panel::NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 49212,
+                "tls": 0,
+                "network": "tcp",
+                "routes": [
+                    {"id": 1, "action": "default_out", "match": [], "action_value": socks_2}
+                ]
+            }),
+            crate::config::PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+
+        let ctx1 = BuildContext {
+            tag: "node-1",
+            placeholder: "11111111-1111-4111-8111-111111111111",
+            cert_dir: dir.path(),
+            acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
+        };
+        let ctx2 = BuildContext {
+            tag: "node-2",
+            placeholder: "22222222-2222-4222-8222-222222222222",
+            cert_dir: dir.path(),
+            acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
+        };
+        let s1 = build_servers(&n1, &ctx1).unwrap();
+        let s2 = build_servers(&n2, &ctx2).unwrap();
+        core.update_many(
+            vec![("node-1".to_string(), s1), ("node-2".to_string(), s2)],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let written: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(core.path()).unwrap()).unwrap();
+        let groups: Vec<&Value> = written
+            .iter()
+            .filter(|v| v.get("client_group").is_some())
+            .collect();
+        assert_eq!(groups.len(), 2, "both conflicting outbounds must be preserved");
+        assert_eq!(groups[0]["client_group"], "shared-proxy");
+        assert_eq!(
+            groups[0]["client_chains"][0]["address"],
+            "198.51.100.1:1080"
+        );
+        assert_eq!(groups[1]["client_group"], "shared-proxy__node-2");
+        assert_eq!(
+            groups[1]["client_chains"][0]["address"],
+            "198.51.100.2:1080"
+        );
+
+        let servers: Vec<&Value> = written
+            .iter()
+            .filter(|v| v.get("address").is_some())
+            .collect();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["rules"][1]["client_chain"], "shared-proxy");
+        assert_eq!(servers[1]["rules"][1]["client_chain"], "shared-proxy__node-2");
     }
 }

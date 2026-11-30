@@ -288,7 +288,10 @@ pub(crate) fn visit_sources(
         configs,
         &mut |rule| rule.criteria.expression.visit_sources(visitor),
         &mut |_| Ok(()),
-    )
+    )?;
+    rule_visit::visit_dns_routes(configs, &mut |route| {
+        route.expression.visit_sources(visitor)
+    })
 }
 
 pub fn dependencies(configs: &mut [Config]) -> io::Result<Vec<PathBuf>> {

@@ -64,8 +64,49 @@ fn protocol(
     Ok(())
 }
 
+pub(crate) fn visit_dns_routes(
+    configs: &mut [Config],
+    visitor: &mut dyn FnMut(&mut super::DnsRouteConfig) -> io::Result<()>,
+) -> io::Result<()> {
+    for config in configs {
+        match config {
+            Config::GlobalSettings(settings) => {
+                if let Some(dns) = &mut settings.default_dns {
+                    for route in &mut dns.routes {
+                        visitor(route)?;
+                    }
+                }
+            }
+            Config::Server(server) => {
+                if let Some(dns) = &mut server.dns {
+                    for route in &mut dns.routes {
+                        visitor(route)?;
+                    }
+                }
+            }
+            Config::DnsConfigGroup(group) => {
+                for route in &mut group.routes {
+                    visitor(route)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compile(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
-    visit(configs, &mut |rule| rule.compile(compiler), &mut |_| Ok(()))
+    visit(configs, &mut |rule| rule.compile(compiler), &mut |_| Ok(()))?;
+    visit_dns_routes(configs, &mut |route| {
+        if route.compiled.is_none() {
+            let expression = std::mem::replace(
+                &mut route.expression,
+                crate::rules::Expression::Never,
+            );
+            route.compiled = Some(compiler.compile(expression)?);
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn visit(

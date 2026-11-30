@@ -210,6 +210,7 @@ fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
         hosts: Default::default(),
         name: "fake".into(),
         specs: vec![make_spec("system")],
+        routes: Vec::new(),
         fake_ip: enabled.then(FakeIpOptions::default),
         use_default_resolver: false,
     }]
@@ -1357,4 +1358,122 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
         "incompatible specs should fall back to CompositeResolver, got: {}",
         debug
     );
+}
+
+#[tokio::test]
+async fn domain_routed_resolver_routes_and_enforces_skip_fallback() {
+    use hickory_resolver::proto::op::{Message, Query, ResponseCode};
+    use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata::A};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn spawn_dns_server(answer_ip: Option<Ipv4Addr>) -> (SocketAddr, AbortOnDrop) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let handle = AbortOnDrop(tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if let Ok(req) = crate::dns::message::decode(&buf[..n]) {
+                    let mut resp = req.into_response();
+                    resp.metadata.recursion_available = true;
+                    if let (Some(ip), Some(q)) = (answer_ip, resp.queries.first().cloned()) {
+                        resp.metadata.response_code = ResponseCode::NoError;
+                        resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(ip))));
+                    } else {
+                        resp.metadata.response_code = ResponseCode::NXDomain;
+                    }
+                    let bytes = resp.to_vec().unwrap();
+                    let _ = sock.send_to(&bytes, peer).await;
+                }
+            }
+        }));
+        (addr, handle)
+    }
+
+    let (default_addr, _h0) = spawn_dns_server(Some(Ipv4Addr::new(198, 51, 100, 10))).await;
+    let (cn_addr, _h1) = spawn_dns_server(Some(Ipv4Addr::new(203, 0, 113, 20))).await;
+    let (nx_addr, _h2) = spawn_dns_server(None).await;
+
+    let yaml = format!(
+        r#"
+- address: '127.0.0.1:1080'
+  protocol: {{type: socks}}
+  dns:
+    servers:
+      - "udp://{default_addr}"
+    routes:
+      - conditions:
+          domain_suffix: ["cn.example"]
+        servers: ["udp://{cn_addr}"]
+        skip_fallback: true
+      - conditions:
+          domain_suffix: ["strict-nx.example"]
+        servers: ["udp://{nx_addr}"]
+        skip_fallback: true
+      - conditions:
+          domain_suffix: ["soft-nx.example"]
+        servers: ["udp://{nx_addr}"]
+        skip_fallback: false
+"#
+    );
+    let configs: Vec<crate::config::Config> = serde_yaml::from_str(&yaml).unwrap();
+    let validated = crate::config::create_server_configs(configs).unwrap();
+    let mut registry = build_dns_registry(validated.dns_groups).await.unwrap();
+    let crate::config::ResolvedConfig::Server(srv) = &validated.configs[0];
+    let resolver = registry.get_for_server(srv.dns.as_ref());
+
+    // 1. Unmatched domain goes to default_addr (198.51.100.10)
+    let res = resolver
+        .resolve_location(&crate::address::NetLocation::from_str("other.example:443", None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res[0].ip(), std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
+
+    // 2. Matched cn.example goes to cn_addr (203.0.113.20)
+    let res = resolver
+        .resolve_location(&crate::address::NetLocation::from_str("sub.cn.example:443", None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res[0].ip(), std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20)));
+
+    // 3. skip_fallback=true on NXDomain does NOT fall back to default_addr
+    let strict_err = resolver
+        .resolve_location(&crate::address::NetLocation::from_str("strict-nx.example:443", None).unwrap())
+        .await;
+    assert!(strict_err.is_err(), "skip_fallback=true must not fall back");
+
+    // 4. skip_fallback=false on NXDomain DOES fall back to default_addr
+    let soft_res = resolver
+        .resolve_location(&crate::address::NetLocation::from_str("soft-nx.example:443", None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(soft_res[0].ip(), std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
+
+    // 5. exchange() also routes by query name and honors skip_fallback
+    let build_query = |domain: &str| {
+        let mut msg = Message::query();
+        msg.metadata.id = 42;
+        msg.metadata.recursion_desired = true;
+        msg.add_query(Query::query(
+            Name::from_ascii(domain).unwrap(),
+            RecordType::A,
+        ));
+        msg.to_vec().unwrap()
+    };
+    let resp = resolver.exchange(build_query("sub.cn.example.")).await.unwrap();
+    let decoded = crate::dns::message::decode(&resp).unwrap();
+    assert_eq!(
+        crate::dns::message::addresses(&decoded).collect::<Vec<_>>(),
+        vec![std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))]
+    );
+
+    let strict_resp = resolver.exchange(build_query("strict-nx.example.")).await.unwrap();
+    let decoded_strict = crate::dns::message::decode(&strict_resp).unwrap();
+    assert_eq!(decoded_strict.metadata.response_code, ResponseCode::NXDomain);
 }

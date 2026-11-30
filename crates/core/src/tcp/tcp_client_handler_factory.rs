@@ -396,7 +396,8 @@ pub fn create_tcp_client_proxy_selector(
                 })?,
                 criteria.no_resolve,
                 connect_action,
-            ))
+            )
+            .with_overrides_dns_interception(criteria.overrides_dns_interception))
         })
         .collect::<std::io::Result<Vec<_>>>()?;
     ClientProxySelector::new(rules).with_fake_dns_context(resolver.fake_dns_context())

@@ -22,6 +22,7 @@ pub struct RuleCriteria {
     pub description: Option<std::sync::Arc<crate::control::catalog::RuleDescription>>,
     pub expression: Expression,
     pub no_resolve: bool,
+    pub overrides_dns_interception: bool,
     pub compiled: Option<std::sync::Arc<crate::rules::Predicate>>,
 }
 
@@ -31,6 +32,7 @@ impl Default for RuleCriteria {
             description: None,
             expression: Expression::Legacy(OneOrSome::One(NetLocationMask::ANY)),
             no_resolve: false,
+            overrides_dns_interception: false,
             compiled: None,
         }
     }
@@ -268,6 +270,8 @@ impl<'de> Deserialize<'de> for RuleConfig {
             conditions: serde_json::Value,
             #[serde(default)]
             no_resolve: bool,
+            #[serde(default)]
+            overrides_dns_interception: bool,
             // Action fields (from RuleActionConfig)
             #[serde(default)]
             action: Option<String>,
@@ -327,6 +331,7 @@ impl<'de> Deserialize<'de> for RuleConfig {
             description: None,
             expression,
             no_resolve: temp.no_resolve,
+            overrides_dns_interception: temp.overrides_dns_interception,
             compiled: None,
         };
 
@@ -399,7 +404,10 @@ impl<C: Serialize> Serialize for RuleRecord<C> {
         };
 
         let mut map = serializer.serialize_map(Some(
-            action_field_count + 1 + usize::from(self.criteria.no_resolve),
+            action_field_count
+                + 1
+                + usize::from(self.criteria.no_resolve)
+                + usize::from(self.criteria.overrides_dns_interception),
         ))?;
 
         match &self.criteria.expression {
@@ -414,6 +422,9 @@ impl<C: Serialize> Serialize for RuleRecord<C> {
         }
         if self.criteria.no_resolve {
             map.serialize_entry("no_resolve", &true)?;
+        }
+        if self.criteria.overrides_dns_interception {
+            map.serialize_entry("overrides_dns_interception", &true)?;
         }
 
         // Serialize action fields (flattened)

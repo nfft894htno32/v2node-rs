@@ -1298,6 +1298,7 @@ fn test_three_hop_direct_first_then_proxies_allowed() {
 async fn test_dns_system_with_client_chain_rejected() {
     let configs = vec![Config::DnsConfigGroup(DnsConfigGroup {
         hosts: Default::default(),
+        routes: Vec::new(),
         fake_ip: None,
         dns_group: "test-dns".to_string(),
         dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1417,6 +1418,7 @@ async fn test_dns_udp_with_proxy_chain_rejected() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "test-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1460,6 +1462,7 @@ async fn test_dns_udp_with_direct_chain_allowed() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "test-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1505,6 +1508,7 @@ async fn test_dns_h3_with_proxy_chain_rejected() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "test-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1548,6 +1552,7 @@ async fn test_dns_h3_with_direct_chain_allowed() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "test-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1584,6 +1589,7 @@ async fn test_dns_tcp_with_client_chain_allowed() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "test-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1621,6 +1627,7 @@ async fn test_dns_tls_with_client_chain_allowed() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "test-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1658,6 +1665,7 @@ async fn test_dns_https_with_client_chain_allowed() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "test-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::WithOptions {
@@ -1688,6 +1696,7 @@ async fn test_dns_group_composition_basic() {
     let configs = vec![
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "base-dns".to_string(),
             dns_servers: NoneOrSome::Some(vec![
@@ -1697,6 +1706,7 @@ async fn test_dns_group_composition_basic() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "full-dns".to_string(),
             dns_servers: NoneOrSome::Some(vec![
@@ -1720,12 +1730,14 @@ async fn test_dns_group_composition_multi_level() {
     let configs = vec![
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "level-a".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "level-b".to_string(),
             dns_servers: NoneOrSome::Some(vec![
@@ -1735,6 +1747,7 @@ async fn test_dns_group_composition_multi_level() {
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "level-c".to_string(),
             dns_servers: NoneOrSome::Some(vec![
@@ -1758,12 +1771,14 @@ async fn test_dns_group_composition_cycle_detected() {
     let configs = vec![
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "group-a".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("group-b".to_string())),
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "group-b".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("group-a".to_string())),
@@ -1784,6 +1799,7 @@ async fn test_dns_group_composition_unknown_ref() {
     // Reference to non-existent group
     let configs = vec![Config::DnsConfigGroup(DnsConfigGroup {
         hosts: Default::default(),
+        routes: Vec::new(),
         fake_ip: None,
         dns_group: "my-dns".to_string(),
         dns_servers: NoneOrSome::One(DnsServerSpec::Simple("nonexistent".to_string())),
@@ -1805,18 +1821,21 @@ async fn test_dns_group_composition_with_bootstrap() {
     let configs = vec![
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "bootstrap-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "base-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("tls://1.1.1.1".to_string())),
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "full-dns".to_string(),
             dns_servers: NoneOrSome::Some(vec![
@@ -1872,6 +1891,7 @@ async fn test_server_dns_with_group_ref() {
     let configs = vec![
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "my-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
@@ -1879,6 +1899,7 @@ async fn test_server_dns_with_group_ref() {
         Config::Server(ServerConfig {
             name: None,
             sniff: false,
+        route_only: false,
             bind_location: BindLocation::Address(OneOrSome::One(
                 NetLocationPortRange::new(
                     crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -1896,6 +1917,7 @@ async fn test_server_dns_with_group_ref() {
             rules: direct_allow_rule(),
             dns: Some(DnsConfig {
                 hosts: Default::default(),
+        routes: Vec::new(),
                 fake_ip: None,
                 servers: NoneOrSome::One(DnsServerSpec::Simple("my-dns".to_string())),
             }),
@@ -1926,6 +1948,7 @@ async fn test_server_dns_with_mixed_group_and_url() {
     let configs = vec![
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "base-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
@@ -1933,6 +1956,7 @@ async fn test_server_dns_with_mixed_group_and_url() {
         Config::Server(ServerConfig {
             name: None,
             sniff: false,
+        route_only: false,
             bind_location: BindLocation::Address(OneOrSome::One(
                 NetLocationPortRange::new(
                     crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -1950,6 +1974,7 @@ async fn test_server_dns_with_mixed_group_and_url() {
             rules: direct_allow_rule(),
             dns: Some(DnsConfig {
                 hosts: Default::default(),
+        routes: Vec::new(),
                 fake_ip: None,
                 servers: NoneOrSome::Some(vec![
                     DnsServerSpec::Simple("base-dns".to_string()), // group ref
@@ -1988,12 +2013,14 @@ async fn test_server_dns_with_multiple_group_refs() {
     let configs = vec![
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "fast-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
         }),
         Config::DnsConfigGroup(DnsConfigGroup {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             dns_group: "secure-dns".to_string(),
             dns_servers: NoneOrSome::One(DnsServerSpec::Simple("tcp://1.1.1.1".to_string())),
@@ -2001,6 +2028,7 @@ async fn test_server_dns_with_multiple_group_refs() {
         Config::Server(ServerConfig {
             name: None,
             sniff: false,
+        route_only: false,
             bind_location: BindLocation::Address(OneOrSome::One(
                 NetLocationPortRange::new(
                     crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -2018,6 +2046,7 @@ async fn test_server_dns_with_multiple_group_refs() {
             rules: direct_allow_rule(),
             dns: Some(DnsConfig {
                 hosts: Default::default(),
+        routes: Vec::new(),
                 fake_ip: None,
                 servers: NoneOrSome::Some(vec![
                     DnsServerSpec::Simple("fast-dns".to_string()),
@@ -2056,6 +2085,7 @@ async fn test_server_dns_unknown_group_ref() {
     let configs = vec![Config::Server(ServerConfig {
         name: None,
         sniff: false,
+        route_only: false,
         bind_location: BindLocation::Address(OneOrSome::One(
             NetLocationPortRange::new(
                 crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -2073,6 +2103,7 @@ async fn test_server_dns_unknown_group_ref() {
         rules: direct_allow_rule(),
         dns: Some(DnsConfig {
             hosts: Default::default(),
+        routes: Vec::new(),
             fake_ip: None,
             servers: NoneOrSome::One(DnsServerSpec::Simple("nonexistent-dns".to_string())),
         }),

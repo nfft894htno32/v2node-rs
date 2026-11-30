@@ -185,6 +185,84 @@ impl DnsServerSpec {
     }
 }
 
+/// Default value for `skip_fallback` on DNS routes.
+fn default_true() -> bool {
+    true
+}
+
+/// Domain-scoped DNS route configuration.
+#[derive(Debug, Clone)]
+pub struct DnsRouteConfig {
+    pub expression: crate::rules::Expression,
+    pub compiled: Option<std::sync::Arc<crate::rules::Predicate>>,
+    pub servers: NoneOrSome<DnsServerSpec>,
+    pub skip_fallback: bool,
+}
+
+impl<'de> Deserialize<'de> for DnsRouteConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DnsRouteTemp {
+            #[serde(alias = "masks", alias = "mask")]
+            conditions: serde_json::Value,
+            #[serde(alias = "server")]
+            servers: NoneOrSome<DnsServerSpec>,
+            #[serde(default = "default_true")]
+            skip_fallback: bool,
+        }
+
+        let temp = DnsRouteTemp::deserialize(deserializer)?;
+        let expression =
+            crate::rules::Expression::from_config(temp.conditions).map_err(D::Error::custom)?;
+        if temp.servers.is_empty() {
+            return Err(D::Error::custom(
+                "DNS route requires at least one DNS server",
+            ));
+        }
+        Ok(Self {
+            expression,
+            compiled: None,
+            servers: temp.servers,
+            skip_fallback: temp.skip_fallback,
+        })
+    }
+}
+
+impl Serialize for DnsRouteConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        if self.compiled.is_some() {
+            return Err(serde::ser::Error::custom(
+                "compiled runtime DNS routes cannot be serialized",
+            ));
+        }
+
+        let mut map = serializer.serialize_map(Some(3))?;
+        match &self.expression {
+            crate::rules::Expression::Legacy(masks) => map.serialize_entry("masks", masks)?,
+            expression => {
+                map.serialize_entry(
+                    "conditions",
+                    &serde_json::to_value(expression).map_err(serde::ser::Error::custom)?,
+                )?;
+            }
+        }
+        map.serialize_entry("servers", &self.servers)?;
+        map.serialize_entry("skip_fallback", &self.skip_fallback)?;
+        map.end()
+    }
+}
+
 /// DNS group configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +274,8 @@ pub struct DnsConfigGroup {
     pub fake_ip: Option<crate::dns::fake_ip::FakeIpConfig>,
     #[serde(alias = "dns_server")]
     pub dns_servers: NoneOrSome<DnsServerSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<DnsRouteConfig>,
 }
 
 /// DNS configuration for servers.
@@ -210,6 +290,8 @@ pub struct DnsConfig {
     pub fake_ip: Option<crate::dns::fake_ip::FakeIpConfig>,
     #[serde(default, alias = "server")]
     pub servers: NoneOrSome<DnsServerSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<DnsRouteConfig>,
 }
 
 impl DnsConfig {
@@ -251,12 +333,21 @@ pub struct ExpandedDnsSpec {
     pub native_cache_secs: u32,
 }
 
+/// An expanded domain-routed DNS entry.
+#[derive(Debug, Clone)]
+pub struct ExpandedDnsRoute {
+    pub predicate: std::sync::Arc<crate::rules::Predicate>,
+    pub specs: Vec<ExpandedDnsSpec>,
+    pub skip_fallback: bool,
+}
+
 /// A DNS group with all specs expanded.
 #[derive(Debug, Clone)]
 pub struct ExpandedDnsGroup {
     pub name: String,
     pub hosts: crate::dns::StaticHosts,
     pub specs: Vec<ExpandedDnsSpec>,
+    pub routes: Vec<ExpandedDnsRoute>,
     pub fake_ip: Option<crate::dns::fake_ip::FakeIpOptions>,
     pub use_default_resolver: bool,
 }
@@ -438,6 +529,7 @@ servers: my-dns-group
             hosts: Default::default(),
             fake_ip: None,
             servers: NoneOrSome::One(DnsServerSpec::Simple("my-resolved-group".to_string())),
+            routes: Vec::new(),
         };
         assert_eq!(config.resolved_group(), Some("my-resolved-group"));
     }
