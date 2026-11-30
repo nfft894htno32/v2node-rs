@@ -1,0 +1,16 @@
+# Builds v2node-rs from source.
+#   docker build -f docker/Dockerfile.source -t v2node-rs .
+FROM rust:1-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake clang musl-tools && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN case "$(uname -m)" in x86_64) T=x86_64-unknown-linux-musl ;; aarch64) T=aarch64-unknown-linux-musl ;; esac \
+ && rustup target add $T \
+ && cargo build --release --locked -p tunnix-node --target $T \
+ && cp target/$T/release/tunnix-node /v2node-rs
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /v2node-rs /usr/local/bin/v2node-rs
+VOLUME ["/etc/v2node-rs", "/var/lib/v2node-rs"]
+ENTRYPOINT ["/usr/local/bin/v2node-rs"]
+CMD ["server", "-c", "/etc/v2node-rs/config.json"]
