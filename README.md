@@ -16,12 +16,32 @@ v2node-rs is a lightweight, high-compatibility proxy node backend written in Rus
 - **Transports**: TCP/RAW, WebSocket, gRPC, HTTPUpgrade, HTTP/2, XHTTP (SplitHTTP).
 - **Outbounds**: Direct, Block, SOCKS5, HTTP, Shadowsocks, VLESS.
 
+## Quick start
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nfft894htno32/v2node-rs/main/scripts/install.sh) \
+    --panel xiaoboard \
+    --api-host 'https://panel.example.com' \
+    --node-id 1 \
+    --api-key 'YOUR_TOKEN'
+```
+
+Existing `v2node` configuration files can be validated directly before cutover:
+
+```bash
+tunnix-node check -c /etc/v2node/config.json
+```
+
 ## Building from source
 
 Requires Rust 1.99.1 or newer:
 
 ```bash
-cargo build --release -p tunnix-node
+# Native release build
+cargo build --release --locked -p tunnix-node
+
+# Static Linux musl build via Docker
+docker build -f docker/Dockerfile.source -t v2node-rs .
 ```
 
 ## License

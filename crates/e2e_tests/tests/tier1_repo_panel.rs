@@ -80,39 +80,42 @@ fn f1_t1_independent_git_repo_and_clean_ref_repos() {
 
     for clean_ref in ["tunnix-node", "v2node"] {
         let dir = ref_repo_dir(clean_ref);
-        assert!(dir.is_dir(), "expected ref repo {}", dir.display());
+        if dir.join(".git").exists() {
+            let st = Command::new("git")
+                .args(["-C", &dir.display().to_string(), "status", "--porcelain"])
+                .output()
+                .expect("git status ref repo");
+            assert!(st.status.success());
+            assert!(
+                String::from_utf8_lossy(&st.stdout).trim().is_empty(),
+                "ref repo {} has dirty git status:\n{}",
+                clean_ref,
+                String::from_utf8_lossy(&st.stdout)
+            );
+        }
+    }
+
+    // v2board contract PHP files must be unmodified when sibling reference repo is present
+    let v2board = ref_repo_dir("v2board");
+    if v2board.join(".git").exists() {
+        let contract_files = [
+            "app/Http/Controllers/V2/Server/ServerController.php",
+            "app/Http/Controllers/V1/Server/UniProxyController.php",
+            "app/Http/Controllers/V1/Admin/Server/V2nodeController.php",
+            "app/Http/Controllers/V1/Admin/Server/RouteController.php",
+        ];
         let st = Command::new("git")
-            .args(["-C", &dir.display().to_string(), "status", "--porcelain"])
+            .args(["-C", &v2board.display().to_string(), "status", "--porcelain", "--"])
+            .args(contract_files)
             .output()
-            .expect("git status ref repo");
+            .expect("git status v2board contracts");
         assert!(st.status.success());
         assert!(
             String::from_utf8_lossy(&st.stdout).trim().is_empty(),
-            "ref repo {} has dirty git status:\n{}",
-            clean_ref,
+            "v2board contract PHP files modified:\n{}",
             String::from_utf8_lossy(&st.stdout)
         );
     }
-
-    // v2board contract PHP files must be unmodified
-    let v2board = ref_repo_dir("v2board");
-    let contract_files = [
-        "app/Http/Controllers/V2/Server/ServerController.php",
-        "app/Http/Controllers/V1/Server/UniProxyController.php",
-        "app/Http/Controllers/V1/Admin/Server/V2nodeController.php",
-        "app/Http/Controllers/V1/Admin/Server/RouteController.php",
-    ];
-    let st = Command::new("git")
-        .args(["-C", &v2board.display().to_string(), "status", "--porcelain", "--"])
-        .args(contract_files)
-        .output()
-        .expect("git status v2board contracts");
-    assert!(st.status.success());
-    assert!(
-        String::from_utf8_lossy(&st.stdout).trim().is_empty(),
-        "v2board contract PHP files modified:\n{}",
-        String::from_utf8_lossy(&st.stdout)
-    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # v2node-rs installer for XiaoBoard, Xboard and V2Board nodes.
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/huzgnm/tunnix-node/main/scripts/install.sh) \
+#   bash <(curl -fsSL https://raw.githubusercontent.com/nfft894htno32/v2node-rs/main/scripts/install.sh) \
 #       --panel xiaoboard --api-host 'https://panel.example.com' --node-id 1 --api-key 'TOKEN'
 #
 # Options:
@@ -19,7 +19,7 @@
 # The --api-host / --node-id / --api-key flags match the v2node installer.
 set -euo pipefail
 
-REPO="${TUNNIX_REPO:-huzgnm/tunnix-node}"
+REPO="${TUNNIX_REPO:-nfft894htno32/v2node-rs}"
 IMAGE="${TUNNIX_IMAGE:-ghcr.io/${REPO,,}}"
 NAME="tunnix-node"
 CONF_DIR="/etc/tunnix-node"
