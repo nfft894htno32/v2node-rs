@@ -9,7 +9,6 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
-use super::tcp_server_handler_factory::create_tcp_server_handler;
 
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
 use crate::client_proxy_selector::ResolverSource;
@@ -46,6 +45,7 @@ pub(crate) struct TcpListenerLive {
 }
 
 pub(crate) struct PersistentTcpHandle {
+    #[allow(dead_code)]
     listener: Arc<tokio::net::TcpListener>,
     live: Arc<arc_swap::ArcSwap<TcpListenerLive>>,
     services: super::tcp_server_handler_factory::HandlerServices,
@@ -55,6 +55,7 @@ pub(crate) struct PersistentTcpHandle {
 pub(crate) struct StagedTcpUpdate {
     staged: super::tcp_server_handler_factory::StagedHandlerBuild,
     tcp_config: TcpConfig,
+    #[allow(dead_code)]
     resolver: Arc<dyn Resolver>,
 }
 
@@ -146,6 +147,7 @@ impl PersistentTcpHandle {
         }));
     }
 
+    #[allow(dead_code)]
     pub(crate) fn listener(&self) -> &Arc<tokio::net::TcpListener> {
         &self.listener
     }
@@ -749,6 +751,7 @@ pub(crate) struct TcpListeners {
 }
 
 impl TcpListeners {
+    #[allow(dead_code)]
     pub(crate) fn prepare(
         configs: &[ResolvedConfig],
         previous: &Self,
@@ -758,9 +761,7 @@ impl TcpListeners {
         next.defer_admission();
         let mut seen = std::collections::HashSet::new();
         for config in configs {
-            let ResolvedConfig::Server(server) = config else {
-                continue;
-            };
+            let ResolvedConfig::Server(server) = config;
             if server.transport != Transport::Tcp {
                 continue;
             }
@@ -812,6 +813,7 @@ impl TcpListeners {
         Ok(next)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn retain_shared(&mut self, next: &Self) {
         self.sockets.retain(|address, listener| {
             next.sockets
@@ -968,9 +970,10 @@ async fn start_tcp_servers(
                 }));
             }
         }
-        BindLocation::Path(path_buf) => {
+        BindLocation::Path(_path_buf) => {
             #[cfg(target_family = "unix")]
             {
+                let path_buf = _path_buf;
                 if tokio::fs::symlink_metadata(&path_buf).await.is_ok() {
                     println!(
                         "WARNING: replacing file at socket path {}",

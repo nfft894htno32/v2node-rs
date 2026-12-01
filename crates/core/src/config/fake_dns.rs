@@ -358,12 +358,8 @@ mod tests {
     fn group_reference_shares_but_override_derives() {
         let configs = validate_yaml("- dns_group: shared\n  dns_servers: system\n  fake_ip: true\n- address: 127.0.0.1:1080\n  protocol: {type: socks}\n  dns: {servers: shared}\n- address: 127.0.0.1:1081\n  protocol: {type: socks}\n  dns: {servers: shared, fake_ip: false}\n").unwrap();
         assert_eq!(configs.dns_groups.len(), 2);
-        let ResolvedConfig::Server(first) = &configs.configs[0] else {
-            panic!()
-        };
-        let ResolvedConfig::Server(second) = &configs.configs[1] else {
-            panic!()
-        };
+        let ResolvedConfig::Server(first) = &configs.configs[0];
+        let ResolvedConfig::Server(second) = &configs.configs[1];
         assert_eq!(first.dns.as_ref().unwrap().resolved_group(), Some("shared"));
         assert_ne!(
             second.dns.as_ref().unwrap().resolved_group(),

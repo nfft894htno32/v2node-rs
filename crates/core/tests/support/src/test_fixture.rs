@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::process::spawn_privileged_process;
 pub use crate::process::{
     ProcessGuard, SingBoxCapability, find_singbox_binary, find_singbox_naive_binary,
     start_singbox_server, start_singbox_server_with, start_singbox_server_with_binary,
@@ -17,97 +16,17 @@ pub use crate::process::{
 pub fn start_shoes_server(
     config: &str,
 ) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
-    start_shoes_server_internal(config, false)
-}
-
-/// Helper to start a shoes proxy server with sudo (for TUN tests)
-///
-/// This allows running `cargo test` directly without needing to run the
-/// entire test binary with sudo. Only the shoes process runs as root.
-pub fn start_shoes_server_with_sudo(
-    config: &str,
-) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
-    start_shoes_server_internal(config, true)
-}
-
-#[must_use = "the route is removed when its guard is dropped"]
-pub struct RouteGuard {
-    destination: String,
-    device: String,
-    family: &'static str,
-}
-
-pub fn add_route_via_device(destination: &str, device: &str) -> std::io::Result<RouteGuard> {
-    let address = destination.split('/').next().unwrap_or(destination);
-    let address: std::net::IpAddr = address
-        .parse()
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    let family = if address.is_ipv6() { "-6" } else { "-4" };
-    let output = Command::new("sudo")
-        .args([
-            "-n",
-            "ip",
-            family,
-            "route",
-            "add",
-            destination,
-            "dev",
-            device,
-        ])
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "failed to add route {destination} via {device}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    Ok(RouteGuard {
-        destination: destination.to_string(),
-        device: device.to_string(),
-        family,
-    })
-}
-
-impl Drop for RouteGuard {
-    fn drop(&mut self) {
-        match Command::new("sudo")
-            .args([
-                "-n",
-                "ip",
-                self.family,
-                "route",
-                "del",
-                &self.destination,
-                "dev",
-                &self.device,
-            ])
-            .output()
-        {
-            Ok(output) if !output.status.success() => eprintln!(
-                "[TUN] Failed to remove route {} via {}: {}",
-                self.destination,
-                self.device,
-                String::from_utf8_lossy(&output.stderr)
-            ),
-            Err(error) => eprintln!(
-                "[TUN] Failed to invoke route cleanup for {} via {}: {}",
-                self.destination, self.device, error
-            ),
-            _ => {}
-        }
-    }
+    start_shoes_server_internal(config)
 }
 
 fn start_shoes_server_internal(
     config: &str,
-    use_sudo: bool,
 ) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
     use std::io::Write;
 
     let mut config_file = tempfile::NamedTempFile::new()?;
 
-    // Debug: Print config if it contains TUN or other notable keywords
-    if config.contains("device_name") || config.contains("reality") || config.contains("vless") {
+    if config.contains("reality") || config.contains("vless") {
         eprintln!("========== SHOES CONFIG ==========");
         eprintln!("{}", config);
         eprintln!("========== END CONFIG ==========");
@@ -120,29 +39,16 @@ fn start_shoes_server_internal(
     let shoes_bin = find_shoes_binary()?;
 
     let rust_log = std::env::var("RUST_LOG").unwrap_or_else(|_| "debug".to_string());
-    let guard = if use_sudo {
-        spawn_privileged_process(&shoes_bin, "sudo-shoes", |command| {
-            command
-                .arg("-t")
-                .arg("2")
-                .arg("--no-reload")
-                .arg(&config_path)
-                .env("RUST_LOG", &rust_log)
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-        })?
-    } else {
-        let child = Command::new(&shoes_bin)
-            .arg("-t")
-            .arg("2")
-            .arg("--no-reload")
-            .arg(&config_path)
-            .env("RUST_LOG", rust_log)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        ProcessGuard::new(child, "shoes")
-    };
+    let child = Command::new(&shoes_bin)
+        .arg("-t")
+        .arg("2")
+        .arg("--no-reload")
+        .arg(&config_path)
+        .env("RUST_LOG", rust_log)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let guard = ProcessGuard::new(child, "shoes");
 
     Ok((guard, config_file))
 }
@@ -697,17 +603,6 @@ pub enum ProxyType {
         password: String,
     },
 
-    // TUN entry (uses TUN device + netstack-smoltcp as entry point)
-    // Traffic flows: curl --interface tun0 -> TUN device -> netstack -> destination (or proxy chain)
-    TunEntry {
-        /// TUN device name
-        tun_name: String,
-        /// TUN device IP address (e.g., "10.200.100.1")
-        tun_ip: String,
-        /// Virtual server IP within TUN subnet (e.g., "10.200.100.2")
-        virtual_server_ip: String,
-    },
-
     // H2MUX (HTTP/2 multiplexing over VLESS+TLS)
     // Server side uses ShoesVlessTlsServer - h2mux is auto-detected
     SingboxH2muxVlessClient {
@@ -781,22 +676,15 @@ pub enum LocalServerProtocol {
 
 /// Built test fixture ready for testing
 pub struct BuiltFixture {
-    _tun_route: Option<RouteGuard>,
     _guards: Vec<ProcessGuard>,
     _local_servers: Vec<test_servers::TestServer>,
     _config_files: Vec<tempfile::NamedTempFile>,
     _certs: Vec<(tempfile::TempPath, tempfile::TempPath)>,
-    /// Handles for TUN background tasks (keep alive for duration of test)
-    _tun_handles: Vec<tokio::task::JoinHandle<()>>,
     entry_ip: String,
     entry_port: u16,
     local_server_ip: Option<String>,
     local_server_port: Option<u16>,
     local_server_protocol: Option<LocalServerProtocol>,
-    /// TUN interface name (if TUN entry is used)
-    tun_interface: Option<String>,
-    /// Virtual server IP within TUN subnet (if TUN entry is used)
-    tun_virtual_server_ip: Option<String>,
 }
 
 impl ProxyTestFixture {
@@ -1145,51 +1033,6 @@ impl ProxyTestFixture {
             port,
             role,
         });
-        self
-    }
-
-    /// Add a TUN entry point (uses TUN device + netstack-smoltcp).
-    ///
-    /// This creates a TUN network interface that captures all IP traffic.
-    /// Traffic is processed by netstack-smoltcp and either forwarded directly
-    /// to the destination or through subsequent proxies in the chain.
-    ///
-    /// **Requires root privileges** on Linux to create TUN devices.
-    ///
-    /// The TUN entry uses a unique subnet (10.200.X.0/24) where X is based on
-    /// a counter to avoid conflicts with concurrent tests.
-    pub fn with_tun_entry(mut self) -> Self {
-        // Generate a unique subnet for this TUN device
-        static TUN_COUNTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-        let subnet_id = TUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        let tun_name = format!("shoes_tun{}", subnet_id);
-        let tun_ip = format!("10.200.{}.1", subnet_id);
-        let virtual_server_ip = format!("10.200.{}.2", subnet_id);
-
-        // TUN entry is always the first entry point
-        assert!(
-            self.proxies.is_empty()
-                || !matches!(self.proxies[0].proxy_type, ProxyType::TunEntry { .. }),
-            "Only one TUN entry is allowed per fixture"
-        );
-
-        // Port is not used for TUN (it's a network interface, not a TCP listener)
-        // but we still track it for consistency with the proxy chain
-        self.proxies.insert(
-            0,
-            ProxyConfig {
-                ip: tun_ip.clone(),
-                proxy_type: ProxyType::TunEntry {
-                    tun_name,
-                    tun_ip,
-                    virtual_server_ip,
-                },
-                port: 0, // Not applicable for TUN
-                role: ProxyRole::Entry,
-            },
-        );
-
         self
     }
 
@@ -3050,10 +2893,6 @@ impl ProxyTestFixture {
         let mut guards = Vec::new();
         let mut local_servers = Vec::new();
         let mut config_files = Vec::new();
-        let tun_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-        let mut tun_route = None;
-        let mut tun_interface: Option<String> = None;
-        let mut tun_virtual_server_ip: Option<String> = None;
 
         // Start local server if configured
         if let Some(ref local_config) = self.local_server {
@@ -3093,73 +2932,6 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                 }
             }
-        }
-
-        // Set up TUN entry if configured (must be done before starting proxies)
-        // We start shoes with a TUN server config that handles the TUN device
-        if let Some(tun_proxy) = self.proxies.first()
-            && let ProxyType::TunEntry {
-                tun_name,
-                tun_ip,
-                virtual_server_ip: vip,
-            } = &tun_proxy.proxy_type
-        {
-            eprintln!(
-                "[TUN] Setting up TUN via shoes: device={} ip={} vip={}",
-                tun_name, tun_ip, vip
-            );
-
-            // Get local server info for forwarding
-            let local_server_ip = self
-                .local_server
-                .as_ref()
-                .map(|s| s.ip.clone())
-                .unwrap_or_else(|| "127.0.0.1".to_string());
-            let local_server_port = self.local_server.as_ref().map(|s| s.port).unwrap_or(80);
-
-            // Generate TUN server config for shoes
-            // The TUN server will forward all traffic to the local HTTP server
-            let tun_config = format!(
-                r#"
-# TUN server that forwards to local HTTP server
-- device_name: "{}"
-  address: "{}"
-  netmask: 255.255.255.0
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  icmp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
-                tun_name, tun_ip, local_server_ip, local_server_port,
-            );
-
-            eprintln!("[TUN] Starting shoes with TUN config:\n{}", tun_config);
-
-            // Start shoes with sudo for TUN device creation
-            let (tun_guard, tun_config_file) = start_shoes_server_with_sudo(&tun_config)?;
-            guards.push(tun_guard);
-            config_files.push(tun_config_file);
-
-            // Wait for TUN device to be created
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-            // Add route for the virtual server IP through the TUN device
-            let destination = format!("{vip}/32");
-            tun_route = Some(add_route_via_device(&destination, tun_name)?);
-            eprintln!("[TUN] Added route for {} via {}", vip, tun_name);
-
-            tun_interface = Some(tun_name.clone());
-            tun_virtual_server_ip = Some(vip.clone());
-
-            // Give shoes TUN server time to fully initialize
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
 
         // Generate shoes configs - each shoes proxy gets its own process
@@ -3234,19 +3006,15 @@ impl ProxyTestFixture {
         let local_server_protocol = self.local_server.as_ref().map(|s| s.protocol);
 
         Ok(BuiltFixture {
-            _tun_route: tun_route,
             _guards: guards,
             _local_servers: local_servers,
             _config_files: config_files,
             _certs: self.certs,
-            _tun_handles: tun_handles,
             entry_ip,
             entry_port,
             local_server_ip,
             local_server_port,
             local_server_protocol,
-            tun_interface,
-            tun_virtual_server_ip,
         })
     }
 
@@ -5612,204 +5380,6 @@ impl BuiltFixture {
     /// Get the local server IP if configured
     pub fn local_server_ip(&self) -> Option<&str> {
         self.local_server_ip.as_deref()
-    }
-
-    /// Get the TUN interface name if configured
-    pub fn tun_interface(&self) -> Option<&str> {
-        self.tun_interface.as_deref()
-    }
-
-    /// Get the TUN virtual server IP if configured
-    pub fn tun_virtual_server_ip(&self) -> Option<&str> {
-        self.tun_virtual_server_ip.as_deref()
-    }
-
-    /// Check if this fixture uses TUN as entry point
-    pub fn is_tun_entry(&self) -> bool {
-        self.tun_interface.is_some()
-    }
-
-    /// Test a request to the local HTTP server via TUN interface.
-    ///
-    /// This routes traffic through the TUN device instead of using an HTTP proxy.
-    /// Requires TUN entry to be configured.
-    pub async fn test_local_server_via_tun(
-        &self,
-        path: &str,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let _tun_iface = self
-            .tun_interface
-            .as_ref()
-            .ok_or("TUN entry not configured")?;
-        let virtual_ip = self
-            .tun_virtual_server_ip
-            .as_ref()
-            .ok_or("TUN virtual server IP not configured")?;
-        let port = self.local_server_port.ok_or("No local server configured")?;
-
-        // Traffic to virtual_ip goes through TUN, then netstack forwards to local server
-        let url = format!("http://{}:{}{}", virtual_ip, port, path);
-
-        let options = super::curl::CurlOptions::new().timeout(30);
-
-        let output = super::curl::run_curl(&url, options).await?;
-
-        assert!(
-            output.status.success(),
-            "curl via TUN failed with exit code: {:?}\nstderr: {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        Ok(output.stdout)
-    }
-
-    /// Test a streaming request to the local HTTP server via TUN (discards output).
-    /// Returns the elapsed time.
-    pub async fn test_local_server_streaming_via_tun(
-        &self,
-        path: &str,
-        timeout_secs: u32,
-    ) -> Result<std::time::Duration, Box<dyn std::error::Error>> {
-        let tun_iface = self
-            .tun_interface
-            .as_ref()
-            .ok_or("TUN entry not configured")?;
-        let virtual_ip = self
-            .tun_virtual_server_ip
-            .as_ref()
-            .ok_or("TUN virtual server IP not configured")?;
-        let port = self.local_server_port.ok_or("No local server configured")?;
-
-        let url = format!("http://{}:{}{}", virtual_ip, port, path);
-
-        let options = super::curl::CurlOptions::new()
-            .timeout(timeout_secs)
-            .discard_output(true)
-            .interface(tun_iface);
-
-        let start = std::time::Instant::now();
-        let output = super::curl::run_curl(&url, options).await?;
-        let elapsed = start.elapsed();
-
-        assert!(
-            output.status.success(),
-            "curl via TUN failed with exit code: {:?}\nstderr: {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        Ok(elapsed)
-    }
-
-    /// Test a verified streaming request to the local HTTP server via TUN.
-    ///
-    /// Uses /bytes_verified/N endpoint which returns N bytes of data followed by
-    /// 32-byte SHA256 digest. Verifies data integrity.
-    pub async fn test_local_server_streaming_verified_via_tun(
-        &self,
-        data_size: u64,
-        timeout_secs: u64,
-    ) -> Result<std::time::Duration, Box<dyn std::error::Error>> {
-        use aws_lc_rs::digest::{Context, SHA256};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpStream;
-        use tokio::time::timeout;
-
-        let _tun_iface = self
-            .tun_interface
-            .as_ref()
-            .ok_or("TUN entry not configured")?;
-        let virtual_ip = self
-            .tun_virtual_server_ip
-            .as_ref()
-            .ok_or("TUN virtual server IP not configured")?;
-        let port = self.local_server_port.ok_or("No local server configured")?;
-
-        let start = std::time::Instant::now();
-
-        // Connect directly to the virtual IP (goes through TUN -> netstack -> local server)
-        let addr = format!("{}:{}", virtual_ip, port);
-        let mut stream = timeout(
-            std::time::Duration::from_secs(10),
-            TcpStream::connect(&addr),
-        )
-        .await??;
-
-        // Send HTTP request
-        let request = format!(
-            "GET /bytes_verified/{} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-            data_size, virtual_ip, port
-        );
-        stream.write_all(request.as_bytes()).await?;
-
-        // Read headers
-        let mut header_buf = Vec::with_capacity(1024);
-        loop {
-            let mut byte = [0u8; 1];
-            timeout(
-                std::time::Duration::from_secs(timeout_secs),
-                stream.read_exact(&mut byte),
-            )
-            .await??;
-            header_buf.push(byte[0]);
-            if header_buf.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-
-        // Parse Content-Length
-        let header_str = String::from_utf8_lossy(&header_buf);
-        let content_length: u64 = header_str
-            .lines()
-            .find(|l| l.to_lowercase().starts_with("content-length:"))
-            .and_then(|l| l.split(':').nth(1))
-            .and_then(|v| v.trim().parse().ok())
-            .ok_or("Missing Content-Length header")?;
-
-        let expected_total = data_size + 32; // data + SHA256 digest
-        if content_length != expected_total {
-            return Err(format!(
-                "Unexpected Content-Length: {} (expected {})",
-                content_length, expected_total
-            )
-            .into());
-        }
-
-        // Stream body and compute digest
-        let mut hasher = Context::new(&SHA256);
-        let mut data_remaining = data_size;
-        let mut buf = [0u8; 65536];
-
-        while data_remaining > 0 {
-            let to_read = std::cmp::min(data_remaining as usize, buf.len());
-            let n = timeout(
-                std::time::Duration::from_secs(timeout_secs),
-                stream.read(&mut buf[..to_read]),
-            )
-            .await??;
-            if n == 0 {
-                return Err("Unexpected EOF while reading data".into());
-            }
-            hasher.update(&buf[..n]);
-            data_remaining -= n as u64;
-        }
-
-        // Read server's digest
-        let mut server_digest = [0u8; 32];
-        timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            stream.read_exact(&mut server_digest),
-        )
-        .await??;
-
-        // Verify
-        let computed = hasher.finish();
-        if computed.as_ref() != server_digest {
-            return Err("Digest mismatch! Data corruption detected".into());
-        }
-
-        Ok(start.elapsed())
     }
 
     /// Test a streaming request to the local HTTP/HTTPS server (discards output to /dev/null)

@@ -59,6 +59,7 @@ pub struct DnsRegistry {
 }
 
 impl DnsRegistry {
+    #[allow(dead_code)]
     pub(crate) fn retire_network(&mut self) {
         self.groups = Default::default();
         self.system_groups = Default::default();
@@ -98,6 +99,7 @@ impl DnsRegistry {
         })
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn rule_bootstrap(&self, url: &str) -> std::io::Result<Arc<dyn Resolver>> {
         if let Some(resolver) = self.get_by_name(url) {
             if self.system_groups.get(url) == Some(&true) {

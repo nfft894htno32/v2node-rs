@@ -143,9 +143,7 @@ mod tests {
             ))
             .unwrap();
             let validated = crate::config::create_server_configs(configs).unwrap();
-            let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
-                panic!("expected server")
-            };
+            let crate::config::ResolvedConfig::Server(server) = &validated.configs[0];
             let rule = server.rules.iter().next().unwrap();
             let predicate = rule
                 .criteria
@@ -173,13 +171,10 @@ mod tests {
         let predicates: Vec<_> = validated
             .configs
             .iter()
-            .filter_map(|config| {
-                if let crate::config::ResolvedConfig::Server(server) = config {
-                    let rule = server.rules.iter().next().unwrap();
-                    Some(rule.criteria.compiled.as_ref().unwrap().clone())
-                } else {
-                    None
-                }
+            .map(|config| {
+                let crate::config::ResolvedConfig::Server(server) = config;
+                let rule = server.rules.iter().next().unwrap();
+                rule.criteria.compiled.as_ref().unwrap().clone()
             })
             .collect();
         assert_eq!(predicates.len(), 2);

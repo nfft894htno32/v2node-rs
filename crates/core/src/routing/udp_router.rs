@@ -540,7 +540,7 @@ impl<'a> UdpRouter<'a> {
     }
 
     /// Create a new UDP router that meters only outbound uplink writes.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn with_uplink_meter(
         server: &'a mut ServerStream,
         selector: impl Into<SelectorSource>,
@@ -1795,7 +1795,7 @@ pub async fn run_udp_routing_live_with_uplink_meter(
 }
 
 /// Run per-destination routing with optional uplink-only net payload metering.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub async fn run_udp_routing_with_uplink_meter(
     mut server: ServerStream,
     selector: impl Into<SelectorSource>,

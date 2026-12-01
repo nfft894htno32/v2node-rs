@@ -89,6 +89,7 @@ pub trait AsyncReadTargetedMessage {
     ) -> Poll<std::io::Result<NetLocation>>;
 }
 
+#[allow(dead_code)]
 pub trait AsyncWriteTargetedMessage {
     fn poll_write_targeted_message(
         self: Pin<&mut Self>,
@@ -98,6 +99,7 @@ pub trait AsyncWriteTargetedMessage {
     ) -> Poll<std::io::Result<()>>;
 }
 
+#[allow(dead_code)]
 pub trait AsyncReadSourcedMessage {
     fn poll_read_sourced_message(
         self: Pin<&mut Self>,
@@ -245,6 +247,7 @@ pub trait AsyncTargetedMessageStream:
 
 /// Client stream trait connected directly to targets or to proxy servers, where received messages
 /// come with a source address, and we write where we want messages to be sent.
+#[allow(dead_code)]
 pub trait AsyncSourcedMessageStream:
     AsyncReadSourcedMessage
     + AsyncWriteTargetedMessage

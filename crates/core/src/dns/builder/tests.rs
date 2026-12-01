@@ -234,9 +234,7 @@ async fn native_cache_policy_distinguishes_implicit_and_explicit_system() {
         let configs =
             crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
         let mut registry = build_dns_registry(configs.dns_groups).await.unwrap();
-        let crate::config::ResolvedConfig::Server(server) = &configs.configs[0] else {
-            panic!("expected server")
-        };
+        let crate::config::ResolvedConfig::Server(server) = &configs.configs[0];
         let resolver = registry.get_for_server(server.dns.as_ref());
         let debug = format!("{resolver:?}");
         assert!(debug.contains("SystemResolver"), "{debug}");

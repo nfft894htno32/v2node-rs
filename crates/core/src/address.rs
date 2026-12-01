@@ -369,6 +369,7 @@ impl NetLocationPortRange {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_literal(&self) -> bool {
         match &self.address {
             Address::Ipv4(_) | Address::Ipv6(_) => true,

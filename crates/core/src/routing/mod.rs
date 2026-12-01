@@ -10,6 +10,6 @@ mod udp_router;
 
 pub use udp_router::{
     run_udp_routing, run_udp_routing_live_with_meter, run_udp_routing_live_with_uplink_meter,
-    run_udp_routing_with_meter, run_udp_routing_with_uplink_meter, ServerStream,
+    ServerStream,
 };
 pub(crate) mod ingress;

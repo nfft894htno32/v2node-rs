@@ -579,6 +579,7 @@ impl Catalog {
     }
 }
 
+#[allow(dead_code)]
 pub fn protocol_type(protocol: &ResolvedClientProxyConfig) -> &str {
     match protocol {
         ResolvedClientProxyConfig::Tls(config) => protocol_type(&config.protocol),
@@ -620,9 +621,7 @@ mod tests {
     fn composition_retains_definition_identity_and_every_group_branch() {
         let validated =
             crate::config::create_server_configs(serde_yaml::from_str(CONFIG).unwrap()).unwrap();
-        let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
-            panic!()
-        };
+        let crate::config::ResolvedConfig::Server(server) = &validated.configs[0];
         let rule = server.rules.iter().next().unwrap();
         assert_eq!(
             rule.criteria.description.as_ref().unwrap().proxy,

@@ -663,9 +663,7 @@ async fn preparation_preserves_ipv6_scope_ids_and_port_ranges() {
     let prepared = prepare(&[path.to_str().unwrap().to_owned()], None)
         .await
         .unwrap();
-    let crate::config::ResolvedConfig::Server(server) = &prepared.validated.configs[0] else {
-        panic!()
-    };
+    let crate::config::ResolvedConfig::Server(server) = &prepared.validated.configs[0];
     let BindLocation::Address(addresses) = &server.bind_location else {
         panic!()
     };

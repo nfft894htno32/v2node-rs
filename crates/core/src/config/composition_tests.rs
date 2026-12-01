@@ -1,8 +1,6 @@
 use crate::config::create_server_configs;
 use serde_json::{Value, json};
 
-use crate::config::ResolvedClientConfig as ClientConfig;
-
 fn selector(members: Value) -> Value {
     let members: Vec<_> = members
         .as_array()

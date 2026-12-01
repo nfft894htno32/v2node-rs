@@ -122,6 +122,7 @@ impl AnyTlsSession {
     /// Create a new server session with optional initial data that was buffered during auth.
     ///
     /// If `initial_data` is provided, it will be prepended to the first read in recv_loop.
+    #[allow(dead_code)]
     pub fn new_server_with_initial_data<IO>(
         conn: IO,
         padding: Arc<PaddingFactory>,

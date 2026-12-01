@@ -479,9 +479,7 @@ async fn http_sniff_example_blocks_private_targets_before_host_allows() {
         serde_yaml::from_str(include_str!("../../../examples/http_host_sniffing.yaml")).unwrap(),
     )
     .unwrap();
-    let crate::config::ResolvedConfig::Server(config) = configs.configs.remove(0) else {
-        panic!("expected server config")
-    };
+    let crate::config::ResolvedConfig::Server(config) = configs.configs.remove(0);
     assert!(matches!(
         config.protocol,
         ResolvedServerProxyConfig::Socks {

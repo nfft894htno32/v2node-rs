@@ -690,10 +690,12 @@ fn coerce_xmux(val: &Value) -> Value {
         "hKeepAlivePeriod",
         "h_keep_alive_period",
     ] {
-        if let Some(raw) = out.get(key)
-            && let Some(coerced) = coerce_i64(raw)
-        {
-            out.insert(key.to_string(), coerced);
+        if let Some(raw) = out.get(key) {
+            if let Some(coerced) = coerce_i64(raw) {
+                out.insert(key.to_string(), coerced);
+            } else if raw.is_null() || is_empty_string_value(raw) {
+                out.remove(key);
+            }
         }
     }
     Value::Object(out)
@@ -704,8 +706,12 @@ fn coerce_download_settings(val: &Value) -> Value {
         return val.clone();
     };
     let mut out = obj.clone();
-    if let Some(port) = out.get("port").and_then(coerce_u64) {
-        out.insert("port".to_string(), port);
+    if let Some(raw) = out.get("port") {
+        if let Some(port) = coerce_u64(raw) {
+            out.insert("port".to_string(), port);
+        } else if raw.is_null() || is_empty_string_value(raw) {
+            out.remove("port");
+        }
     }
     Value::Object(out)
 }
@@ -729,10 +735,12 @@ fn coerce_xhttp_limits(val: &Value) -> Value {
         "packet_timeout_secs",
         "response_header_timeout_secs",
     ] {
-        if let Some(raw) = out.get(key)
-            && let Some(coerced) = coerce_u64(raw)
-        {
-            out.insert(key.to_string(), coerced);
+        if let Some(raw) = out.get(key) {
+            if let Some(coerced) = coerce_u64(raw) {
+                out.insert(key.to_string(), coerced);
+            } else if raw.is_null() || is_empty_string_value(raw) {
+                out.remove(key);
+            }
         }
     }
     Value::Object(out)
@@ -744,16 +752,20 @@ fn coerce_xhttp_pool(val: &Value) -> Value {
     };
     let mut out = obj.clone();
     for key in ["max_connections", "max_h1_connections", "idle_timeout_secs"] {
-        if let Some(raw) = out.get(key)
-            && let Some(coerced) = coerce_u64(raw)
-        {
-            out.insert(key.to_string(), coerced);
+        if let Some(raw) = out.get(key) {
+            if let Some(coerced) = coerce_u64(raw) {
+                out.insert(key.to_string(), coerced);
+            } else if raw.is_null() || is_empty_string_value(raw) {
+                out.remove(key);
+            }
         }
     }
-    if let Some(raw) = out.get("h2_receive_admission")
-        && let Some(coerced) = coerce_bool(raw)
-    {
-        out.insert("h2_receive_admission".to_string(), coerced);
+    if let Some(raw) = out.get("h2_receive_admission") {
+        if let Some(coerced) = coerce_bool(raw) {
+            out.insert("h2_receive_admission".to_string(), coerced);
+        } else if raw.is_null() || is_empty_string_value(raw) {
+            out.remove("h2_receive_admission");
+        }
     }
     Value::Object(out)
 }
@@ -839,7 +851,11 @@ fn build_xhttp_config(info: &NodeInfo, inner: Value) -> Result<Value> {
                     }
                 }
                 "sc_max_each_post_bytes" => {
-                    v[dst] = coerce_i64(val).unwrap_or_else(|| val.clone());
+                    if let Some(n) = coerce_i64(val) {
+                        v[dst] = n;
+                    } else if !is_empty_string_value(val) {
+                        v[dst] = val.clone();
+                    }
                 }
                 "x_padding_key" => {
                     let s = val
@@ -863,7 +879,9 @@ fn build_xhttp_config(info: &NodeInfo, inner: Value) -> Result<Value> {
                     v[dst] = coerce_download_settings(val);
                 }
                 _ => {
-                    v[dst] = val.clone();
+                    if !is_empty_string_value(val) {
+                        v[dst] = val.clone();
+                    }
                 }
             }
         }
@@ -895,6 +913,15 @@ fn split_early_data(path: &str) -> (String, Option<usize>) {
     (base.to_string(), ed)
 }
 
+fn is_ipv6_literal(s: &str) -> bool {
+    let addr = match s.split_once('%') {
+        Some((ip, zone)) if !zone.is_empty() => ip,
+        Some(_) => return false,
+        None => s,
+    };
+    addr.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
     let tls = &info.tls;
     let private_key = tls
@@ -910,14 +937,14 @@ fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
         .or(tls.server_names.first().map(String::as_str))
         .context("REALITY node without dest/server_name")?;
     let default_port = tls.dest_port.unwrap_or(443);
-    let dest = if dest_host.parse::<std::net::Ipv6Addr>().is_ok() {
+    let dest = if is_ipv6_literal(dest_host) {
         format!("[{dest_host}]:{default_port}")
     } else if dest_host.starts_with('[') && dest_host.ends_with(']') {
         format!("{dest_host}:{default_port}")
     } else if dest_host
         .strip_prefix('[')
         .and_then(|s| s.rsplit_once("]:"))
-        .is_some_and(|(h, p)| h.parse::<std::net::Ipv6Addr>().is_ok() && p.parse::<u16>().is_ok())
+        .is_some_and(|(h, p)| is_ipv6_literal(h) && p.parse::<u16>().is_ok())
     {
         dest_host.to_string()
     } else if !dest_host.starts_with('[')
@@ -1790,14 +1817,16 @@ fn wrap_detour_stream(
                         && let Some(raw_ver) = val.as_str()
                     {
                         let lower = raw_ver.trim().to_ascii_lowercase();
-                        let norm = match lower.as_str() {
-                            "1" | "1.1" | "http/1.1" | "h1" => "h1",
-                            "2" | "http/2" | "h2" => "h2",
-                            "3" | "http/3" | "h3" => "h3",
-                            "auto" => "auto",
-                            other => other,
-                        };
-                        v[dst] = json!(norm);
+                        if !lower.is_empty() {
+                            let norm = match lower.as_str() {
+                                "1" | "1.1" | "http/1.1" | "h1" => "h1",
+                                "2" | "http/2" | "h2" => "h2",
+                                "3" | "http/3" | "h3" => "h3",
+                                "auto" => "auto",
+                                other => other,
+                            };
+                            v[dst] = json!(norm);
+                        }
                     } else if dst == "no_grpc_header" {
                         if let Some(b) = coerce_bool(val) {
                             v[dst] = b;
@@ -1811,12 +1840,16 @@ fn wrap_detour_stream(
                             v[dst] = val.clone();
                         }
                     } else if dst == "sc_max_each_post_bytes" {
-                        v[dst] = coerce_i64(val).unwrap_or_else(|| val.clone());
+                        if let Some(n) = coerce_i64(val) {
+                            v[dst] = n;
+                        } else if !is_empty_string_value(val) {
+                            v[dst] = val.clone();
+                        }
                     } else if dst == "limits" {
                         v[dst] = coerce_xhttp_limits(val);
                     } else if dst == "pool" {
                         v[dst] = coerce_xhttp_pool(val);
-                    } else {
+                    } else if !is_empty_string_value(val) {
                         v[dst] = val.clone();
                     }
                 }
@@ -3417,6 +3450,130 @@ mod tests {
                     validate_cfg("xhttp_xpadding_header_ok", &servers);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn t5_builder_xhttp_empty_string_coercion_and_scoped_ipv6_reality() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let validate_cfg = |name: &str, servers: &[Value]| {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string(servers).unwrap()).unwrap();
+            rt.block_on(shoes::tunnix::check_config(vec![
+                path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap();
+        };
+
+        // 1. Inbound xhttp with empty/whitespace strings across all numeric/bool/range/xmux fields
+        let n_in = node(json!({
+            "protocol": "vless",
+            "server_port": 8470,
+            "tls": 0,
+            "network": "xhttp",
+            "network_settings": {
+                "path": "/xh",
+                "extra": {
+                    "xPaddingBytes": "",
+                    "xPaddingObfsMode": "  ",
+                    "noSSEHeader": "",
+                    "noGRPCHeader": "",
+                    "scMaxEachPostBytes": "",
+                    "scMaxBufferedPosts": " ",
+                    "scMinPostsIntervalMs": "",
+                    "scStreamUpServerSecs": "  ",
+                    "serverMaxHeaderBytes": "",
+                    "xmux": {
+                        "maxConnections": "",
+                        "cMaxReuseTimes": " ",
+                        "hKeepAlivePeriod": ""
+                    },
+                    "downloadSettings": {
+                        "port": ""
+                    }
+                }
+            }
+        }));
+        let servers_in = build_servers(&n_in, &ctx).expect("empty string xhttp extra fields must coerce cleanly");
+        validate_cfg("t5_xhttp_inbound_empty_strings", &servers_in);
+
+        // 2. Outbound xhttp detour route with empty strings across limits/pool/ranges
+        let n_out = node(json!({
+            "protocol": "vless",
+            "server_port": 8471,
+            "tls": 0,
+            "network": "tcp",
+            "routes": [
+                {
+                    "id": 1,
+                    "match": ["example.com"],
+                    "action": "route",
+                    "action_value": serde_json::to_string(&json!({
+                        "protocol": "vless",
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "network": "xhttp",
+                        "xhttp_settings": {
+                            "path": "/out-xh",
+                            "httpVersion": "",
+                            "xPaddingBytes": "",
+                            "noGRPCHeader": "",
+                            "scMaxEachPostBytes": "",
+                            "scMinPostsIntervalMs": "  ",
+                            "downloadIdleTimeoutSecs": "",
+                            "packetPipelineDepth": "",
+                            "limits": {
+                                "max_sessions": "",
+                                "max_requests_per_connection": "",
+                                "setup_timeout_secs": "  "
+                            },
+                            "pool": {
+                                "max_connections": "",
+                                "idle_timeout_secs": "",
+                                "h2_receive_admission": ""
+                            }
+                        }
+                    })).unwrap()
+                }
+            ]
+        }));
+        let servers_out = build_servers(&n_out, &ctx).expect("empty string outbound xhttp fields must coerce cleanly");
+        validate_cfg("t5_xhttp_outbound_empty_strings", &servers_out);
+
+        // 3. Scoped IPv6 in reality() dest (with explicit port, bracketed without port, and unbracketed)
+        let priv_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        for (idx, (raw_dest, expected_dest)) in [
+            ("[fe80::1%12]:8443", "[fe80::1%12]:8443"),
+            ("[fe80::1%12]", "[fe80::1%12]:443"),
+            ("fe80::1%12", "[fe80::1%12]:443"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n_rel = node(json!({
+                "protocol": "vless",
+                "server_port": 8472,
+                "tls": 2,
+                "network": "tcp",
+                "tls_settings": {
+                    "dest": raw_dest,
+                    "private_key": priv_key,
+                    "server_names": ["www.example.com"],
+                    "short_ids": [""]
+                }
+            }));
+            let servers_rel = build_servers(&n_rel, &ctx).expect("scoped IPv6 reality dest must build");
+            let target_dest = servers_rel[0]["protocol"]["reality_targets"]["www.example.com"]["dest"]
+                .as_str()
+                .expect("reality target dest");
+            assert_eq!(target_dest, expected_dest, "raw_dest={raw_dest}");
+            validate_cfg(&format!("t5_reality_scoped_ipv6_{idx}"), &servers_rel);
         }
     }
 }

@@ -22,9 +22,10 @@ use aws_lc_rs::cipher::{
     UnboundCipherKey,
 };
 use bytes::Bytes;
+use indexmap::IndexMap;
 use lru::LruCache;
 use parking_lot::Mutex;
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -54,6 +55,11 @@ const WORKER_QUEUE_CAP: usize = 4096;
 const SS_RELAY_QUEUE_SIZE: usize = 4;
 const UPLINK_PACER_CAP: usize = 32;
 const MAX_UDP_DEBT_SECS: f64 = 2.0;
+const DEFAULT_MAX_UDP_DESTS_PER_SESSION: usize = 1024;
+const MAX_PENDING_CONNECTS: usize = 8;
+const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+const DEST_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const DEST_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 enum Mode {
@@ -270,7 +276,7 @@ impl SsRelay {
         *self.last_activity.lock() = Instant::now();
     }
 
-    fn send_to(&self, data: Bytes, target: NetLocation) -> io::Result<()> {
+    fn send_to(&self, data: Bytes, target: NetLocation) -> io::Result<QueueOutcome> {
         if data.len() > crate::udp_fragments::MAX_UDP_PAYLOAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -279,7 +285,8 @@ impl SsRelay {
         }
         self.touch();
         match self.tx.try_send((data, target)) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Ok(()) => Ok(QueueOutcome::Queued),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(QueueOutcome::DroppedFull),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "UDP relay closed",
@@ -304,6 +311,30 @@ impl Drop for SsRelay {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueOutcome {
+    Queued,
+    DroppedFull,
+}
+
+fn is_permanent_udp_send_error(e: &io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::EBADF) {
+        return true;
+    }
+    false
 }
 
 struct Session {
@@ -941,7 +972,7 @@ impl Server {
         }
     }
 
-    fn spawn_reply_task(self: &Arc<Self>, session: &Arc<Session>) {
+    fn spawn_reply_task(self: &Arc<Self>, key: SessionKey, session: &Arc<Session>) {
         let Some(rx) = session.relay.rx.lock().take() else {
             return;
         };
@@ -954,6 +985,7 @@ impl Server {
         let cancel = session.cancel.clone();
         let task = crate::network_tasks::spawn(run_ss_relay_session(
             server_weak,
+            key,
             weak,
             selector,
             resolver,
@@ -1033,8 +1065,14 @@ impl Server {
                             return;
                         }
                         match session.relay.send_to(pkt, dst) {
-                            Ok(()) => {
+                            Ok(QueueOutcome::Queued) => {
                                 pacer_guard.in_flight = 0;
+                            }
+                            Ok(QueueOutcome::DroppedFull) => {
+                                pacer_guard.in_flight = 0;
+                                if let Some(user) = session.meter.user() {
+                                    user.refund(len);
+                                }
                             }
                             Err(_) => {
                                 if let Some(server) = server_weak.upgrade() {
@@ -1210,7 +1248,7 @@ impl Server {
                     }
                     winner
                 } else {
-                    self.spawn_reply_task(&new_session);
+                    self.spawn_reply_task(key, &new_session);
                     new_session
                 }
             }
@@ -1237,8 +1275,17 @@ impl Server {
         }
 
         match session.relay.send_to(data, dest) {
-            Ok(()) => Ok(()),
+            Ok(QueueOutcome::Queued) => Ok(()),
+            Ok(QueueOutcome::DroppedFull) => {
+                if let Some(user) = session.meter.user() {
+                    user.refund(payload_len);
+                }
+                Ok(())
+            }
             Err(e) => {
+                if let Some(user) = session.meter.user() {
+                    user.refund(payload_len);
+                }
                 self.remove_session_if_same(&key, &session);
                 session.close();
                 Err(e)
@@ -1251,6 +1298,7 @@ struct DestEntry {
     reply_identity: NetLocation,
     remote: Box<dyn AsyncMessageStream>,
     pending_writes: VecDeque<Bytes>,
+    last_activity: tokio::time::Instant,
 }
 
 type ConnectFut = Pin<Box<dyn Future<Output = io::Result<crate::routing::ingress::UdpSetup>> + Send>>;
@@ -1259,6 +1307,7 @@ struct PendingConnect {
     dest: NetLocation,
     cache_policy_failure: bool,
     fut: ConnectFut,
+    deadline: Pin<Box<tokio::time::Sleep>>,
     packets: Vec<Bytes>,
 }
 
@@ -1281,6 +1330,7 @@ fn drain_dest_entry_writes(cx: &mut Context<'_>, entry: &mut DestEntry) -> bool 
 }
 
 fn send_to_dest_entry(cx: &mut Context<'_>, entry: &mut DestEntry, data: Bytes) -> bool {
+    entry.last_activity = tokio::time::Instant::now();
     if !drain_dest_entry_writes(cx, entry) {
         return false;
     }
@@ -1308,6 +1358,41 @@ fn send_to_dest_entry(cx: &mut Context<'_>, entry: &mut DestEntry, data: Bytes) 
 #[allow(clippy::too_many_arguments)]
 async fn run_ss_relay_session(
     server_weak: std::sync::Weak<Server>,
+    key: SessionKey,
+    session_weak: std::sync::Weak<Session>,
+    selector: LiveSelector,
+    resolver: LiveResolver,
+    peer: SocketAddr,
+    meter: Arc<ConnMeter>,
+    cancel: CancellationToken,
+    rx: mpsc::Receiver<(Bytes, NetLocation)>,
+) {
+    let dest_cap = crate::resources::limits()
+        .max_udp_destinations
+        .unwrap_or(DEFAULT_MAX_UDP_DESTS_PER_SESSION)
+        .max(1);
+    run_ss_relay_session_with_limits(
+        server_weak,
+        key,
+        session_weak,
+        selector,
+        resolver,
+        peer,
+        meter,
+        cancel,
+        rx,
+        dest_cap,
+        SESSION_SETUP_TIMEOUT,
+        DEST_IDLE_TIMEOUT,
+        DEST_IDLE_SWEEP_INTERVAL,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ss_relay_session_with_limits(
+    server_weak: std::sync::Weak<Server>,
+    key: SessionKey,
     session_weak: std::sync::Weak<Session>,
     selector: LiveSelector,
     resolver: LiveResolver,
@@ -1315,17 +1400,24 @@ async fn run_ss_relay_session(
     meter: Arc<ConnMeter>,
     cancel: CancellationToken,
     mut rx: mpsc::Receiver<(Bytes, NetLocation)>,
+    dest_cap: usize,
+    setup_timeout: Duration,
+    dest_idle_timeout: Duration,
+    idle_sweep_interval: Duration,
 ) {
     const MAX_BLOCKED: usize = 16;
     const MAX_STARTUP_PACKETS: usize = 4;
 
     let mut cancelled = Box::pin(cancel.cancelled_owned());
     let mut first: Option<(NetLocation, DestEntry)> = None;
-    let mut extra: Option<Box<FxHashMap<NetLocation, DestEntry>>> = None;
+    let mut extra: Option<Box<IndexMap<NetLocation, DestEntry, FxBuildHasher>>> = None;
     let mut blocked: Option<Vec<NetLocation>> = None;
-    let mut pending: Option<PendingConnect> = None;
+    let mut pending: Vec<PendingConnect> = Vec::new();
     let mut rx_closed = false;
+    let mut poll_cursor: usize = 0;
     let mut last_selector_ptr = Arc::as_ptr(&selector.load_full()) as usize;
+    let mut idle_sweep = Box::pin(tokio::time::interval(idle_sweep_interval));
+    idle_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let next_reply: Option<(NetLocation, Vec<u8>)> = std::future::poll_fn(|cx| {
@@ -1333,51 +1425,75 @@ async fn run_ss_relay_session(
                 return Poll::Ready(None);
             }
 
-            // 1. Poll pending outbound setup if one is in flight.
-            if let Some(mut pend) = pending.take() {
-                match pend.fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(setup)) => {
-                        let remote =
-                            crate::tunnix::meter::payload_message_stream_uplink(setup.stream, &meter);
-                        let mut entry = DestEntry {
-                            reply_identity: setup.reply_identity,
-                            remote,
-                            pending_writes: VecDeque::new(),
-                        };
-                        let mut alive = true;
-                        for pkt in pend.packets {
-                            if !send_to_dest_entry(cx, &mut entry, pkt) {
-                                alive = false;
-                                break;
+            // 1. Poll all in-flight outbound setups and enforce setup timeout.
+            if !pending.is_empty() {
+                let mut idx = 0;
+                while idx < pending.len() {
+                    let mut pend = pending.swap_remove(idx);
+                    match pend.fut.as_mut().poll(cx) {
+                        Poll::Ready(Ok(setup)) => {
+                            let active_dests = (first.is_some() as usize)
+                                + extra.as_ref().map_or(0, |m| m.len());
+                            if active_dests >= dest_cap {
+                                continue;
+                            }
+                            let remote = crate::tunnix::meter::payload_message_stream_uplink(
+                                setup.stream,
+                                &meter,
+                            );
+                            let mut entry = DestEntry {
+                                reply_identity: setup.reply_identity,
+                                remote,
+                                pending_writes: VecDeque::new(),
+                                last_activity: tokio::time::Instant::now(),
+                            };
+                            let mut alive = true;
+                            for pkt in pend.packets {
+                                if !send_to_dest_entry(cx, &mut entry, pkt) {
+                                    alive = false;
+                                    break;
+                                }
+                            }
+                            if alive {
+                                if first.is_none() {
+                                    first = Some((pend.dest, entry));
+                                } else {
+                                    extra
+                                        .get_or_insert_with(|| {
+                                            Box::new(IndexMap::with_hasher(FxBuildHasher))
+                                        })
+                                        .insert(pend.dest, entry);
+                                }
                             }
                         }
-                        if alive {
-                            if first.is_none() {
-                                first = Some((pend.dest, entry));
-                            } else {
-                                extra.get_or_insert_with(Default::default).insert(pend.dest, entry);
+                        Poll::Ready(Err(e)) => {
+                            if pend.cache_policy_failure
+                                && crate::routing::ingress::is_policy_block(&e)
+                            {
+                                let list = blocked.get_or_insert_with(Vec::new);
+                                if list.len() < MAX_BLOCKED && !list.contains(&pend.dest) {
+                                    list.push(pend.dest);
+                                }
                             }
                         }
-                    }
-                    Poll::Ready(Err(e)) => {
-                        if pend.cache_policy_failure && crate::routing::ingress::is_policy_block(&e) {
-                            let list = blocked.get_or_insert_with(Vec::new);
-                            if list.len() < MAX_BLOCKED && !list.contains(&pend.dest) {
-                                list.push(pend.dest);
+                        Poll::Pending => {
+                            if pend.deadline.as_mut().poll(cx).is_ready() {
+                                // Setup timed out; drop pending connect.
+                                continue;
                             }
+                            pending.push(pend);
+                            let last = pending.len() - 1;
+                            if idx < last {
+                                pending.swap(idx, last);
+                            }
+                            idx += 1;
                         }
-                    }
-                    Poll::Pending => {
-                        pending = Some(pend);
                     }
                 }
             }
 
-            // 2. Drain inbound datagrams from SsRelay::send_to.
+            // 2. Drain inbound datagrams without blocking existing destinations behind pending dials.
             while !rx_closed {
-                if pending.is_some() {
-                    break;
-                }
                 match rx.poll_recv(cx) {
                     Poll::Ready(Some((data, dest))) => {
                         let cur_selector = selector.load_full();
@@ -1386,6 +1502,8 @@ async fn run_ss_relay_session(
                             first = None;
                             extra = None;
                             blocked = None;
+                            pending.clear();
+                            poll_cursor = 0;
                             last_selector_ptr = cur_ptr;
                         }
 
@@ -1401,11 +1519,24 @@ async fn run_ss_relay_session(
                             && let Some(entry) = map.get_mut(&dest)
                         {
                             if !send_to_dest_entry(cx, entry, data) {
-                                map.remove(&dest);
+                                map.swap_remove(&dest);
+                            }
+                            continue;
+                        }
+                        if let Some(pend) = pending.iter_mut().find(|p| p.dest == dest) {
+                            if pend.packets.len() < MAX_STARTUP_PACKETS {
+                                pend.packets.push(data);
                             }
                             continue;
                         }
                         if blocked.as_ref().is_some_and(|b| b.contains(&dest)) {
+                            continue;
+                        }
+
+                        let active_dests = (first.is_some() as usize)
+                            + extra.as_ref().map_or(0, |m| m.len())
+                            + pending.len();
+                        if active_dests >= dest_cap || pending.len() >= MAX_PENDING_CONNECTS {
                             continue;
                         }
 
@@ -1440,6 +1571,7 @@ async fn run_ss_relay_session(
                             dest,
                             cache_policy_failure,
                             fut,
+                            deadline: Box::pin(tokio::time::sleep(setup_timeout)),
                             packets: Vec::with_capacity(MAX_STARTUP_PACKETS),
                         };
                         pend.packets.push(data);
@@ -1453,13 +1585,16 @@ async fn run_ss_relay_session(
                                     reply_identity: setup.reply_identity,
                                     remote,
                                     pending_writes: VecDeque::new(),
+                                    last_activity: tokio::time::Instant::now(),
                                 };
                                 if send_to_dest_entry(cx, &mut entry, pend.packets.pop().unwrap()) {
                                     if first.is_none() {
                                         first = Some((pend.dest, entry));
                                     } else {
                                         extra
-                                            .get_or_insert_with(Default::default)
+                                            .get_or_insert_with(|| {
+                                                Box::new(IndexMap::with_hasher(FxBuildHasher))
+                                            })
                                             .insert(pend.dest, entry);
                                     }
                                 }
@@ -1475,7 +1610,8 @@ async fn run_ss_relay_session(
                                 }
                             }
                             Poll::Pending => {
-                                pending = Some(pend);
+                                let _ = pend.deadline.as_mut().poll(cx);
+                                pending.push(pend);
                             }
                         }
                     }
@@ -1487,7 +1623,19 @@ async fn run_ss_relay_session(
                 }
             }
 
-            // 3. Flush pending writes & poll replies into thread-local scratch buffer.
+            // 3. Evict idle destination entries periodically.
+            while idle_sweep.as_mut().poll_tick(cx).is_ready() {
+                if let Some((_, ref entry)) = first
+                    && entry.last_activity.elapsed() >= dest_idle_timeout
+                {
+                    first = None;
+                }
+                if let Some(ref mut map) = extra {
+                    map.retain(|_, entry| entry.last_activity.elapsed() < dest_idle_timeout);
+                }
+            }
+
+            // 4. Flush pending writes & poll replies round-robin across [first] + extra.
             thread_local! {
                 static SS_REPLY_SCRATCH: std::cell::Cell<Option<Box<[u8]>>> =
                     const { std::cell::Cell::new(None) };
@@ -1524,6 +1672,7 @@ async fn run_ss_relay_session(
                         if n == 0 && entry.remote.read_message_eof_on_empty() {
                             return Err(());
                         }
+                        entry.last_activity = tokio::time::Instant::now();
                         Ok(Some((entry.reply_identity.clone(), rbuf.filled().to_vec())))
                     }
                     Poll::Ready(Err(_)) => Err(()),
@@ -1531,38 +1680,62 @@ async fn run_ss_relay_session(
                 }
             };
 
-            if let Some((_, ref mut entry)) = first {
-                match poll_entry(entry) {
-                    Ok(Some(reply)) => return Poll::Ready(Some(reply)),
-                    Ok(None) => {}
-                    Err(()) => first = None,
-                }
-            }
-            if let Some(ref mut map) = extra {
-                let mut dead = None;
-                let mut reply_out = None;
-                for (k, entry) in map.iter_mut() {
-                    match poll_entry(entry) {
-                        Ok(Some(reply)) => {
-                            reply_out = Some(reply);
-                            break;
+            let has_first = usize::from(first.is_some());
+            let extra_len = extra.as_ref().map_or(0, |m| m.len());
+            let total = has_first + extra_len;
+            if total > 0 {
+                let start = poll_cursor % total;
+                let mut dead_first = false;
+                let mut dead_extra: Vec<NetLocation> = Vec::new();
+                let mut reply_out: Option<(NetLocation, Vec<u8>)> = None;
+
+                for step in 0..total {
+                    let slot = (start + step) % total;
+                    if has_first == 1 && slot == 0 {
+                        if let Some((_, ref mut entry)) = first {
+                            match poll_entry(entry) {
+                                Ok(Some(reply)) => {
+                                    poll_cursor = (slot + 1) % total;
+                                    reply_out = Some(reply);
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(()) => dead_first = true,
+                            }
                         }
-                        Ok(None) => {}
-                        Err(()) => {
-                            dead = Some(k.clone());
-                            break;
+                    } else if let Some(ref mut map) = extra
+                        && let Some((k, entry)) = map.get_index_mut(slot - has_first)
+                    {
+                        match poll_entry(entry) {
+                            Ok(Some(reply)) => {
+                                poll_cursor = (slot + 1) % total;
+                                reply_out = Some(reply);
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(()) => dead_extra.push(k.clone()),
                         }
                     }
                 }
-                if let Some(k) = dead {
-                    map.remove(&k);
+
+                if dead_first {
+                    first = None;
+                }
+                if let Some(ref mut map) = extra {
+                    for k in dead_extra {
+                        map.swap_remove(&k);
+                    }
                 }
                 if let Some(reply) = reply_out {
                     return Poll::Ready(Some(reply));
                 }
             }
 
-            if rx_closed && first.is_none() && extra.as_ref().is_none_or(|m| m.is_empty()) && pending.is_none() {
+            if rx_closed
+                && first.is_none()
+                && extra.as_ref().is_none_or(|m| m.is_empty())
+                && pending.is_empty()
+            {
                 return Poll::Ready(None);
             }
             Poll::Pending
@@ -1606,10 +1779,20 @@ async fn run_ss_relay_session(
             continue;
         };
         let to = *session.client.lock();
-        if server.socket.send_to(&out, to).await.is_ok() {
-            session.meter.count_down(payload_len);
-        } else if let Some(user) = session.meter.user() {
-            user.refund(payload_len);
+        match server.socket.send_to(&out, to).await {
+            Ok(_) => {
+                session.meter.count_down(payload_len);
+            }
+            Err(e) => {
+                if let Some(user) = session.meter.user() {
+                    user.refund(payload_len);
+                }
+                if is_permanent_udp_send_error(&e) {
+                    server.remove_session_if_same(&key, &session);
+                    session.close();
+                    return;
+                }
+            }
         }
     }
 }
@@ -3024,6 +3207,430 @@ rules:
             _ => panic!("expected Aead2022 reply"),
         }
         drop(table);
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t5_ss_udp_downlink_fairness_under_flood() {
+        let psk = [0x61u8; 16];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let store = UserStore::new("t5-ss-udp-fairness");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, _srv_addr, srv_sock) = test_server(
+            cipher,
+            mode,
+            Some(store),
+            "- mask: 0.0.0.0/0\n  action: allow\n",
+            16,
+        )
+        .await;
+
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_addr = client_sock.local_addr().unwrap();
+        let recv_task = tokio::spawn({
+            let server = server.clone();
+            let srv_sock = srv_sock.clone();
+            async move {
+                let mut buf = [0u8; 65536];
+                while let Ok((n, from)) = srv_sock.recv_from(&mut buf).await {
+                    let _ = server.handle(&buf[..n], from).await;
+                }
+            }
+        });
+
+        let target_first = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target_extra = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dest_first = NetLocation::from_ip_addr(
+            target_first.local_addr().unwrap().ip(),
+            target_first.local_addr().unwrap().port(),
+        );
+        let dest_extra = NetLocation::from_ip_addr(
+            target_extra.local_addr().unwrap().ip(),
+            target_extra.local_addr().unwrap().port(),
+        );
+        let upsk = &u1_uuid.as_bytes()[..16];
+
+        // Open `first` destination first.
+        let p0 = build_ss2022_aes_packet(
+            &psk,
+            upsk,
+            true,
+            501,
+            0,
+            now_secs(),
+            0,
+            &dest_first,
+            b"open-first",
+        );
+        client_sock
+            .send_to(&p0, srv_sock.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut rbuf = [0u8; 1024];
+        let (n, src_first) =
+            tokio::time::timeout(Duration::from_secs(2), target_first.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&rbuf[..n], b"open-first");
+
+        // Open `extra` destination second.
+        let p1 = build_ss2022_aes_packet(
+            &psk,
+            upsk,
+            true,
+            501,
+            1,
+            now_secs(),
+            0,
+            &dest_extra,
+            b"open-extra",
+        );
+        client_sock
+            .send_to(&p1, srv_sock.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (n, src_extra) =
+            tokio::time::timeout(Duration::from_secs(2), target_extra.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&rbuf[..n], b"open-extra");
+
+        // Flood replies on `first` while concurrently sending replies on `extra`.
+        const FLOOD_COUNT: usize = 80;
+        const EXTRA_COUNT: usize = 10;
+        let flood_task = tokio::spawn({
+            let target_first = target_first.clone();
+            async move {
+                for i in 0..FLOOD_COUNT {
+                    let msg = format!("flood-{i}");
+                    let _ = target_first.send_to(msg.as_bytes(), src_first).await;
+                }
+            }
+        });
+        let extra_task = tokio::spawn({
+            let target_extra = target_extra.clone();
+            async move {
+                for i in 0..EXTRA_COUNT {
+                    let msg = format!("extra-{i}");
+                    let _ = target_extra.send_to(msg.as_bytes(), src_extra).await;
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let _ = tokio::join!(flood_task, extra_task);
+
+        let mut seen_extra = 0usize;
+        let mut seen_flood = 0usize;
+        let mut first_extra_at_flood_count = None;
+        let mut recv_buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while seen_extra < EXTRA_COUNT && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), client_sock.recv_from(&mut recv_buf)).await {
+                Ok(Ok((rn, _from))) => {
+                    if let Some(plain) = decode_ss2022_aes_reply(upsk, &recv_buf[..rn]) {
+                        if plain.starts_with(b"extra-") {
+                            if first_extra_at_flood_count.is_none() {
+                                first_extra_at_flood_count = Some(seen_flood);
+                            }
+                            seen_extra += 1;
+                        } else if plain.starts_with(b"flood-") {
+                            seen_flood += 1;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(seen_extra, EXTRA_COUNT, "all extra replies must arrive under flood");
+        assert!(
+            first_extra_at_flood_count.is_some_and(|c| c < FLOOD_COUNT),
+            "extra reply must interleave before all {FLOOD_COUNT} flood replies (saw {first_extra_at_flood_count:?}; client_addr={client_addr})"
+        );
+
+        recv_task.abort();
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t5_ss_udp_hung_pending_dial_does_not_starve_existing_dest_and_times_out() {
+        // Hung SOCKS5 TCP listener accepts connection and never responds -> connect_prepared_udp stalls.
+        let hung_socks = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung_addr = hung_socks.local_addr().unwrap();
+        let hung_accept = tokio::spawn(async move {
+            let (sock, _) = hung_socks.accept().await.unwrap();
+            sock
+        });
+
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let rules_yaml = format!(
+            "- mask: \"203.0.113.99\"\n  action: allow\n  client_chain:\n    address: \"{hung_addr}\"\n    protocol:\n      type: tls\n      sni_hostname: \"hung.test\"\n      verify: false\n      protocol:\n        type: vless\n        user_id: \"{u1_uuid}\"\n        udp_enabled: true\n- mask: 0.0.0.0/0\n  action: allow\n"
+        );
+        let psk = [0x62u8; 16];
+        let store = UserStore::new("t5-ss-udp-pending-timeout");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, _, srv_sock) =
+            test_server(cipher, mode, Some(store.clone()), &rules_yaml, 16).await;
+
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_addr = client_sock.local_addr().unwrap();
+        let key = SessionKey::Ss2022 {
+            uid: Some(1),
+            client_session: 700,
+        };
+        let user = store.find_by_password(u1_uuid).unwrap();
+        let meter = ConnMeter::new(Some(client_addr));
+        super::super::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel::<(Bytes, NetLocation)>(16);
+        let session = Arc::new(Session {
+            relay: SsRelay::new().unwrap(),
+            client: Mutex::new(client_addr),
+            meter: meter.clone(),
+            cancel: cancel.clone(),
+            uplink_tx: Mutex::new(None),
+            uplink_task: Mutex::new(None),
+            replay: None,
+            reply: Reply::Aead2022 {
+                upsk: Box::from(&u1_uuid.as_bytes()[..16]),
+                ecb_enc: Arc::new(aes_ecb_encryptor(&u1_uuid.as_bytes()[..16]).unwrap()),
+                client_session: 700,
+                server_session: 701,
+                packet_id: AtomicU64::new(0),
+            },
+        });
+        server.sessions.lock().insert(key, session.clone());
+
+        let relay_task = tokio::spawn(run_ss_relay_session_with_limits(
+            Arc::downgrade(&server),
+            key,
+            Arc::downgrade(&session),
+            server.selector.clone(),
+            server.resolver.clone(),
+            client_addr,
+            meter,
+            cancel.clone(),
+            rx,
+            16,
+            Duration::from_millis(120),
+            Duration::from_secs(60),
+            Duration::from_secs(15),
+        ));
+
+        // 1. Open healthy dest_a first.
+        let echo_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_a_addr = echo_a.local_addr().unwrap();
+        let dest_a = NetLocation::from_ip_addr(echo_a_addr.ip(), echo_a_addr.port());
+        tx.send((Bytes::from_static(b"hello-a"), dest_a.clone()))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let (n, src_a) = tokio::time::timeout(Duration::from_secs(2), echo_a.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello-a");
+
+        // 2. Trigger hung dial to dest_b (203.0.113.99:9000 via hung SOCKS5).
+        let dest_b = NetLocation::from_ip_addr("203.0.113.99".parse().unwrap(), 9000);
+        tx.send((Bytes::from_static(b"hung-b"), dest_b)).await.unwrap();
+
+        let mut hung_peer_sock = tokio::time::timeout(Duration::from_secs(2), hung_accept)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 3. While dest_b is pending, existing dest_a MUST continue forwarding & echoing without blocking!
+        tx.send((Bytes::from_static(b"still-alive-a"), dest_a.clone()))
+            .await
+            .unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(1), echo_a.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n2], b"still-alive-a");
+        echo_a.send_to(b"reply-a", src_a).await.unwrap();
+        let (rn, _) =
+            tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            decode_ss2022_aes_reply(&u1_uuid.as_bytes()[..16], &buf[..rn]).as_deref(),
+            Some(&b"reply-a"[..])
+        );
+
+        // 4. Wait past setup_timeout (120ms): hung PendingConnect must time out and drop its TCP socket (EOF).
+        use tokio::io::AsyncReadExt as _;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tmp = [0u8; 512];
+            loop {
+                match hung_peer_sock.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .expect("hung pending dial must be dropped on setup timeout");
+
+        drop(tx);
+        cancel.cancel();
+        let _ = relay_task.await;
+        drop(srv_sock);
+        server.close_all();
+    }
+
+    #[tokio::test]
+    async fn t5_ss_udp_extra_dest_cap_and_idle_eviction() {
+        let psk = [0x63u8; 16];
+        let u1_uuid = "11111111-1111-4111-8111-111111111111";
+        let store = UserStore::new("t5-ss-udp-cap-idle");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, _, _) = test_server(
+            cipher,
+            mode,
+            Some(store.clone()),
+            "- mask: 0.0.0.0/0\n  action: allow\n",
+            16,
+        )
+        .await;
+
+        let client_addr: SocketAddr = "127.0.0.1:50999".parse().unwrap();
+        let key = SessionKey::Ss2022 {
+            uid: Some(1),
+            client_session: 800,
+        };
+        let user = store.find_by_password(u1_uuid).unwrap();
+        let meter = ConnMeter::new(Some(client_addr));
+        super::super::meter::bind_user_to(Some(&meter), &store, &user).unwrap();
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel::<(Bytes, NetLocation)>(32);
+        let session = Arc::new(Session {
+            relay: SsRelay::new().unwrap(),
+            client: Mutex::new(client_addr),
+            meter: meter.clone(),
+            cancel: cancel.clone(),
+            uplink_tx: Mutex::new(None),
+            uplink_task: Mutex::new(None),
+            replay: None,
+            reply: Reply::Aead2022 {
+                upsk: Box::from(&u1_uuid.as_bytes()[..16]),
+                ecb_enc: Arc::new(aes_ecb_encryptor(&psk).unwrap()),
+                client_session: 800,
+                server_session: 801,
+                packet_id: AtomicU64::new(0),
+            },
+        });
+        server.sessions.lock().insert(key, session.clone());
+
+        let relay_task = tokio::spawn(run_ss_relay_session_with_limits(
+            Arc::downgrade(&server),
+            key,
+            Arc::downgrade(&session),
+            server.selector.clone(),
+            server.resolver.clone(),
+            client_addr,
+            meter,
+            cancel.clone(),
+            rx,
+            3, // dest_cap = 3 (first + 2 extra)
+            Duration::from_secs(5),
+            Duration::from_millis(90),
+            Duration::from_millis(20),
+        ));
+
+        let mut socks = Vec::new();
+        let mut dests = Vec::new();
+        for _ in 0..5 {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let a = s.local_addr().unwrap();
+            dests.push(NetLocation::from_ip_addr(a.ip(), a.port()));
+            socks.push(s);
+        }
+
+        // Send to first 3 destinations -> all 3 admitted and receive packets.
+        let mut buf = [0u8; 128];
+        for i in 0..3 {
+            tx.send((Bytes::from(format!("p{i}")), dests[i].clone()))
+                .await
+                .unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), socks[i].recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], format!("p{i}").as_bytes());
+        }
+
+        // Send to destinations 3 and 4 -> capped at dest_cap = 3, must NOT open!
+        for i in 3..5 {
+            tx.send((Bytes::from(format!("p{i}")), dests[i].clone()))
+                .await
+                .unwrap();
+        }
+        for i in 3..5 {
+            let res = tokio::time::timeout(Duration::from_millis(60), socks[i].recv_from(&mut buf))
+                .await;
+            assert!(res.is_err(), "dest {i} should be rejected when dest_cap=3 is full");
+        }
+
+        // Keep dests[0] active while letting dests[1] & dests[2] go idle past 90ms + sweep.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            tx.send((Bytes::from_static(b"keep-0"), dests[0].clone()))
+                .await
+                .unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), socks[0].recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"keep-0");
+        }
+
+        // Now dests[1] and dests[2] were idle-evicted -> dests[3] can be opened!
+        tx.send((Bytes::from_static(b"p3-after-evict"), dests[3].clone()))
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), socks[3].recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"p3-after-evict");
+
+        drop(tx);
+        cancel.cancel();
+        let _ = relay_task.await;
         server.close_all();
     }
 }

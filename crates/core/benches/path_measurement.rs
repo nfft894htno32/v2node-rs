@@ -57,9 +57,7 @@ fn prepare(source: &str) -> (crate::config::ValidatedConfigs, Vec<ClientProxyCha
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let mut chains = Vec::new();
     for config in &validated.configs {
-        let RuntimeConfig::Server(server) = config else {
-            continue;
-        };
+        let RuntimeConfig::Server(server) = config;
         for rule in server.rules.iter() {
             let RuntimeAction::Allow { client_chains, .. } = &rule.action else {
                 continue;

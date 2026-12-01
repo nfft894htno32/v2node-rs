@@ -36,6 +36,7 @@ pub(crate) fn sniff(packet: &[u8]) -> UdpSniffResult {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn classify(packet: &[u8]) -> Option<Protocol> {
     sniff(packet).protocol
 }

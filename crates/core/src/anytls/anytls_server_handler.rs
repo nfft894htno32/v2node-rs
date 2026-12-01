@@ -66,6 +66,7 @@ impl AnyTlsServerHandler {
     /// * `proxy_provider` - Proxy selector for routing decisions
     /// * `udp_enabled` - Whether UDP-over-TCP is enabled
     /// * `fallback` - Optional fallback destination for failed auth
+    #[allow(dead_code)]
     pub fn new(
         users: Vec<(String, String)>,
         padding: Arc<PaddingFactory>,

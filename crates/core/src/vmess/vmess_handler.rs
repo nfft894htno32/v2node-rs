@@ -6,22 +6,24 @@ use async_trait::async_trait;
 use aws_lc_rs::aead::{
     AES_128_GCM, Aad, BoundKey, CHACHA20_POLY1305, OpeningKey, SealingKey, UnboundKey,
 };
+#[cfg(test)]
+use aws_lc_rs::cipher::{EncryptingKey as CipherEncryptingKey, EncryptionContext};
 use aws_lc_rs::cipher::{
-    AES_128, DecryptingKey as CipherDecryptingKey, DecryptionContext,
-    EncryptingKey as CipherEncryptingKey, EncryptionContext, UnboundCipherKey,
+    AES_128, DecryptingKey as CipherDecryptingKey, DecryptionContext, UnboundCipherKey,
 };
 use bytes::BytesMut;
-use rand::{Rng, RngExt};
+use rand::RngExt;
 use shake::Shake128;
 use shake::digest::{ExtendableOutput, Update};
+#[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
 use super::fnv1a::Fnv1aHasher;
 use super::md5::{compute_md5, create_chacha_key};
 use super::nonce::{SingleUseNonce, VmessNonceSequence};
-use super::vmess_stream::{ReadHeaderInfo, VmessStream};
-use crate::address::{Address, NetLocation, ResolvedLocation};
-use crate::async_stream::{AsyncMessageStream, AsyncStream};
+use super::vmess_stream::VmessStream;
+use crate::address::{Address, NetLocation};
+use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::{
     ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
 };
@@ -42,6 +44,7 @@ pub(super) fn unix_time_secs(time: SystemTime) -> std::io::Result<u64> {
         .map_err(|_| std::io::Error::other("system clock is before the Unix epoch"))
 }
 
+#[allow(dead_code)]
 fn random_auth_id_timestamp() -> std::io::Result<u64> {
     let now = unix_time_secs(crate::clock::now()?)?;
     Ok(rand::rng().random_range(

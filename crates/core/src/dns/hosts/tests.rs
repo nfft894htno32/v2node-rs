@@ -429,9 +429,7 @@ async fn hosts_only_inline_and_default_maps_share_native_fallback_without_leakin
     );
     let mut registry = build_dns_registry(validated.dns_groups).await.unwrap();
     for (config, ip) in validated.configs.iter().zip(["192.0.2.1", "192.0.2.2"]) {
-        let ResolvedConfig::Server(server) = config else {
-            panic!()
-        };
+        let ResolvedConfig::Server(server) = config;
         let resolver = registry.get_for_server(server.dns.as_ref());
         assert_eq!(
             resolver

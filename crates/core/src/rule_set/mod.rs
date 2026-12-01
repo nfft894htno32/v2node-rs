@@ -69,10 +69,12 @@ pub struct Download<C = crate::config::ClientChain> {
 }
 
 pub(crate) type ResolvedRuleSource = RuleSource<crate::config::ResolvedClientChain>;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) type ResolvedDownload = Download<crate::config::ResolvedClientChain>;
 
 pub(crate) type MemorySources = std::collections::BTreeMap<PathBuf, Arc<MemorySource>>;
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct MemorySource {
     identity: blake3::Hash,
     format: Format,
@@ -82,6 +84,7 @@ pub(crate) struct MemorySource {
     pub(crate) updated: std::time::Instant,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl MemorySource {
     pub(crate) fn matches<C>(&self, source: &RuleSource<C>) -> io::Result<bool> {
         Ok(self.identity == source.content_identity()?)
@@ -719,6 +722,7 @@ fn read_file(
     read_data(source, path, SourceInput::File(file), compiler).map(|(_, predicate)| predicate)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn load_memory<C>(
     source: &RuleSource<C>,
     bytes: &[u8],
@@ -745,6 +749,7 @@ pub(crate) fn load_memory<C>(
 
 enum SourceInput<'a> {
     File(std::fs::File),
+    #[cfg_attr(not(unix), allow(dead_code))]
     Memory(&'a [u8]),
 }
 

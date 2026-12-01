@@ -394,6 +394,7 @@ mod tests {
         assert_pool_forwarding(&connector).await;
     }
 
+    #[allow(dead_code)]
     #[derive(Debug)]
     struct OneTransport {
         stream: std::sync::Mutex<Option<tokio::io::DuplexStream>>,

@@ -24,6 +24,7 @@ pub(crate) fn pool_choice(members: Vec<ClientChain>) -> ClientChainHop {
     super::plan_ops::pool_choice(members)
 }
 
+#[allow(dead_code)]
 pub(crate) fn measure(hop: &ClientChainHop, depth: usize) -> io::Result<(usize, usize)> {
     super::plan_ops::measure(hop, depth, client_nodes)
 }
@@ -76,6 +77,7 @@ pub(crate) fn direct_only(hops: &OneOrSome<ClientChainHop>) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn final_clients(
     hops: &OneOrSome<ClientChainHop>,
 ) -> Box<dyn Iterator<Item = &ClientConfig> + '_> {
@@ -109,9 +111,7 @@ mod tests {
     }
 
     fn route(value: &ValidatedConfigs) -> &ClientChain {
-        let Config::Server(server) = &value.configs[0] else {
-            panic!()
-        };
+        let Config::Server(server) = &value.configs[0];
         let rule = server.rules.iter().next().unwrap();
         let RuleActionConfig::Allow { client_chains, .. } = &rule.action else {
             panic!()

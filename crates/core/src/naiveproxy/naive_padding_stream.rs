@@ -53,6 +53,7 @@ impl PaddingType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaddingDirection {
     /// Client side
+    #[allow(dead_code)]
     Client,
     /// Server side
     Server,

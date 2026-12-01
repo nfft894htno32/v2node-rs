@@ -10,6 +10,7 @@ pub struct QuicStream {
     send_stream: SendStream,
     recv_stream: RecvStream,
     peer: Option<std::net::SocketAddr>,
+    #[allow(dead_code)]
     owner: Option<std::sync::Arc<dyn Send + Sync>>,
 }
 
@@ -28,6 +29,7 @@ impl QuicStream {
         self
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_owner(mut self, owner: std::sync::Arc<dyn Send + Sync>) -> Self {
         self.owner = Some(owner);
         self

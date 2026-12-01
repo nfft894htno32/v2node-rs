@@ -10,6 +10,7 @@ use crate::tcp::socket_connector::SocketConnector;
 use crate::tcp::socket_connector_impl::SocketConnectorImpl;
 
 /// Checks the final hop without creating sockets or resolving addresses.
+#[allow(dead_code)]
 pub(crate) fn supports_udp_offline(
     chain: &crate::config::ResolvedClientChain,
 ) -> std::io::Result<bool> {

@@ -89,7 +89,9 @@ async fn load_candidate(
         }
         #[cfg(not(unix))]
         let _ = (cache_lease, retained_ranges);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let (mut configs, _) = config::convert_cert_paths(configs).await?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut memory = crate::rule_set::MemorySources::new();
         #[cfg(unix)]
         if for_runtime {
@@ -178,7 +180,7 @@ async fn prepare_tracking(
     control: &mut Option<crate::control::runtime::ControlService>,
 ) -> io::Result<PreparedServers> {
     let mut cache_lease = previous_servers.and_then(|previous| previous.cache_lease.clone());
-    let (mut validated, snapshot, memory) = load_candidate(
+    let (mut validated, _snapshot, _memory) = load_candidate(
         paths,
         configs,
         discovered,
@@ -382,6 +384,7 @@ impl RunningServers {
         Ok(())
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn start_retry(&mut self, prepared: &mut PreparedServers) -> io::Result<()> {
         // Initial synchronization must not consume the listener rebind budget.
         let mut deadline = None;
@@ -430,6 +433,7 @@ impl RunningServers {
         Ok(())
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn discard_candidate(
         &mut self,
         previous: &mut PreparedServers,

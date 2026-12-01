@@ -5,6 +5,7 @@ use tokio::sync::broadcast;
 
 static SUBSCRIBER: RwLock<Option<Weak<LogHub>>> = RwLock::new(None);
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct LogEvent {
     pub level: log::Level,
@@ -22,6 +23,7 @@ impl LogHub {
             sender: broadcast::channel(1024).0,
         }
     }
+    #[allow(dead_code)]
     pub fn install(self: &Arc<Self>) {
         *SUBSCRIBER.write() = Some(Arc::downgrade(self));
     }
@@ -48,6 +50,7 @@ impl crate::logging::LogWriter for Writer {
     fn flush(&self) {}
 }
 
+#[allow(dead_code)]
 pub fn level_name(level: log::LevelFilter) -> &'static str {
     match level {
         log::LevelFilter::Off => "silent",

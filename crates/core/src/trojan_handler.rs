@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use aws_lc_rs::digest::SHA224;
 use log::debug;
 use subtle::ConstantTimeEq;
+#[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
 use crate::address::Address;

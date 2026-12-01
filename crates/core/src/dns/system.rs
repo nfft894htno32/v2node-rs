@@ -27,6 +27,7 @@ pub(super) struct SystemResolver {
 }
 
 impl SystemResolver {
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) async fn check_native_configuration(forbidden: Arc<[IpNetwork]>) -> io::Result<()> {
         if forbidden.is_empty() {
             return Ok(());
@@ -174,6 +175,7 @@ impl Resolver for SystemResolver {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn check_native_endpoints(
     endpoints: impl Iterator<Item = std::net::IpAddr>,
     forbidden: &[IpNetwork],

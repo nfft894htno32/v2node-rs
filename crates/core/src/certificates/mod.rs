@@ -626,18 +626,17 @@ fn visit_resolved(
     visitor: &mut Visitor<'_>,
 ) -> io::Result<()> {
     for config in configs {
-        if let crate::config::ResolvedConfig::Server(server) = config {
-            if let Some(quic) = &mut server.quic_settings {
-                visitor(
-                    &mut quic.certificate_binding,
-                    quic.certificate_source.as_deref(),
-                    &quic.cert,
-                    &quic.key,
-                    None,
-                )?;
-            }
-            visit_resolved_proxy(&mut server.protocol, visitor)?;
+        let crate::config::ResolvedConfig::Server(server) = config;
+        if let Some(quic) = &mut server.quic_settings {
+            visitor(
+                &mut quic.certificate_binding,
+                quic.certificate_source.as_deref(),
+                &quic.cert,
+                &quic.key,
+                None,
+            )?;
         }
+        visit_resolved_proxy(&mut server.protocol, visitor)?;
     }
     Ok(())
 }

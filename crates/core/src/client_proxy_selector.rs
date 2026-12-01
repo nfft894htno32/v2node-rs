@@ -747,6 +747,7 @@ impl ClientProxySelector {
                 && (self.route_only || target.is_sniffable()))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn has_protocol_rules(&self) -> bool {
         self.has_protocol_rules
     }
@@ -773,6 +774,7 @@ impl ClientProxySelector {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn judge_prepared_with_notes<'a>(
         &'a self,
         target: PreparedDestination,

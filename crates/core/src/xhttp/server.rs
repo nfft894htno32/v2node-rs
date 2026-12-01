@@ -920,14 +920,14 @@ impl State {
             config
                 .sc_stream_up_server_secs
                 .bounds((20, 80), true)
-                .unwrap()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         } else {
             (0, 0)
         };
         let padding = config
             .x_padding_bytes
             .bounds((100, 1000), false)
-            .unwrap();
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let cancel = session.cancel.clone();
         self.tasks.spawn(async move {
             let upload = async {
@@ -1019,7 +1019,7 @@ impl State {
         let max = config
             .sc_max_each_post_bytes
             .bounds((1_000_000, 1_000_000), false)
-            .unwrap()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .1 as usize;
         let initial =
             wire::header_payload(request.headers()).map_err(|_| StatusCode::BAD_REQUEST)?;

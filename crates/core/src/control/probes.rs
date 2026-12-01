@@ -28,6 +28,7 @@ struct History {
     urls: IndexMap<String, UrlHistory>,
 }
 
+#[allow(dead_code)]
 struct UrlHistory {
     alive: bool,
     samples: Vec<Value>,
@@ -55,6 +56,7 @@ struct ProbeTransports {
 }
 
 impl ProbeState {
+    #[allow(dead_code)]
     pub fn url_history(&self, name: &str, url: &str) -> Value {
         self.history
             .lock()
@@ -72,6 +74,7 @@ impl ProbeState {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn reset_network(
         &self,
         resolver: Arc<dyn Resolver>,
@@ -82,6 +85,7 @@ impl ProbeState {
         self.full_budget_attempts.lock().clear();
     }
 
+    #[allow(dead_code)]
     pub fn decorate(&self, name: &str, object: &mut Value) {
         let histories = self.history.lock();
         let Some(history) = histories.get(name) else {
@@ -135,6 +139,7 @@ impl ProbeState {
         );
     }
 
+    #[allow(dead_code)]
     fn order_members(&self, indices: &mut [usize], members: &[String], query: &ProbeQuery) {
         let attempts = self.full_budget_attempts.lock();
         indices.sort_by_key(|&index| {
@@ -278,6 +283,7 @@ impl ProbeQuery {
     }
 }
 
+#[allow(dead_code)]
 pub async fn probe(
     runtime: &ControlRuntime,
     generation: &Generation,
@@ -310,6 +316,7 @@ pub async fn probe(
     .await
 }
 
+#[allow(dead_code)]
 pub async fn probe_group(
     runtime: &ControlRuntime,
     generation: &Generation,
@@ -388,6 +395,7 @@ pub async fn probe_group(
     }
 }
 
+#[allow(dead_code)]
 async fn acquire_probe(
     runtime: &ControlRuntime,
     deadline: tokio::time::Instant,
@@ -421,6 +429,7 @@ fn with_probe_epoch<T>(
 }
 
 enum ProbeKind<'a> {
+    #[allow(dead_code)]
     Request { queued: bool },
     Automatic(&'a super::url_test::AutomaticGroup),
 }

@@ -142,6 +142,7 @@ impl NetworkTasks {
         self.tracker.close();
     }
 
+    #[allow(dead_code)]
     pub async fn wait(&self) {
         self.tracker.wait().await;
     }
@@ -172,6 +173,7 @@ where
     task
 }
 
+#[allow(dead_code)]
 pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
     let context = NetworkTasks::current();
     async move {

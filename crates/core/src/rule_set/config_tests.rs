@@ -44,9 +44,7 @@ fn source_unions_inline_references_and_policy_order() {
         validated.reload_files,
         [dir.path().join("a.json"), dir.path().join("b.json")]
     );
-    let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
-        panic!("expected server")
-    };
+    let crate::config::ResolvedConfig::Server(server) = &validated.configs[0];
     let rules: Vec<_> = server.rules.iter().collect();
     assert_eq!(rules.len(), 3);
     assert!(matches!(
@@ -91,9 +89,7 @@ fn native_source_groups_compose_and_forward_reference_without_actions() {
         &dir.path().join("config.yaml"),
     )
     .unwrap();
-    let ResolvedConfig::Server(server) = &validated.configs[0] else {
-        panic!()
-    };
+    let ResolvedConfig::Server(server) = &validated.configs[0];
     let rule = server.rules.iter().next().unwrap();
     let predicate = rule.criteria.compiled.as_ref().unwrap();
     for (name, port, expected) in [
@@ -226,9 +222,7 @@ fn source_group_work_budget_counts_repeated_references_and_caller_compositions()
         let result = create_server_configs(serde_json::from_value(json!(configs)).unwrap());
         if copies == 1 {
             let validated = result.unwrap();
-            let ResolvedConfig::Server(server) = &validated.configs[0] else {
-                panic!()
-            };
+            let ResolvedConfig::Server(server) = &validated.configs[0];
             let rule = server.rules.iter().next().unwrap();
             let predicate = rule.criteria.compiled.as_ref().unwrap();
             assert!(!predicate.has_no_resolve_ip());
@@ -498,9 +492,7 @@ async fn each_config_file_anchors_its_own_inline_and_group_sources() {
     let configs = crate::config::load_configs(&files).await.unwrap();
     let validated = create_server_configs(configs).unwrap();
     for (index, name) in ["first.example", "second.example"].into_iter().enumerate() {
-        let crate::config::ResolvedConfig::Server(server) = &validated.configs[index] else {
-            panic!("expected server")
-        };
+        let crate::config::ResolvedConfig::Server(server) = &validated.configs[index];
         let rule = server.rules.iter().next().unwrap();
         assert_eq!(
             rule.criteria

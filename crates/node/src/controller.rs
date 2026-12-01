@@ -662,6 +662,7 @@ impl NodeController {
         if !online.is_empty()
             && let Err(e) = self.client.push_alive(&online).await
         {
+            self.store.restore_online(&online, min_online);
             warn!("[{}] push online IPs: {e:#}", self.tag);
         }
         if self.client.kind == crate::config::PanelType::Xboard {

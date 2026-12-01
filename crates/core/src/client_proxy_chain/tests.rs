@@ -747,9 +747,7 @@ fn compiled_routes_keep_flat_fast_path_and_independent_choice_counters() {
             .unwrap(),
         )
         .unwrap();
-        let ResolvedConfig::Server(server) = configs.configs.remove(0) else {
-            panic!("expected server")
-        };
+        let ResolvedConfig::Server(server) = configs.configs.remove(0);
         let ResolvedRuleActionConfig::Allow { client_chains, .. } =
             server.rules.into_vec().remove(0).action
         else {

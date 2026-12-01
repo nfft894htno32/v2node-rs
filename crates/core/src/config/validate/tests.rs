@@ -163,9 +163,7 @@ async fn tls_walkers_reach_certificates_rules_clients_and_fake_dns_targets() {
         })
         .unwrap();
     assert_eq!(clients, 1);
-    let ResolvedConfig::Server(server) = &validated.configs[0] else {
-        panic!("expected server")
-    };
+    let ResolvedConfig::Server(server) = &validated.configs[0];
     let ResolvedServerProxyConfig::Tls {
         default_tls_target, ..
     } = &server.protocol
@@ -814,8 +812,6 @@ async fn test_validate_config_success() {
 
 #[test]
 fn hop_dependencies_preserve_pool_order_duplicates_and_nested_carriers() {
-    use serde_json::json;
-
     let member = ConfigSelection::GroupName("member".to_owned());
     for hop in [
         ClientChainHop::Single(member.clone()),
@@ -1100,9 +1096,7 @@ async fn test_recursive_certificate_embedding() {
     assert_eq!(load_count, 11);
 
     let validated = create_server_configs(converted_configs).unwrap();
-    let ResolvedConfig::Server(server_config) = &validated.configs[0] else {
-        panic!("expected Config::Server");
-    };
+    let ResolvedConfig::Server(server_config) = &validated.configs[0];
 
     let quic_settings = server_config.quic_settings.as_ref().unwrap();
     assert!(quic_settings.cert.contains("BEGIN CERTIFICATE"));
@@ -1933,9 +1927,8 @@ async fn test_server_dns_with_group_ref() {
 
     // Verify servers is still the group name (not expanded)
     let validated = result.unwrap();
-    if let ResolvedConfig::Server(s) = &validated[0] {
-        assert_eq!(s.dns.as_ref().unwrap().resolved_group(), Some("my-dns"));
-    }
+    let ResolvedConfig::Server(s) = &validated[0];
+    assert_eq!(s.dns.as_ref().unwrap().resolved_group(), Some("my-dns"));
 }
 
 #[tokio::test]
@@ -1993,14 +1986,13 @@ async fn test_server_dns_with_mixed_group_and_url() {
 
     // Verify servers was expanded to an inline group name
     let validated = result.unwrap();
-    if let ResolvedConfig::Server(s) = &validated[0] {
-        let group = s.dns.as_ref().unwrap().resolved_group().unwrap();
-        assert!(
-            group.starts_with("__inline_dns_"),
-            "should be inline group: {}",
-            group
-        );
-    }
+    let ResolvedConfig::Server(s) = &validated[0];
+    let group = s.dns.as_ref().unwrap().resolved_group().unwrap();
+    assert!(
+        group.starts_with("__inline_dns_"),
+        "should be inline group: {}",
+        group
+    );
 }
 
 #[tokio::test]
@@ -2065,14 +2057,13 @@ async fn test_server_dns_with_multiple_group_refs() {
 
     // Verify servers was expanded to an inline group name
     let validated = result.unwrap();
-    if let ResolvedConfig::Server(s) = &validated[0] {
-        let group = s.dns.as_ref().unwrap().resolved_group().unwrap();
-        assert!(
-            group.starts_with("__inline_dns_"),
-            "should be inline group: {}",
-            group
-        );
-    }
+    let ResolvedConfig::Server(s) = &validated[0];
+    let group = s.dns.as_ref().unwrap().resolved_group().unwrap();
+    assert!(
+        group.starts_with("__inline_dns_"),
+        "should be inline group: {}",
+        group
+    );
 }
 
 #[tokio::test]

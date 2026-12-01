@@ -215,6 +215,7 @@ impl Registry {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn listener_addresses(&self) -> Vec<std::net::SocketAddr> {
         let mut addresses = Vec::new();
         for worker in &self.workers {
@@ -312,9 +313,7 @@ fn http_bind_error(source: &Source, address: std::net::SocketAddr, error: io::Er
 
 fn retiring_proxy_covers(configs: &[ResolvedConfig], address: std::net::SocketAddr) -> bool {
     configs.iter().any(|config| {
-        let ResolvedConfig::Server(server) = config else {
-            return false;
-        };
+        let ResolvedConfig::Server(server) = config;
         if server.transport != Transport::Tcp {
             return false;
         }

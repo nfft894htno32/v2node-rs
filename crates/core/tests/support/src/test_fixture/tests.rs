@@ -6,19 +6,15 @@ use tokio::net::TcpListener;
 
 fn fixture(port: u16) -> BuiltFixture {
     BuiltFixture {
-        _tun_route: None,
         _guards: Vec::new(),
         _local_servers: Vec::new(),
         _config_files: Vec::new(),
         _certs: Vec::new(),
-        _tun_handles: Vec::new(),
         entry_ip: "127.0.0.1".into(),
         entry_port: port,
         local_server_ip: Some("127.0.0.1".into()),
         local_server_port: Some(port),
         local_server_protocol: Some(LocalServerProtocol::Http),
-        tun_interface: None,
-        tun_virtual_server_ip: None,
     }
 }
 

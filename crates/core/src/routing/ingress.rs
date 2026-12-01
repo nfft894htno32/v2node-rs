@@ -65,6 +65,7 @@ pub(crate) fn classify_target(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn connect_udp_packet(
     selector: &ClientProxySelector,
     destination: NetLocation,

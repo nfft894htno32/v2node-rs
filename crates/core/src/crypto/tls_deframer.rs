@@ -26,6 +26,7 @@ const TLS_RECORD_HEADER_SIZE: usize = 5;
 const MAX_TLS_CIPHERTEXT_LEN: usize = 16384 + 2048; // 18,432 bytes (TLS 1.2 limit)
 
 /// Maximum TLS record size (ciphertext + header)
+#[allow(dead_code)]
 pub const TLS_MAX_RECORD_SIZE: usize = MAX_TLS_CIPHERTEXT_LEN + TLS_RECORD_HEADER_SIZE;
 
 /// TLS protocol versions we expect (0x0303 = TLS 1.2 for compatibility)

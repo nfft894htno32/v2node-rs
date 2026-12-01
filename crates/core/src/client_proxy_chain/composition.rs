@@ -156,6 +156,7 @@ impl Composition {
     pub(super) fn may_connect_directly(&self) -> bool {
         self.root.may_connect_directly()
     }
+    #[allow(dead_code)]
     pub(super) fn record_demand(&self) {
         if crate::control::url_test::is_background() {
             return;
@@ -421,6 +422,7 @@ impl Node {
             }),
         }
     }
+    #[allow(dead_code)]
     fn record_demand(&self, selection: Option<&SelectionView>) {
         match self {
             Self::Client(leaf) => {
@@ -576,9 +578,7 @@ mod tests {
         }));
         let mut validated =
             crate::config::create_server_configs(serde_json::from_value(config).unwrap()).unwrap();
-        let ResolvedConfig::Server(server) = &validated.configs[0] else {
-            panic!()
-        };
+        let ResolvedConfig::Server(server) = &validated.configs[0];
         let ResolvedRuleActionConfig::Allow { client_chains, .. } =
             &server.rules.iter().next().unwrap().action
         else {

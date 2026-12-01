@@ -244,7 +244,7 @@ async fn global_only_byte_cap_preserves_reordered_headroom() {
 
 #[tokio::test]
 async fn global_only_byte_cap_recovers_after_destination_stall() {
-    let mut state = service_with_limits(XhttpLimits {
+    let state = service_with_limits(XhttpLimits {
         max_buffered_bytes: Some(8 * 1024 * 1024),
         ..XhttpLimits::default()
     });
@@ -1097,7 +1097,7 @@ async fn rejected_requests_preserve_h2_h3_sibling_downloads() {
 async fn session_teardown_errors_preserve_sibling_downloads_on_another_carrier() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for version in [XhttpVersion::H2, XhttpVersion::H3] {
-            let mut state = service();
+            let state = service();
             {
                 let mut config = state.config_mut();
                 config.matching_headers = [("x-token".into(), "secret".into())].into();
@@ -1283,7 +1283,7 @@ async fn known_path_errors_return_http_responses_and_release_resources() {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 StatusCode::SERVICE_UNAVAILABLE,
             ] {
-                let mut state = service();
+                let state = service();
                 {
                     let mut config = state.config_mut();
                     config.host = Some("localhost".into());
@@ -2382,7 +2382,7 @@ async fn live_packet_request_limit_applies_across_carriers() {
 async fn far_packet_timeout_releases_a_single_stream_carrier() {
     for version in [XhttpVersion::H1, XhttpVersion::H2, XhttpVersion::H3] {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let mut state = service();
+            let state = service();
             {
                 let mut guard = state.config_mut();
                 let limits = &mut guard.limits;

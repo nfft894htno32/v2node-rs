@@ -12,6 +12,7 @@ use crate::async_stream::{AsyncPing, AsyncStream};
 /// H2 stream for multiplexed connections.
 /// The connection driver is managed by NaiveServerSession and stays alive
 /// as long as any stream is active.
+#[allow(dead_code)]
 pub struct H2MultiStream {
     send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
@@ -22,10 +23,12 @@ pub struct H2MultiStream {
 }
 
 impl H2MultiStream {
+    #[allow(dead_code)]
     fn map_error(&self, label: &'static str, error: h2::Error) -> io::Error {
         io::Error::other(format!("{label}: {error}"))
     }
 
+    #[allow(dead_code)]
     pub fn new(send: h2::SendStream<Bytes>, recv: h2::RecvStream) -> Self {
         Self {
             send,

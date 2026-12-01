@@ -40,6 +40,7 @@ impl<K: Eq + Hash + Clone> UdpFragments<K> {
         self.bytes = self.packets.values().map(|packet| packet.bytes).sum();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
         self.packets.retain(|key, _| keep(key));
         self.bytes = self.packets.values().map(|packet| packet.bytes).sum();

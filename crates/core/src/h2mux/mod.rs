@@ -35,7 +35,7 @@ mod h2mux_stream;
 
 // Re-exports for external use
 pub use h2mux_client_handler::H2MuxClientHandler;
-pub use h2mux_server_session::{handle_h2mux_session, handle_h2mux_session_live};
+pub use h2mux_server_session::handle_h2mux_session_live;
 
 // Reserved for future use (e.g., session pooling, direct stream access)
 #[allow(unused_imports)]

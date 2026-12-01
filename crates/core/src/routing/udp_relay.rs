@@ -33,6 +33,7 @@ pub struct UdpRelay {
 }
 
 impl UdpRelay {
+    #[allow(dead_code)]
     pub fn new(
         selector: impl Into<SelectorSource>,
         resolver: Arc<dyn Resolver>,
@@ -41,6 +42,7 @@ impl UdpRelay {
         Self::new_with_meter(selector, resolver, peer, None)
     }
 
+    #[allow(dead_code)]
     pub fn new_with_meter(
         selector: impl Into<SelectorSource>,
         resolver: Arc<dyn Resolver>,
@@ -88,11 +90,6 @@ impl UdpRelay {
 
     pub fn idle_for(&self) -> std::time::Duration {
         self.last_activity.lock().elapsed()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn abort_for_test(&self) {
-        self.task.abort();
     }
 
     pub fn send_to(&self, data: Bytes, target: NetLocation) -> io::Result<()> {

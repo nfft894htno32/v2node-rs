@@ -641,6 +641,42 @@ impl UserStore {
         self.take_online_above(0)
     }
 
+    /// Restores drained online IPs after a failed `/alive` push so active devices
+    /// are retried on the next reporting window without distorting `device_limit`.
+    pub fn restore_online(&self, online: &HashMap<i64, Vec<String>>, min_online_bytes: u64) {
+        if online.is_empty() {
+            return;
+        }
+        let index = self.index.load();
+        let mut by_uid: HashMap<i64, Vec<&Arc<User>>> = HashMap::new();
+        for user in index.by_uuid.values() {
+            by_uid.entry(user.uid).or_default().push(user);
+        }
+        let mut previous = self.previous_online.lock();
+        for (&uid, ip_strs) in online {
+            let Some(users) = by_uid.get(&uid) else {
+                continue;
+            };
+            let parsed_ips: Vec<IpAddr> = ip_strs
+                .iter()
+                .filter_map(|s| s.parse::<IpAddr>().ok().map(canonical_ip))
+                .collect();
+            if parsed_ips.is_empty() {
+                continue;
+            }
+            for user in users {
+                if min_online_bytes > 0 {
+                    user.window_bytes.fetch_max(min_online_bytes, Ordering::Relaxed);
+                }
+                let mut user_online = user.online.lock();
+                for &ip in &parsed_ips {
+                    previous.remove(&(uid, ip));
+                    user_online.entry(ip).or_insert(true);
+                }
+            }
+        }
+    }
+
     /// Closes the live connections of `uid` while keeping the user (fresh counters object).
     pub fn kick(&self, uid: i64) -> bool {
         let _guard = self.sync_lock.lock();
@@ -1157,5 +1193,30 @@ mod tests {
         }
         assert!(u.reserve(125_000).is_none());
         assert!(u.reserve(1_000).is_some());
+    }
+
+    #[test]
+    fn restore_online_preserves_ips_above_min_and_respects_device_limit() {
+        let store = UserStore::new("restore-online");
+        store.sync(&[spec(1, A, 0, 1)]);
+        let u = store.find_by_password(A).unwrap();
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+        assert!(store.admit(&u, Some(ip1)));
+        u.add_up(1500);
+
+        let drained = store.take_online_above(1000);
+        assert_eq!(drained.get(&1).map(Vec::as_slice), Some(&[ip1.to_string()][..]));
+
+        // Simulate push_alive failure -> restore online IPs with min_online_bytes = 1000.
+        store.restore_online(&drained, 1000);
+
+        // Device limit = 1 must still admit ip1 and block ip2.
+        assert!(store.admit(&u, Some(ip1)));
+        assert!(!store.admit(&u, Some(ip2)));
+
+        // Next window with 0 new bytes still reports ip1!
+        let retried = store.take_online_above(1000);
+        assert_eq!(retried.get(&1).map(Vec::as_slice), Some(&[ip1.to_string()][..]));
     }
 }

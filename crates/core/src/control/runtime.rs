@@ -19,6 +19,7 @@ pub struct ControlConfig {
     pub cache_file_path: Option<std::path::PathBuf>,
 }
 
+#[allow(dead_code)]
 pub struct Generation {
     pub id: u64,
     pub catalog: Catalog,
@@ -27,6 +28,7 @@ pub struct Generation {
     pub leaf_udp_support: std::collections::HashMap<String, bool>,
 }
 
+#[allow(dead_code)]
 pub struct ControlRuntime {
     pub config: ControlConfig,
     pub flows: Arc<FlowRegistry>,
@@ -162,6 +164,7 @@ impl ControlRuntime {
     pub fn generation(&self) -> io::Result<Arc<Generation>> {
         self.active.read().clone().ok_or_else(unavailable)
     }
+    #[allow(dead_code)]
     pub async fn select(&self, generation: u64, group: String, member: String) -> io::Result<()> {
         let permit = self
             .selections

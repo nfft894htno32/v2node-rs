@@ -254,9 +254,7 @@ mod tests {
         let mut validated = crate::config::create_server_configs(configs).unwrap();
         let registry = Arc::new(FlowRegistry::default());
         let projected = attach(&mut validated, 1, Some(registry)).unwrap();
-        let ResolvedConfig::Server(server) = &validated.configs[0] else {
-            panic!()
-        };
+        let ResolvedConfig::Server(server) = &validated.configs[0];
         let payloads = [
             json!({"masks": "example.com"}).to_string(),
             conditions.to_string(),
@@ -332,9 +330,7 @@ mod tests {
         }
         let registry = Arc::new(FlowRegistry::default());
         let projection = attach(&mut validated, 1, Some(registry.clone())).unwrap();
-        let ResolvedConfig::Server(server) = &validated.configs[0] else {
-            panic!()
-        };
+        let ResolvedConfig::Server(server) = &validated.configs[0];
         let rule = server.rules.iter().next().unwrap();
         let description = rule.criteria.description.as_ref().unwrap();
         let guard = description.context.as_ref().unwrap().register(
@@ -376,9 +372,7 @@ mod tests {
         let rules = attach(&mut validated, 1, None).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0]["proxy"], "DIRECT");
-        let ResolvedConfig::Server(server) = &validated.configs[0] else {
-            panic!()
-        };
+        let ResolvedConfig::Server(server) = &validated.configs[0];
         let rule = server.rules.iter().next().unwrap();
         assert!(
             rule.criteria
@@ -410,9 +404,7 @@ mod tests {
         assert_eq!(rules[1]["shoes"]["inherited"], true);
         assert_eq!(rules[1]["proxy"], "DIRECT");
         assert_eq!(rules[2]["proxy"], "REJECT");
-        let ResolvedConfig::Server(server) = &validated.configs[0] else {
-            panic!()
-        };
+        let ResolvedConfig::Server(server) = &validated.configs[0];
         let ResolvedServerProxyConfig::Websocket { targets } = &server.protocol else {
             panic!()
         };

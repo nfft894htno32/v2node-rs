@@ -8,6 +8,7 @@ use md5::{Digest, Md5};
 use rand::RngExt;
 use std::sync::Arc;
 
+#[allow(dead_code)]
 pub(super) type SharedPadding = Arc<parking_lot::RwLock<Arc<PaddingFactory>>>;
 
 #[cfg(test)]

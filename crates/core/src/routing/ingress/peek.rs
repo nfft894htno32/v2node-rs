@@ -23,6 +23,7 @@ impl<S: AsyncMessageStream> PeekMessageStream<S> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn peek(&mut self) -> io::Result<Option<crate::rules::Protocol>> {
         Ok(self.peek_sniff().await?.protocol)
     }

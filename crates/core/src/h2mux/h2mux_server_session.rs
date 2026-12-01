@@ -381,6 +381,7 @@ where
 ///
 /// This function is called when a protocol handler detects the h2mux magic address.
 /// It reads the session header, sets up HTTP/2, and handles each multiplexed stream.
+#[allow(dead_code)]
 pub async fn handle_h2mux_session<S>(
     stream: S,
     initial_data: Option<Box<[u8]>>,

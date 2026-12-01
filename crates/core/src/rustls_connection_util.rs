@@ -37,6 +37,7 @@ pub fn feed_rustls_server_connection(
     Ok(())
 }
 
+#[allow(dead_code)]
 #[inline]
 pub fn feed_rustls_client_connection(
     connection: &mut rustls::ClientConnection,

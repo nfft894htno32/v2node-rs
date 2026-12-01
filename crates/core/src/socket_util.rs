@@ -258,6 +258,7 @@ pub fn new_tcp_listener(
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
 
+    #[cfg_attr(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")), allow(unused_variables))]
     if let Some(ref interface) = bind_interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         socket.bind_device(Some(interface.as_bytes()))?;

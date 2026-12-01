@@ -93,11 +93,6 @@ parse_sha256_file() {
     local count="${#entry_hashes[@]}"
     [[ $count -gt 0 ]] || die "empty SHA256 checksum file: $file"
 
-    if [[ $count -eq 1 ]]; then
-        printf '%s\n' "${entry_hashes[0]}"
-        return 0
-    fi
-
     local expected_base=""
     if [[ -n "$expected_name" ]]; then
         expected_base="$(basename -- "${expected_name#./}")"
