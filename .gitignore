@@ -6,3 +6,4 @@
 .DS_Store
 /docs/research
 __pycache__/
+/target-e2e
