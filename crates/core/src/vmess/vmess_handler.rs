@@ -22,18 +22,23 @@ use super::fnv1a::Fnv1aHasher;
 use super::md5::{compute_md5, create_chacha_key};
 use super::nonce::{SingleUseNonce, VmessNonceSequence};
 use super::vmess_stream::VmessStream;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
 use crate::address::{Address, NetLocation};
-use crate::async_stream::AsyncStream;
+use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::client_proxy_selector::{
     ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
 };
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session_live};
+use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::util::allocate_vec;
 use crate::uuid_util::parse_uuid;
 use crate::xudp::XudpMessageStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const TAG_LEN: usize = 16;
 pub(super) const AUTH_ID_TIME_WINDOW_SECS: u64 = 120;
@@ -486,12 +491,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
         let response_authentication_v = fixed_header[33];
         let option = fixed_header[34];
 
-        if option & 0x01 != 0x01 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Standard format data stream was not requested",
-            ));
-        }
+        let chunked = option & 0x01 == 0x01;
 
         if option & 0x10 == 0x10 {
             return Err(std::io::Error::new(
@@ -529,6 +529,23 @@ impl TcpServerHandler for VmessTcpServerHandler {
                 ));
             }
         };
+
+        if !chunked {
+            // sing-box VMess "security": "zero" (and "auto" over TLS) clears OptionChunkStream (0x01)
+            // when cipher is None, sending raw unchunked payload bytes after the AEAD header.
+            if requested_data_cipher != DataCipher::None || option != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Standard format data stream was not requested",
+                ));
+            }
+            if command != COMMAND_TCP {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Unchunked VMess stream is only supported for TCP",
+                ));
+            }
+        }
 
         if self.data_cipher != DataCipher::Any && requested_data_cipher != self.data_cipher {
             return Err(std::io::Error::new(
@@ -696,6 +713,45 @@ impl TcpServerHandler for VmessTcpServerHandler {
                     })));
                 }
 
+                if !chunked {
+                    let wrapped: Box<dyn AsyncStream> =
+                        match stream_reader.unparsed_data_owned() {
+                            Some(unparsed) => Box::new(PrependStream::new(server_stream, Some(unparsed))),
+                            None => server_stream,
+                        };
+                    let stream = Box::new(VmessZeroStream::new(wrapped, prefix_bytes));
+                    if let Address::Hostname(host) = remote_location.address()
+                        && host == MUX_DESTINATION_HOST
+                        && remote_location.port() == MUX_DESTINATION_PORT
+                    {
+                        let proxy_selector = self.selector_source();
+                        let resolver = self.resolver_source();
+                        let udp_enabled = self.udp_enabled;
+                        return Ok(TcpServerSetupResult::Session(Box::pin(async move {
+                            if let Err(e) = handle_h2mux_session_live(
+                                stream,
+                                None,
+                                udp_enabled,
+                                proxy_selector,
+                                resolver,
+                            )
+                            .await
+                            {
+                                log::debug!("VMess h2mux session ended: {}", e);
+                            }
+                        })));
+                    }
+                    return Ok(TcpServerSetupResult::TcpForward {
+                        remote_location,
+                        stream,
+                        need_initial_flush: false,
+                        connection_success_response: None,
+                        connection_failure_response: None,
+                        initial_remote_data: None,
+                        proxy_selector: self.proxy_selector.clone(),
+                    });
+                }
+
                 let mut vmess_stream = VmessStream::new(
                     server_stream,
                     false, // is_udp = false
@@ -801,6 +857,95 @@ impl TcpServerHandler for VmessTcpServerHandler {
                 format!("Unknown requested protocol: {unknown_protocol_type}"),
             )),
         }
+    }
+}
+
+/// Unchunked VMess "zero" cipher stream: lazily writes the AEAD response header before raw bytes.
+struct VmessZeroStream {
+    inner: Box<dyn AsyncStream>,
+    pending_prefix: Option<BytesMut>,
+    prefix_offset: usize,
+}
+
+impl VmessZeroStream {
+    fn new(inner: Box<dyn AsyncStream>, prefix: BytesMut) -> Self {
+        Self {
+            inner,
+            pending_prefix: if prefix.is_empty() { None } else { Some(prefix) },
+            prefix_offset: 0,
+        }
+    }
+
+    fn poll_flush_prefix(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while let Some(prefix) = self.pending_prefix.as_ref() {
+            if self.prefix_offset >= prefix.len() {
+                self.pending_prefix = None;
+                self.prefix_offset = 0;
+                break;
+            }
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &prefix[self.prefix_offset..]))?;
+            if n == 0 {
+                return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::WriteZero)));
+            }
+            self.prefix_offset += n;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for VmessZeroStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for VmessZeroStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        ready!(self.poll_flush_prefix(cx))?;
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(self.poll_flush_prefix(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(self.poll_flush_prefix(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncPing for VmessZeroStream {
+    fn supports_ping(&self) -> bool {
+        self.inner.supports_ping()
+    }
+
+    fn poll_write_ping(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
+        Pin::new(&mut self.inner).poll_write_ping(cx)
+    }
+}
+
+impl AsyncStream for VmessZeroStream {
+    fn flow(&self) -> Option<&Arc<crate::control::flows::FlowEntry>> {
+        self.inner.flow()
+    }
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.peer_addr()
+    }
+    fn preferred_write_size(&self) -> Option<std::num::NonZeroUsize> {
+        self.inner.preferred_write_size()
     }
 }
 
@@ -1065,5 +1210,27 @@ mod header_tests {
         assert!(store.take_online().is_empty());
 
         crate::tunnix::unregister_store_if_same(&placeholder, &store);
+    }
+
+    #[tokio::test]
+    async fn zero_stream_prepends_response_header_and_forwards_unchunked_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let (client, server) = tokio::io::duplex(256);
+        let prepend = Box::new(PrependStream::new(server, Some(b"hello ".to_vec().into_boxed_slice())));
+        let mut zero = VmessZeroStream::new(prepend, BytesMut::from(&b"HDR:"[..]));
+        let (mut cr, mut cw) = tokio::io::split(client);
+        cw.write_all(b"world").await.unwrap();
+        cw.shutdown().await.unwrap();
+
+        let mut req = String::new();
+        zero.read_to_string(&mut req).await.unwrap();
+        assert_eq!(req, "hello world");
+
+        zero.write_all(b"HTTP/1.1 200 OK").await.unwrap();
+        zero.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        cr.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"HDR:HTTP/1.1 200 OK");
     }
 }

@@ -688,6 +688,38 @@ fn create_vision_vless_config(
     })
 }
 
+fn resolve_tls_alpn(
+    protocol: &ResolvedServerProxyConfig,
+    alpn_protocols: NoneOrSome<String>,
+) -> std::io::Result<Vec<String>> {
+    if matches!(protocol, ResolvedServerProxyConfig::Naiveproxy { .. }) {
+        let naive_alpn = vec!["h2".to_string(), "http/1.1".to_string()];
+        let user_alpn = alpn_protocols.into_vec();
+        if user_alpn != naive_alpn {
+            log::warn!(
+                "NaiveProxy requires ALPN [\"h2\", \"http/1.1\"], ignoring user-specified {:?}",
+                user_alpn
+            );
+        }
+        return Ok(naive_alpn);
+    }
+    if let ResolvedServerProxyConfig::Xhttp(config) = protocol {
+        return config.tls_alpn(&alpn_protocols);
+    }
+    let needs_h2 = matches!(protocol, ResolvedServerProxyConfig::Http2 { .. })
+        || matches!(
+            protocol,
+            ResolvedServerProxyConfig::Websocket { targets }
+                if targets
+                    .iter()
+                    .all(|t| t.mode == crate::config::WebsocketMode::Grpc)
+        );
+    if needs_h2 && alpn_protocols.is_unspecified() {
+        return Ok(vec!["h2".to_string()]);
+    }
+    Ok(alpn_protocols.into_vec())
+}
+
 fn create_tls_server_target(
     tls_server_config: ResolvedTlsServerConfig,
     client_proxy_selector: &Arc<ClientProxySelector>,
@@ -728,27 +760,7 @@ fn create_tls_server_target(
         .map(|cert| cert.as_bytes().to_vec())
         .collect();
 
-    // For NaiveProxy, hardcode ALPN to h2 and http/1.1
-    let is_naive = matches!(protocol, ResolvedServerProxyConfig::Naiveproxy { .. });
-    let effective_alpn: Vec<String> = if is_naive {
-        let naive_alpn = vec!["h2".to_string(), "http/1.1".to_string()];
-        let user_alpn = alpn_protocols.into_vec();
-        if user_alpn != naive_alpn {
-            log::warn!(
-                "NaiveProxy requires ALPN [\"h2\", \"http/1.1\"], ignoring user-specified {:?}",
-                user_alpn
-            );
-        }
-        naive_alpn
-    } else if let ResolvedServerProxyConfig::Xhttp(config) = &protocol {
-        config.tls_alpn(&alpn_protocols)?
-    } else if matches!(protocol, ResolvedServerProxyConfig::Http2 { .. })
-        && alpn_protocols.is_unspecified()
-    {
-        vec!["h2".to_string()]
-    } else {
-        alpn_protocols.into_vec()
-    };
+    let effective_alpn = resolve_tls_alpn(&protocol, alpn_protocols)?;
 
     let mut server_config = crate::rustls_config_util::try_create_server_config_with_source(
         &cert_bytes,
@@ -1216,5 +1228,33 @@ mod tests {
             assert_eq!(error.to_string(), expected_message);
             assert!(!error.to_string().contains("do-not-log"));
         }
+    }
+
+    #[test]
+    fn grpc_tls_defaults_unspecified_alpn_to_h2() {
+        let grpc_proto: ResolvedServerProxyConfig = crate::config::test_support::from_json(json!({
+            "type": "websocket",
+            "targets": [{"matching_path": "svc", "mode": "grpc", "protocol": {"type": "http"}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_tls_alpn(&grpc_proto, NoneOrSome::Unspecified).unwrap(),
+            vec!["h2".to_string()]
+        );
+        assert_eq!(
+            resolve_tls_alpn(&grpc_proto, NoneOrSome::One("http/1.1".into())).unwrap(),
+            vec!["http/1.1".to_string()]
+        );
+
+        let ws_proto: ResolvedServerProxyConfig = crate::config::test_support::from_json(json!({
+            "type": "websocket",
+            "targets": [{"matching_path": "/ws", "mode": "websocket", "protocol": {"type": "http"}}]
+        }))
+        .unwrap();
+        assert!(
+            resolve_tls_alpn(&ws_proto, NoneOrSome::Unspecified)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
