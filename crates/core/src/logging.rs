@@ -209,11 +209,11 @@ pub fn init_multi_logger(
 pub fn parse_log_level(s: &str) -> Option<LevelFilter> {
     match s.to_lowercase().as_str() {
         "error" => Some(LevelFilter::Error),
-        "warn" => Some(LevelFilter::Warn),
+        "warn" | "warning" => Some(LevelFilter::Warn),
         "info" => Some(LevelFilter::Info),
         "debug" => Some(LevelFilter::Debug),
         "trace" => Some(LevelFilter::Trace),
-        "off" => Some(LevelFilter::Off),
+        "off" | "none" => Some(LevelFilter::Off),
         _ => None,
     }
 }
@@ -512,6 +512,14 @@ mod tests {
     fn matches_no_directives() {
         let logger = logger_from(vec![]);
         assert!(!logger.matches(Level::Error, "shoes"));
+    }
+
+    #[test]
+    fn parse_log_level_accepts_v2node_aliases() {
+        assert_eq!(parse_log_level("warning"), Some(LevelFilter::Warn));
+        assert_eq!(parse_log_level("WARNING"), Some(LevelFilter::Warn));
+        assert_eq!(parse_log_level("none"), Some(LevelFilter::Off));
+        assert_eq!(parse_log_level("None"), Some(LevelFilter::Off));
     }
 }
 #[cfg(test)]
