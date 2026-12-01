@@ -2118,3 +2118,104 @@ async fn test_server_dns_unknown_group_ref() {
         err
     );
 }
+
+#[tokio::test]
+async fn test_http2_and_tcp_http_obfs_header_validation() {
+    use std::collections::BTreeMap;
+
+    use crate::address::NetLocationPortRange;
+    use crate::config::types::transport::BindLocation;
+
+    let make_server = |protocol: ServerProxyConfig| {
+        vec![Config::Server(ServerConfig {
+            name: None,
+            sniff: false,
+            route_only: false,
+            bind_location: BindLocation::Address(OneOrSome::One(
+                NetLocationPortRange::new(
+                    crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+                    vec![8443],
+                )
+                .unwrap(),
+            )),
+            protocol,
+            transport: Transport::Tcp,
+            tcp_settings: None,
+            quic_settings: None,
+            rules: direct_allow_rule(),
+            dns: None,
+        })]
+    };
+    let inner = || {
+        Box::new(ServerProxyConfig::Socks {
+            username: None,
+            password: None,
+            udp_enabled: false,
+        })
+    };
+
+    // Valid headers (including explicit empty value) pass
+    assert!(
+        validate_configs_test(make_server(ServerProxyConfig::Http2 {
+            path: "/h2".to_string(),
+            hosts: vec!["h2.example.com".to_string()],
+            headers: BTreeMap::from([
+                ("X-Resp".to_string(), "ok".to_string()),
+                ("X-Empty".to_string(), String::new()),
+            ]),
+            trusted_x_forwarded_for: vec![],
+            protocol: inner(),
+        }))
+        .await
+        .is_ok()
+    );
+    assert!(
+        validate_configs_test(make_server(ServerProxyConfig::TcpHttpObfs {
+            paths: vec!["/obfs".to_string()],
+            host: Some("obfs.example.com".to_string()),
+            response_headers: BTreeMap::from([
+                ("X-Resp".to_string(), "ok".to_string()),
+                ("X-Empty".to_string(), String::new()),
+            ]),
+            protocol: inner(),
+        }))
+        .await
+        .is_ok()
+    );
+
+    // Invalid names, CRLF values, and case-insensitive duplicates fail
+    for bad in [
+        BTreeMap::from([(String::new(), "v".to_string())]),
+        BTreeMap::from([("bad name".to_string(), "v".to_string())]),
+        BTreeMap::from([("X-Bad".to_string(), "a\r\nb".to_string())]),
+        BTreeMap::from([("X-Bad".to_string(), "a\0b".to_string())]),
+        BTreeMap::from([
+            ("x-resp".to_string(), "v1".to_string()),
+            ("X-Resp".to_string(), "v2".to_string()),
+        ]),
+    ] {
+        assert!(
+            validate_configs_test(make_server(ServerProxyConfig::Http2 {
+                path: "/h2".to_string(),
+                hosts: vec![],
+                headers: bad.clone(),
+                trusted_x_forwarded_for: vec![],
+                protocol: inner(),
+            }))
+            .await
+            .is_err(),
+            "Http2 should reject {bad:?}"
+        );
+        assert!(
+            validate_configs_test(make_server(ServerProxyConfig::TcpHttpObfs {
+                paths: vec!["/obfs".to_string()],
+                host: None,
+                response_headers: bad.clone(),
+                protocol: inner(),
+            }))
+            .await
+            .is_err(),
+            "TcpHttpObfs should reject {bad:?}"
+        );
+    }
+}

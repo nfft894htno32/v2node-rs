@@ -709,3 +709,12 @@ fn reality_separate_and_observed_trailing_record_without_mldsa() {
         }
     }
 }
+
+#[test]
+fn reality_ip_dest_handshake_succeeds() {
+    for dest_addr in ["127.0.0.1:443", "[::1]:443"] {
+        let (cc, mut sc) = configs(CipherSuite::AES_128_GCM_SHA256);
+        sc.dest = crate::address::NetLocation::from_str(dest_addr, None).unwrap();
+        handshake(cc, sc, RealityGroup::X25519, target_records, 1);
+    }
+}

@@ -103,21 +103,18 @@ impl AuthenticatedClientHello {
                 error => tls_error(error),
             })?
             .with_flight_plan(plan);
-        let hostname = match self.config.dest.address() {
-            Address::Hostname(hostname) => hostname,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "REALITY requires a hostname destination",
-                ));
-            }
+        let dest_subject = match self.config.dest.address() {
+            Address::Hostname(hostname) => hostname.clone(),
+            Address::Ipv4(ip) => ip.to_string(),
+            Address::Ipv6(ip) => ip.to_string(),
         };
         let mldsa = self
             .config
             .mldsa65_key
             .as_deref()
             .map(|key| (key, hello, prepared.server_hello()));
-        let (certificate, key) = generate_hmac_certificate(&self.auth_key, hostname, mldsa)?;
+        let (certificate, key) =
+            generate_hmac_certificate(&self.auth_key, &dest_subject, mldsa)?;
         let key = rustls::sign::CertifiedKey::new(
             vec![certificate.der().clone()],
             Arc::new(RealitySigningKey::new(key)),

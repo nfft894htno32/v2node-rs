@@ -79,7 +79,12 @@ pub fn generate_tokenish_padding(target_huffman_bytes: usize) -> String {
 }
 
 pub fn generate_padding(config: &ResolvedXhttpServerConfig) -> String {
-    let len = sample(config.x_padding_bytes.bounds((100, 1000), false).unwrap()) as usize;
+    let len = sample(
+        config
+            .x_padding_bytes
+            .bounds((100, 1000), false)
+            .unwrap_or((100, 1000)),
+    ) as usize;
     if config.x_padding_obfs_mode && config.x_padding_method == XpaddingMethod::Tokenish {
         let p = generate_tokenish_padding(len);
         if p.is_empty() {

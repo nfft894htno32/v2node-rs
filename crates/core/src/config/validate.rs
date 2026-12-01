@@ -1619,6 +1619,34 @@ fn validate_sni(sni: &str) -> std::io::Result<()> {
         })
 }
 
+fn validate_http_header_map(
+    context: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    let mut seen = HashSet::with_capacity(headers.len());
+    for (k, v) in headers {
+        let name = http::header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid {context} header name {k:?}"),
+            )
+        })?;
+        http::HeaderValue::from_str(v).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid {context} header value for {k:?}"),
+            )
+        })?;
+        if !seen.insert(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("duplicate {context} header {k:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_server_certificates(
     cert: &str,
     key: &str,
@@ -1960,6 +1988,7 @@ fn resolve_server_proxy_config(
             response_headers,
             protocol,
         } => {
+            validate_http_header_map("TCP HTTP obfs response", &response_headers)?;
             let protocol = Box::new(resolve_server_proxy_config(
                 *protocol,
                 groups,
@@ -1982,6 +2011,7 @@ fn resolve_server_proxy_config(
             trusted_x_forwarded_for,
             protocol,
         } => {
+            validate_http_header_map("HTTP/2", &headers)?;
             let protocol = Box::new(resolve_server_proxy_config(
                 *protocol,
                 groups,

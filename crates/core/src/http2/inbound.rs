@@ -106,12 +106,14 @@ impl Http2StreamServerHandler {
             };
             let (request, mut respond) = request.map_err(io::Error::other)?;
             if !matches!(*request.method(), http::Method::PUT | http::Method::POST) {
-                let response = http::Response::builder().status(405).body(()).unwrap();
+                let mut response = http::Response::new(());
+                *response.status_mut() = http::StatusCode::METHOD_NOT_ALLOWED;
                 let _ = respond.send_response(response, true);
                 continue;
             }
             if !self.path_matches(request.uri().path()) || !self.host_matches(&request) {
-                let response = http::Response::builder().status(404).body(()).unwrap();
+                let mut response = http::Response::new(());
+                *response.status_mut() = http::StatusCode::NOT_FOUND;
                 let _ = respond.send_response(response, true);
                 continue;
             }
@@ -133,7 +135,16 @@ impl Http2StreamServerHandler {
                     resp_builder = resp_builder.header(k.as_str(), v.as_str());
                 }
             }
-            let response = resp_builder.body(()).unwrap();
+            let response = match resp_builder.body(()) {
+                Ok(response) => response,
+                Err(e) => {
+                    respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid HTTP/2 response header: {e}"),
+                    ));
+                }
+            };
             let send = match respond.send_response(response, false) {
                 Ok(send) => send,
                 Err(_) => continue,
@@ -273,5 +284,46 @@ mod tests {
         drop(send_req);
         conn_task.abort();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http2_inbound_invalid_headers_return_error_without_panic() {
+        for bad_headers in [
+            std::collections::BTreeMap::from([(String::new(), "v".to_string())]),
+            std::collections::BTreeMap::from([("bad name".to_string(), "v".to_string())]),
+            std::collections::BTreeMap::from([("X-Bad".to_string(), "a\r\nb".to_string())]),
+        ] {
+            let handler = Arc::new(Http2StreamServerHandler::new(
+                "/h2path".to_string(),
+                vec!["h2.example.com".to_string()],
+                bad_headers,
+                vec![],
+                Arc::new(InnerEcho),
+                Arc::new(crate::resolver::NativeResolver::new()),
+            ));
+            let (srv, cli) = tokio::io::duplex(16384);
+            let srv_task = tokio::spawn(async move { handler.serve(Box::new(srv)).await });
+
+            let (mut send_req, conn) = h2::client::handshake(cli).await.unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+
+            let req = http::Request::builder()
+                .method("PUT")
+                .uri("https://h2.example.com/h2path")
+                .body(())
+                .unwrap();
+            let (resp_fut, _send_body) = send_req.send_request(req, false).unwrap();
+            assert!(resp_fut.await.is_err());
+
+            let srv_result = srv_task.await.expect("serve task must not panic");
+            assert!(
+                srv_result.is_err(),
+                "invalid response headers must return io::Error"
+            );
+            assert_eq!(srv_result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            conn_task.abort();
+        }
     }
 }

@@ -4,12 +4,16 @@
 //! association (`(SocketAddr, uid)` for Legacy AEAD, `(uid, client_session)`
 //! for SS-2022) gets a `UdpRelay` that applies the listener's routing rules.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
@@ -29,12 +33,14 @@ use tokio_util::sync::CancellationToken;
 use super::users::{User, UserStore};
 use super::{ConnMeter, lookup_store};
 use crate::address::NetLocation;
+use crate::async_stream::{
+    AsyncFlushMessage, AsyncMessageStream, AsyncReadMessage, AsyncWriteMessage,
+};
 use crate::client_proxy_selector::{ClientProxySelector, LiveResolver, LiveSelector};
 use crate::config::{
     BindLocation, ResolvedServerConfig, ResolvedServerProxyConfig, ShadowsocksConfig,
 };
 use crate::resolver::Resolver;
-use crate::routing::udp_relay::UdpRelay;
 use crate::shadowsocks::DefaultKey;
 use crate::shadowsocks::ShadowsocksCipher;
 use crate::shadowsocks::ShadowsocksKey;
@@ -44,7 +50,8 @@ const TAG: usize = 16;
 const DEFAULT_MAX_UDP_SESSIONS: usize = 4096;
 const RECENT_REPLAY_CAP: usize = 4096;
 const RECENT_REPLAY_TTL: Duration = Duration::from_secs(60);
-const WORKER_QUEUE_CAP: usize = 512;
+const WORKER_QUEUE_CAP: usize = 4096;
+const SS_RELAY_QUEUE_SIZE: usize = 4;
 const UPLINK_PACER_CAP: usize = 32;
 const MAX_UDP_DEBT_SECS: f64 = 2.0;
 
@@ -231,14 +238,79 @@ struct Server {
     resolver: LiveResolver,
     sessions: Mutex<SessionTable>,
     recent_replays: Mutex<LruCache<SessionKey, (ReplayWindow, Instant)>>,
+    ecb_enc_cache: Mutex<LruCache<Box<[u8]>, Arc<EncryptingKey>>>,
+}
+
+struct SsRelay {
+    _permit: crate::resources::BudgetPermit,
+    tx: mpsc::Sender<(Bytes, NetLocation)>,
+    rx: Mutex<Option<mpsc::Receiver<(Bytes, NetLocation)>>>,
+    task: Mutex<Option<tokio::task::AbortHandle>>,
+    last_activity: Mutex<Instant>,
+}
+
+impl SsRelay {
+    fn new() -> io::Result<Self> {
+        let permit = crate::resources::try_stream().ok_or_else(crate::resources::exhausted)?;
+        let (tx, rx) = mpsc::channel(SS_RELAY_QUEUE_SIZE);
+        Ok(Self {
+            _permit: permit,
+            tx,
+            rx: Mutex::new(Some(rx)),
+            task: Mutex::new(None),
+            last_activity: Mutex::new(Instant::now()),
+        })
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_activity.lock().elapsed()
+    }
+
+    fn touch(&self) {
+        *self.last_activity.lock() = Instant::now();
+    }
+
+    fn send_to(&self, data: Bytes, target: NetLocation) -> io::Result<()> {
+        if data.len() > crate::udp_fragments::MAX_UDP_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP payload too large",
+            ));
+        }
+        self.touch();
+        match self.tx.try_send((data, target)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "UDP relay closed",
+            )),
+        }
+    }
+
+    fn close(&self) {
+        *self.rx.lock() = None;
+        if let Some(task) = self.task.lock().take() {
+            task.abort();
+        }
+    }
+
+    #[cfg(test)]
+    fn abort_for_test(&self) {
+        self.close();
+    }
+}
+
+impl Drop for SsRelay {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 struct Session {
-    relay: Arc<UdpRelay>,
+    relay: SsRelay,
     client: Mutex<SocketAddr>,
     meter: Arc<ConnMeter>,
     cancel: CancellationToken,
-    task: Mutex<Option<tokio::task::AbortHandle>>,
     uplink_tx: Mutex<Option<mpsc::Sender<PacerMsg>>>,
     uplink_task: Mutex<Option<tokio::task::AbortHandle>>,
     replay: Option<Mutex<ReplayWindow>>,
@@ -248,9 +320,7 @@ struct Session {
 impl Session {
     fn close(&self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.lock().take() {
-            task.abort();
-        }
+        self.relay.close();
         if let Some(pacer) = self.uplink_task.lock().take() {
             pacer.abort();
         }
@@ -555,7 +625,23 @@ impl Server {
             recent_replays: Mutex::new(LruCache::new(
                 NonZeroUsize::new(RECENT_REPLAY_CAP).unwrap(),
             )),
+            ecb_enc_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(max_sessions.max(DEFAULT_MAX_UDP_SESSIONS)).unwrap(),
+            )),
         }
+    }
+
+    fn get_or_build_ecb_enc(&self, upsk: &[u8]) -> io::Result<Arc<EncryptingKey>> {
+        if let Some(cached) = self.ecb_enc_cache.lock().get(upsk).cloned() {
+            return Ok(cached);
+        }
+        let enc = Arc::new(aes_ecb_encryptor(upsk)?);
+        let mut cache = self.ecb_enc_cache.lock();
+        if let Some(cached) = cache.get(upsk).cloned() {
+            return Ok(cached);
+        }
+        cache.put(Box::from(upsk), enc.clone());
+        Ok(enc)
     }
 
     fn stash_replay(&self, key: SessionKey, session: &Session) {
@@ -745,7 +831,7 @@ impl Server {
                     crate::uot::socks_addr::parse_socks_packet_address(&data[start..])?
                         .ok_or_else(|| invalid("bad address"))?;
                 let payload = data[start + used..].to_vec();
-                let ecb_enc = Arc::new(aes_ecb_encryptor(&upsk)?);
+                let ecb_enc = self.get_or_build_ecb_enc(&upsk)?;
                 let uid = user.as_ref().map(|u| u.uid);
                 Ok(DecodedPacket {
                     key: SessionKey::Ss2022 {
@@ -856,59 +942,31 @@ impl Server {
     }
 
     fn spawn_reply_task(self: &Arc<Self>, session: &Arc<Session>) {
+        let Some(rx) = session.relay.rx.lock().take() else {
+            return;
+        };
         let server_weak = Arc::downgrade(self);
         let weak = Arc::downgrade(session);
-        let relay = session.relay.clone();
+        let selector = self.selector.clone();
+        let resolver = self.resolver.clone();
+        let peer = *session.client.lock();
+        let meter = session.meter.clone();
         let cancel = session.cancel.clone();
-        let task = crate::network_tasks::spawn(async move {
-            loop {
-                let res = tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    res = relay.recv() => res,
-                };
-                let Ok((data, src)) = res else {
-                    return;
-                };
-                let Some(session) = weak.upgrade() else {
-                    return;
-                };
-                if session.meter.is_revoked() {
-                    return;
-                }
-                let payload_len = data.len();
-                if let Some(user) = session.meter.user() {
-                    match user.reserve_bounded(payload_len, MAX_UDP_DEBT_SECS) {
-                        Err(()) => continue,
-                        Ok(Some(wait)) => {
-                            tokio::select! {
-                                _ = cancel.cancelled() => {
-                                    user.refund(payload_len);
-                                    return;
-                                }
-                                _ = tokio::time::sleep(wait) => {}
-                            }
-                        }
-                        Ok(None) => {}
-                    }
-                }
-                let Some(server) = server_weak.upgrade() else {
-                    return;
-                };
-                let Ok(out) = server.encode_reply(&session.reply, &src, &data) else {
-                    if let Some(user) = session.meter.user() {
-                        user.refund(payload_len);
-                    }
-                    continue;
-                };
-                let to = *session.client.lock();
-                if server.socket.send_to(&out, to).await.is_ok() {
-                    session.meter.count_down(payload_len);
-                } else if let Some(user) = session.meter.user() {
-                    user.refund(payload_len);
-                }
-            }
-        });
-        *session.task.lock() = Some(task.abort_handle());
+        let task = crate::network_tasks::spawn(run_ss_relay_session(
+            server_weak,
+            weak,
+            selector,
+            resolver,
+            peer,
+            meter,
+            cancel,
+            rx,
+        ));
+        let abort = task.abort_handle();
+        *session.relay.task.lock() = Some(abort.clone());
+        if session.cancel.is_cancelled() {
+            abort.abort();
+        }
     }
 
     fn enqueue_delayed_uplink(
@@ -1090,13 +1148,8 @@ impl Server {
                     return Err(e);
                 }
 
-                let relay = match UdpRelay::new_with_sources(
-                    self.selector.clone(),
-                    self.resolver.clone(),
-                    Some(from),
-                    Some(meter.clone()),
-                ) {
-                    Ok(relay) => Arc::new(relay),
+                let relay = match SsRelay::new() {
+                    Ok(relay) => relay,
                     Err(e) => {
                         if let Some(window) = replay_window {
                             self.recent_replays
@@ -1112,7 +1165,6 @@ impl Server {
                     client: Mutex::new(from),
                     meter,
                     cancel: CancellationToken::new(),
-                    task: Mutex::new(None),
                     uplink_tx: Mutex::new(None),
                     uplink_task: Mutex::new(None),
                     replay: replay_window.map(Mutex::new),
@@ -1191,6 +1243,373 @@ impl Server {
                 session.close();
                 Err(e)
             }
+        }
+    }
+}
+
+struct DestEntry {
+    reply_identity: NetLocation,
+    remote: Box<dyn AsyncMessageStream>,
+    pending_writes: VecDeque<Bytes>,
+}
+
+type ConnectFut = Pin<Box<dyn Future<Output = io::Result<crate::routing::ingress::UdpSetup>> + Send>>;
+
+struct PendingConnect {
+    dest: NetLocation,
+    cache_policy_failure: bool,
+    fut: ConnectFut,
+    packets: Vec<Bytes>,
+}
+
+fn drain_dest_entry_writes(cx: &mut Context<'_>, entry: &mut DestEntry) -> bool {
+    let mut wrote = false;
+    while let Some(pkt) = entry.pending_writes.front() {
+        match Pin::new(&mut entry.remote).poll_write_message(cx, pkt) {
+            Poll::Ready(Ok(())) => {
+                entry.pending_writes.pop_front();
+                wrote = true;
+            }
+            Poll::Pending => return true,
+            Poll::Ready(Err(_)) => return false,
+        }
+    }
+    if wrote && Pin::new(&mut entry.remote).poll_flush_message(cx).is_ready() {
+        // Flushed pending writes
+    }
+    true
+}
+
+fn send_to_dest_entry(cx: &mut Context<'_>, entry: &mut DestEntry, data: Bytes) -> bool {
+    if !drain_dest_entry_writes(cx, entry) {
+        return false;
+    }
+    if !entry.pending_writes.is_empty() {
+        if entry.pending_writes.len() < 8 {
+            entry.pending_writes.push_back(data);
+        }
+        return true;
+    }
+    match Pin::new(&mut entry.remote).poll_write_message(cx, &data) {
+        Poll::Ready(Ok(())) => {
+            match Pin::new(&mut entry.remote).poll_flush_message(cx) {
+                Poll::Ready(Err(_)) => false,
+                Poll::Ready(Ok(())) | Poll::Pending => true,
+            }
+        }
+        Poll::Pending => {
+            entry.pending_writes.push_back(data);
+            true
+        }
+        Poll::Ready(Err(_)) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ss_relay_session(
+    server_weak: std::sync::Weak<Server>,
+    session_weak: std::sync::Weak<Session>,
+    selector: LiveSelector,
+    resolver: LiveResolver,
+    peer: SocketAddr,
+    meter: Arc<ConnMeter>,
+    cancel: CancellationToken,
+    mut rx: mpsc::Receiver<(Bytes, NetLocation)>,
+) {
+    const MAX_BLOCKED: usize = 16;
+    const MAX_STARTUP_PACKETS: usize = 4;
+
+    let mut cancelled = Box::pin(cancel.cancelled_owned());
+    let mut first: Option<(NetLocation, DestEntry)> = None;
+    let mut extra: Option<Box<FxHashMap<NetLocation, DestEntry>>> = None;
+    let mut blocked: Option<Vec<NetLocation>> = None;
+    let mut pending: Option<PendingConnect> = None;
+    let mut rx_closed = false;
+    let mut last_selector_ptr = Arc::as_ptr(&selector.load_full()) as usize;
+
+    loop {
+        let next_reply: Option<(NetLocation, Vec<u8>)> = std::future::poll_fn(|cx| {
+            if cancelled.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+
+            // 1. Poll pending outbound setup if one is in flight.
+            if let Some(mut pend) = pending.take() {
+                match pend.fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(setup)) => {
+                        let remote =
+                            crate::tunnix::meter::payload_message_stream_uplink(setup.stream, &meter);
+                        let mut entry = DestEntry {
+                            reply_identity: setup.reply_identity,
+                            remote,
+                            pending_writes: VecDeque::new(),
+                        };
+                        let mut alive = true;
+                        for pkt in pend.packets {
+                            if !send_to_dest_entry(cx, &mut entry, pkt) {
+                                alive = false;
+                                break;
+                            }
+                        }
+                        if alive {
+                            if first.is_none() {
+                                first = Some((pend.dest, entry));
+                            } else {
+                                extra.get_or_insert_with(Default::default).insert(pend.dest, entry);
+                            }
+                        }
+                    }
+                    Poll::Ready(Err(e)) => {
+                        if pend.cache_policy_failure && crate::routing::ingress::is_policy_block(&e) {
+                            let list = blocked.get_or_insert_with(Vec::new);
+                            if list.len() < MAX_BLOCKED && !list.contains(&pend.dest) {
+                                list.push(pend.dest);
+                            }
+                        }
+                    }
+                    Poll::Pending => {
+                        pending = Some(pend);
+                    }
+                }
+            }
+
+            // 2. Drain inbound datagrams from SsRelay::send_to.
+            while !rx_closed {
+                if pending.is_some() {
+                    break;
+                }
+                match rx.poll_recv(cx) {
+                    Poll::Ready(Some((data, dest))) => {
+                        let cur_selector = selector.load_full();
+                        let cur_ptr = Arc::as_ptr(&cur_selector) as usize;
+                        if cur_ptr != last_selector_ptr {
+                            first = None;
+                            extra = None;
+                            blocked = None;
+                            last_selector_ptr = cur_ptr;
+                        }
+
+                        if let Some((ref f_dest, ref mut f_entry)) = first
+                            && *f_dest == dest
+                        {
+                            if !send_to_dest_entry(cx, f_entry, data) {
+                                first = None;
+                            }
+                            continue;
+                        }
+                        if let Some(ref mut map) = extra
+                            && let Some(entry) = map.get_mut(&dest)
+                        {
+                            if !send_to_dest_entry(cx, entry, data) {
+                                map.remove(&dest);
+                            }
+                            continue;
+                        }
+                        if blocked.as_ref().is_some_and(|b| b.contains(&dest)) {
+                            continue;
+                        }
+
+                        let Ok(mut prepared) = cur_selector.prepare(dest.clone().into()) else {
+                            continue;
+                        };
+                        crate::routing::ingress::classify_target(&cur_selector, &mut prepared, &data);
+                        let may_depend_on_packet = matches!(
+                            &prepared,
+                            crate::client_proxy_selector::IngressTarget::Forward(target)
+                                if cur_selector.should_sniff_udp(target)
+                        );
+                        let cache_policy_failure = !may_depend_on_packet
+                            && matches!(
+                                &prepared,
+                                crate::client_proxy_selector::IngressTarget::Forward(target)
+                                    if !target.is_fake_dns()
+                            );
+                        let require_ip_reply = !cur_selector.fake_dns_enabled();
+                        let res_arc = resolver.load_full();
+                        let fut: ConnectFut = Box::pin(async move {
+                            crate::routing::ingress::connect_prepared_udp(
+                                &cur_selector,
+                                prepared,
+                                &res_arc,
+                                require_ip_reply,
+                                Some(peer),
+                            )
+                            .await
+                        });
+                        let mut pend = PendingConnect {
+                            dest,
+                            cache_policy_failure,
+                            fut,
+                            packets: Vec::with_capacity(MAX_STARTUP_PACKETS),
+                        };
+                        pend.packets.push(data);
+                        match pend.fut.as_mut().poll(cx) {
+                            Poll::Ready(Ok(setup)) => {
+                                let remote = crate::tunnix::meter::payload_message_stream_uplink(
+                                    setup.stream,
+                                    &meter,
+                                );
+                                let mut entry = DestEntry {
+                                    reply_identity: setup.reply_identity,
+                                    remote,
+                                    pending_writes: VecDeque::new(),
+                                };
+                                if send_to_dest_entry(cx, &mut entry, pend.packets.pop().unwrap()) {
+                                    if first.is_none() {
+                                        first = Some((pend.dest, entry));
+                                    } else {
+                                        extra
+                                            .get_or_insert_with(Default::default)
+                                            .insert(pend.dest, entry);
+                                    }
+                                }
+                            }
+                            Poll::Ready(Err(e)) => {
+                                if pend.cache_policy_failure
+                                    && crate::routing::ingress::is_policy_block(&e)
+                                {
+                                    let list = blocked.get_or_insert_with(Vec::new);
+                                    if list.len() < MAX_BLOCKED && !list.contains(&pend.dest) {
+                                        list.push(pend.dest);
+                                    }
+                                }
+                            }
+                            Poll::Pending => {
+                                pending = Some(pend);
+                            }
+                        }
+                    }
+                    Poll::Ready(None) => {
+                        rx_closed = true;
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+
+            // 3. Flush pending writes & poll replies into thread-local scratch buffer.
+            thread_local! {
+                static SS_REPLY_SCRATCH: std::cell::Cell<Option<Box<[u8]>>> =
+                    const { std::cell::Cell::new(None) };
+            }
+            struct ScratchGuard(Option<Box<[u8]>>);
+            impl Drop for ScratchGuard {
+                fn drop(&mut self) {
+                    if let Some(buf) = self.0.take() {
+                        let _ = SS_REPLY_SCRATCH.try_with(|cell| {
+                            if cell.take().is_none() {
+                                cell.set(Some(buf));
+                            }
+                        });
+                    }
+                }
+            }
+            let mut scratch = ScratchGuard(Some(
+                SS_REPLY_SCRATCH
+                    .try_with(|cell| cell.take())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| vec![0u8; 65535].into_boxed_slice()),
+            ));
+            let buf: &mut [u8] = scratch.0.as_mut().unwrap();
+
+            let mut poll_entry = |entry: &mut DestEntry| -> Result<Option<(NetLocation, Vec<u8>)>, ()> {
+                if !drain_dest_entry_writes(cx, entry) {
+                    return Err(());
+                }
+                let mut rbuf = tokio::io::ReadBuf::new(buf);
+                match Pin::new(&mut entry.remote).poll_read_message(cx, &mut rbuf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = rbuf.filled().len();
+                        if n == 0 && entry.remote.read_message_eof_on_empty() {
+                            return Err(());
+                        }
+                        Ok(Some((entry.reply_identity.clone(), rbuf.filled().to_vec())))
+                    }
+                    Poll::Ready(Err(_)) => Err(()),
+                    Poll::Pending => Ok(None),
+                }
+            };
+
+            if let Some((_, ref mut entry)) = first {
+                match poll_entry(entry) {
+                    Ok(Some(reply)) => return Poll::Ready(Some(reply)),
+                    Ok(None) => {}
+                    Err(()) => first = None,
+                }
+            }
+            if let Some(ref mut map) = extra {
+                let mut dead = None;
+                let mut reply_out = None;
+                for (k, entry) in map.iter_mut() {
+                    match poll_entry(entry) {
+                        Ok(Some(reply)) => {
+                            reply_out = Some(reply);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            dead = Some(k.clone());
+                            break;
+                        }
+                    }
+                }
+                if let Some(k) = dead {
+                    map.remove(&k);
+                }
+                if let Some(reply) = reply_out {
+                    return Poll::Ready(Some(reply));
+                }
+            }
+
+            if rx_closed && first.is_none() && extra.as_ref().is_none_or(|m| m.is_empty()) && pending.is_none() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await;
+
+        let Some((src, data)) = next_reply else {
+            return;
+        };
+        let Some(session) = session_weak.upgrade() else {
+            return;
+        };
+        session.relay.touch();
+        if session.meter.is_revoked() {
+            return;
+        }
+        let payload_len = data.len();
+        if let Some(user) = session.meter.user() {
+            match user.reserve_bounded(payload_len, MAX_UDP_DEBT_SECS) {
+                Err(()) => continue,
+                Ok(Some(wait)) => {
+                    let sleep = Box::pin(tokio::time::sleep(wait));
+                    tokio::select! {
+                        _ = cancelled.as_mut() => {
+                            user.refund(payload_len);
+                            return;
+                        }
+                        _ = sleep => {}
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        let Some(server) = server_weak.upgrade() else {
+            return;
+        };
+        let Ok(out) = server.encode_reply(&session.reply, &src, &data) else {
+            if let Some(user) = session.meter.user() {
+                user.refund(payload_len);
+            }
+            continue;
+        };
+        let to = *session.client.lock();
+        if server.socket.send_to(&out, to).await.is_ok() {
+            session.meter.count_down(payload_len);
+        } else if let Some(user) = session.meter.user() {
+            user.refund(payload_len);
         }
     }
 }
@@ -2548,5 +2967,63 @@ rules:
             assert_eq!(*s.client.lock(), expected_winner_ip);
         }
         server2.close_all();
+    }
+
+    #[tokio::test]
+    async fn t12_ss2022_aes_ecb_encryptor_is_cached_per_upsk() {
+        let psk = [0x55u8; 16];
+        let u1_uuid = "55555555-5555-4555-8555-555555555555";
+        let store = UserStore::new("t12-ecb-cache");
+        store.sync(&[UserSpec {
+            uid: 1,
+            uuid: u1_uuid.into(),
+            speed_limit: 0,
+            device_limit: 0,
+        }]);
+        let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+        let mode = Mode::Aead2022 {
+            psk: Box::from(psk),
+            ecb_dec: Arc::new(aes_ecb_decryptor(&psk).unwrap()),
+        };
+        let (server, _, _) = test_server(
+            cipher,
+            mode,
+            Some(store),
+            "- mask: 0.0.0.0/0\n  action: allow\n",
+            16,
+        )
+        .await;
+        let upsk = &u1_uuid.as_bytes()[..16];
+        let dest = NetLocation::from_ip_addr("127.0.0.1".parse().unwrap(), 9999);
+        let from: SocketAddr = "127.0.0.1:50123".parse().unwrap();
+
+        let pkt1 = build_ss2022_aes_packet(&psk, upsk, true, 1, 0, now_secs(), 0, &dest, b"a");
+        let pkt2 = build_ss2022_aes_packet(&psk, upsk, true, 2, 0, now_secs(), 0, &dest, b"b");
+        server.handle(&pkt1, from).await.unwrap();
+        server.handle(&pkt2, from).await.unwrap();
+
+        let table = server.sessions.lock();
+        let s1 = table
+            .cache
+            .peek(&SessionKey::Ss2022 {
+                uid: Some(1),
+                client_session: 1,
+            })
+            .unwrap();
+        let s2 = table
+            .cache
+            .peek(&SessionKey::Ss2022 {
+                uid: Some(1),
+                client_session: 2,
+            })
+            .unwrap();
+        match (&s1.reply, &s2.reply) {
+            (Reply::Aead2022 { ecb_enc: e1, .. }, Reply::Aead2022 { ecb_enc: e2, .. }) => {
+                assert!(Arc::ptr_eq(e1, e2), "expected cached Arc<EncryptingKey> reuse");
+            }
+            _ => panic!("expected Aead2022 reply"),
+        }
+        drop(table);
+        server.close_all();
     }
 }

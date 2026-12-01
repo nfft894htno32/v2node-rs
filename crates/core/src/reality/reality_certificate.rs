@@ -69,10 +69,16 @@ pub fn generate_hmac_certificate(
     // Create minimal certificate params matching reference implementation
     let mut params = rcgen::CertificateParams::default();
     // Reference impl doesn't have a hostname, but we set it anyway
-    params.subject_alt_names =
-        vec![rcgen::SanType::DnsName(hostname.try_into().map_err(
-            |_| Error::new(ErrorKind::InvalidInput, "Invalid hostname"),
-        )?)];
+    let san = if let Ok(ip) = hostname.parse::<std::net::IpAddr>() {
+        rcgen::SanType::IpAddress(ip)
+    } else {
+        rcgen::SanType::DnsName(
+            hostname
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::InvalidInput, "Invalid hostname"))?,
+        )
+    };
+    params.subject_alt_names = vec![san];
     params.distinguished_name = rcgen::DistinguishedName::new();
     params.serial_number = Some(rcgen::SerialNumber::from(vec![0u8]));
 
@@ -308,5 +314,28 @@ mod tests {
             "All signatures should be at the same offset: {:?}",
             offsets
         );
+    }
+
+    #[test]
+    fn test_generate_hmac_certificate_ip_sans() {
+        use x509_parser::extensions::GeneralName;
+        use x509_parser::prelude::FromDer;
+
+        let auth_key = [0x5Au8; 32];
+        for (input, expected_len) in [("127.0.0.1", 4usize), ("::1", 16usize)] {
+            let (cert, _) = generate_hmac_certificate(&auth_key, input, None).unwrap();
+            verify_certificate_hmac(cert.der(), &auth_key).unwrap();
+            let (_, parsed) =
+                x509_parser::certificate::X509Certificate::from_der(cert.der()).unwrap();
+            let san = parsed
+                .subject_alternative_name()
+                .unwrap()
+                .expect("SAN extension present");
+            assert_eq!(san.value.general_names.len(), 1);
+            match &san.value.general_names[0] {
+                GeneralName::IPAddress(bytes) => assert_eq!(bytes.len(), expected_len),
+                other => panic!("expected IPAddress SAN for {input}, got {other:?}"),
+            }
+        }
     }
 }

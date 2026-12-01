@@ -174,6 +174,23 @@ fn validate_header_values<'a>(
     Ok(())
 }
 
+pub(crate) fn validate_xpadding_key(key: &str) -> io::Result<()> {
+    if key.is_empty()
+        || key.bytes().any(|b| {
+            !b.is_ascii()
+                || b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b';' | b'=' | b'&' | b'?' | b'#')
+        })
+    {
+        return Err(invalid(
+            "XHTTP x_padding_key must be non-empty ASCII without whitespace, control chars, or ';', '=', '&', '?', '#'",
+        ));
+    }
+    http::HeaderValue::try_from(key).map_err(io::Error::other)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct XhttpLimits {
@@ -466,6 +483,14 @@ impl<P> XhttpServerRecord<P> {
             "matching_headers",
             self.matching_headers.values().flat_map(OneOrSome::iter),
         )?;
+        let mut seen_headers = HashSet::with_capacity(self.headers.len());
+        for (name, value) in &self.headers {
+            let header_name = http::HeaderName::try_from(name).map_err(io::Error::other)?;
+            if !seen_headers.insert(header_name) {
+                return Err(invalid("XHTTP headers cannot repeat a header name"));
+            }
+            http::HeaderValue::try_from(value).map_err(io::Error::other)?;
+        }
         if nested_xhttp {
             return Err(invalid("nested XHTTP is not supported"));
         }
@@ -480,12 +505,8 @@ impl<P> XhttpServerRecord<P> {
         if self.x_padding_bytes.bounds((100, 1000), false)?.1 > MAX_PADDING_BYTES {
             return Err(invalid("XHTTP padding must not exceed 65536 bytes"));
         }
-        if self.x_padding_obfs_mode {
-            if self.x_padding_key.trim().is_empty() {
-                return Err(invalid("XHTTP x_padding_key must not be empty"));
-            }
-            http::HeaderName::try_from(self.x_padding_header.as_str()).map_err(io::Error::other)?;
-        }
+        validate_xpadding_key(&self.x_padding_key)?;
+        http::HeaderName::try_from(self.x_padding_header.as_str()).map_err(io::Error::other)?;
         self.sc_min_posts_interval_ms.bounds((30, 30), false)?;
         let (min, max) = self
             .sc_max_each_post_bytes
@@ -1077,6 +1098,90 @@ mod tests {
                 let mut bad = value.clone();
                 bad[field] = serde_json::json!({});
                 assert!(serde_json::from_value::<ClientProxyConfig>(bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn server_validates_headers_without_breaking_filtered_keys() {
+        for (headers, valid) in [
+            (
+                serde_json::json!({
+                    "Host": "hdr.example.com",
+                    "User-Agent": "custom",
+                    "Referer": "https://ref",
+                    "X-Empty": ""
+                }),
+                true,
+            ),
+            (serde_json::json!({"x-resp": "v1", "X-Resp": "v2"}), false),
+            (serde_json::json!({"": "v"}), false),
+            (serde_json::json!({"bad name": "v"}), false),
+            (serde_json::json!({"X-Bad": "a\r\nb"}), false),
+        ] {
+            let config: XhttpServerConfig = serde_json::from_value(serde_json::json!({
+                "headers": headers,
+                "protocol": {"type": "socks"}
+            }))
+            .unwrap();
+            assert_eq!(config.validate().is_ok(), valid, "{headers}");
+        }
+    }
+
+    #[test]
+    fn server_validates_xpadding_key_and_header() {
+        for obfs_mode in [false, true] {
+            for (key, valid) in [
+                ("x_padding", true),
+                ("xp-key_1", true),
+                ("token", true),
+                ("", false),
+                ("   ", false),
+                ("xp\r\nX-Evil: pwn", false),
+                ("xp\n", false),
+                ("xp\r", false),
+                ("xp\0", false),
+                ("xp;Secure", false),
+                ("xp=1", false),
+                ("xp&a=1", false),
+                ("xp?a=1", false),
+                ("xp#frag", false),
+                ("xp key", false),
+                ("xp\tkey", false),
+                ("xp_\u{00e9}", false),
+            ] {
+                let config: XhttpServerConfig = serde_json::from_value(serde_json::json!({
+                    "x_padding_obfs_mode": obfs_mode,
+                    "x_padding_key": key,
+                    "protocol": {"type": "socks"}
+                }))
+                .unwrap();
+                assert_eq!(
+                    config.validate().is_ok(),
+                    valid,
+                    "obfs={obfs_mode}, key={key:?}"
+                );
+            }
+
+            for (header, valid) in [
+                ("X-Padding", true),
+                ("X-Pad-1", true),
+                ("", false),
+                ("bad header", false),
+                ("X-Bad\r\n", false),
+                (":authority", false),
+            ] {
+                let config: XhttpServerConfig = serde_json::from_value(serde_json::json!({
+                    "x_padding_obfs_mode": obfs_mode,
+                    "x_padding_header": header,
+                    "protocol": {"type": "socks"}
+                }))
+                .unwrap();
+                assert_eq!(
+                    config.validate().is_ok(),
+                    valid,
+                    "obfs={obfs_mode}, header={header:?}"
+                );
             }
         }
     }

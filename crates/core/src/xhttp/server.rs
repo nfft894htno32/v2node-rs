@@ -757,14 +757,22 @@ impl State {
                     config
                         .x_padding_bytes
                         .bounds((100, 1000), false)
-                        .unwrap(),
+                        .unwrap_or((100, 1000)),
                 ) as usize),
             );
         }
         if downstream && !config.no_sse_header {
             response = response.header("content-type", "text/event-stream");
         }
-        response.body(body).unwrap()
+        match response.body(body) {
+            Ok(response) => response,
+            Err(error) => {
+                log::error!("XHTTP failed to build success response: {error}");
+                let mut fallback = Response::new(Body::Empty);
+                *fallback.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                fallback
+            }
+        }
     }
 
     fn spawn_inner_session(
@@ -1247,23 +1255,24 @@ impl State {
         let (body, downstream) = match self.dispatch(&request, body).await {
             Ok(result) => result,
             Err(Rejection::Full) => {
-                return Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .extension(Refused)
-                    .body(Body::Empty)
-                    .unwrap();
+                let mut response = Response::new(Body::Empty);
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response.extensions_mut().insert(Refused);
+                return response;
             }
             Err(Rejection::Status(status)) => {
                 if status != StatusCode::NOT_FOUND {
                     log::debug!("XHTTP request {} rejected: {status}", request.uri().path());
                 }
-                return Response::builder()
-                    .status(status)
-                    .body(Body::Empty)
-                    .unwrap();
+                let mut response = Response::new(Body::Empty);
+                *response.status_mut() = status;
+                return response;
             }
         };
         let mut response = self.success_response(body, downstream);
+        if !response.status().is_success() {
+            return response;
+        }
         if let Some(origin) = request
             .headers()
             .get("origin")
@@ -1312,13 +1321,12 @@ impl State {
             let state = self.clone();
             async move {
                 let Some(request_permit) = state.requests.acquire(1) else {
-                    return Ok::<_, io::Error>(
-                        Response::builder()
-                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                            .header("connection", "close")
-                            .body(Body::Empty)
-                            .unwrap(),
-                    );
+                    let mut response = Response::new(Body::Empty);
+                    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    response
+                        .headers_mut()
+                        .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                    return Ok::<_, io::Error>(response);
                 };
                 let (parts, body) = request.into_parts();
                 let mut request = Request::from_parts(parts, ());
@@ -1543,5 +1551,57 @@ mod m3_tests {
         assert!(resp.headers().get("content-length").is_none());
         let set_cookie = resp.headers()[http::header::SET_COOKIE].to_str().unwrap();
         assert!(set_cookie.starts_with("xp="));
+    }
+
+    #[tokio::test]
+    async fn invalid_xpadding_key_or_header_returns_500_without_panic() {
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        for (placement, key, header) in [
+            (
+                XpaddingPlacement::QueryInHeader,
+                "xp\r\nX-Evil: pwn",
+                "X-Pad",
+            ),
+            (XpaddingPlacement::Cookie, "xp\r\nX-Evil: pwn", "X-Pad"),
+            (XpaddingPlacement::Header, "xp", "bad header"),
+        ] {
+            let mut cfg: ResolvedXhttpServerConfig = crate::config::test_support::from_json(
+                serde_json::json!({
+                    "path": "/xh",
+                    "x_padding_obfs_mode": true,
+                    "x_padding_bytes": "40-80",
+                    "protocol": {"type": "socks"}
+                }),
+            )
+            .unwrap();
+            cfg.x_padding_placement = placement;
+            cfg.x_padding_key = key.to_string();
+            cfg.x_padding_header = header.to_string();
+            let path = wire::Path::new(&cfg.path).unwrap();
+            let state = Arc::new(State {
+                path,
+                inner: arc_swap::ArcSwap::from_pointee(HandlerBox(Arc::new(DummyHandler))),
+                resolver: arc_swap::ArcSwap::from_pointee(SharedResolver(resolver.clone())),
+                memory: Arc::new(Budget::new(cfg.limits.max_buffered_bytes)),
+                admission: Arc::new(Budget::new(cfg.limits.max_sessions)),
+                pending: Arc::new(Budget::new(cfg.limits.max_pending_sessions)),
+                requests: Arc::new(Budget::new(cfg.limits.max_requests)),
+                sessions: parking_lot::Mutex::new(HashMap::new()),
+                tasks: Tasks::new(),
+                config: arc_swap::ArcSwap::from_pointee(cfg),
+            });
+
+            let resp = state.success_response(Body::Empty, false);
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+            let (_writer, reader) = pipe(state.new_memory());
+            let req = Request::builder()
+                .method("OPTIONS")
+                .uri("/xh/")
+                .body(())
+                .unwrap();
+            let handled = state.handle(req, reader).await;
+            assert_eq!(handled.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 }

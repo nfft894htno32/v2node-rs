@@ -81,49 +81,51 @@ pub(crate) fn validate_early_data(
     server: bool,
 ) -> io::Result<()> {
     let early = EarlyData::new(max, header);
-    if max == 0 {
-        if early.header.is_some() {
+    if max == 0 && early.header.is_some() {
+        return Err(invalid(
+            "early_data_header_name requires max_early_data > 0",
+        ));
+    }
+    let (request_line_len, encoded) = if max > 0 {
+        if server && path.is_none() && early.path_mode() {
+            return Err(invalid("WebSocket path early data requires matching_path"));
+        }
+        let path = path.unwrap_or("/");
+        if !path.starts_with('/')
+            || !path.is_ascii()
+            || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+            || path.contains('#')
+        {
+            return Err(invalid("invalid WebSocket matching_path"));
+        }
+        if early.path_mode() && path.contains('?') {
             return Err(invalid(
-                "early_data_header_name requires max_early_data > 0",
+                "WebSocket path early data does not support query strings",
             ));
         }
-        return Ok(());
-    }
-    if server && path.is_none() && early.path_mode() {
-        return Err(invalid("WebSocket path early data requires matching_path"));
-    }
-    let path = path.unwrap_or("/");
-    if !path.starts_with('/')
-        || !path.is_ascii()
-        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
-        || path.contains('#')
-    {
-        return Err(invalid("invalid WebSocket matching_path"));
-    }
-    if early.path_mode() && path.contains('?') {
-        return Err(invalid(
-            "WebSocket path early data does not support query strings",
-        ));
-    }
-    if let Some(header) = &early.header {
-        http::header::HeaderName::from_bytes(header.as_bytes())
-            .map_err(|_| invalid("invalid early_data_header_name"))?;
-        if header == "host" || is_handshake_header(header) {
-            return Err(invalid("reserved WebSocket early data header"));
+        if let Some(header) = &early.header {
+            http::header::HeaderName::from_bytes(header.as_bytes())
+                .map_err(|_| invalid("invalid early_data_header_name"))?;
+            if header == "host" || is_handshake_header(header) {
+                return Err(invalid("reserved WebSocket early data header"));
+            }
         }
-    }
-    let encoded = encoded_len(max)?;
-    let request_line_len = path.len() + REQUEST_LINE_OVERHEAD;
-    let carrier_line_len = early
-        .header
-        .as_ref()
-        .map_or(request_line_len, |name| name.len() + 2);
-    if encoded >= MAX_LINE || carrier_line_len >= MAX_LINE - encoded || request_line_len >= MAX_LINE
-    {
-        return Err(invalid(
-            "WebSocket early data limit exceeds HTTP line budget",
-        ));
-    }
+        let encoded = encoded_len(max)?;
+        let request_line_len = path.len() + REQUEST_LINE_OVERHEAD;
+        let carrier_line_len = early
+            .header
+            .as_ref()
+            .map_or(request_line_len, |name| name.len() + 2);
+        if encoded >= MAX_LINE || carrier_line_len >= MAX_LINE - encoded || request_line_len >= MAX_LINE
+        {
+            return Err(invalid(
+                "WebSocket early data limit exceeds HTTP line budget",
+            ));
+        }
+        (request_line_len, encoded)
+    } else {
+        (path.unwrap_or("/").len() + REQUEST_LINE_OVERHEAD, 0)
+    };
     let mut names = HashSet::new();
     let mut total = request_line_len
         + encoded
@@ -162,7 +164,7 @@ pub(crate) fn validate_early_data(
     if total > MAX_HTTP || names.len() + HANDSHAKE_LINE_ALLOWANCE >= MAX_HTTP_LINES {
         return Err(invalid("WebSocket matching headers exceed HTTP budget"));
     }
-    if !server && !host {
+    if max > 0 && !server && !host {
         return Err(invalid(
             "WebSocket early data requires matching_headers.Host",
         ));
@@ -332,5 +334,74 @@ mod tests {
                 enabled
             );
         }
+    }
+
+    #[test]
+    fn max_early_data_zero_still_validates_matching_headers() {
+        for server in [false, true] {
+            let empty_key = HashMap::from_iter([("".into(), "v".into())]);
+            assert_eq!(
+                validate_early_data(Some("/ws"), Some(&empty_key), 0, None, server)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid WebSocket matching header name"
+            );
+
+            let bad_key = HashMap::from_iter([("bad name".into(), "v".into())]);
+            assert_eq!(
+                validate_early_data(Some("/ws"), Some(&bad_key), 0, None, server)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid WebSocket matching header name"
+            );
+
+            let bad_val = HashMap::from_iter([("X-Test".into(), "bad\r\nval".into())]);
+            assert_eq!(
+                validate_early_data(Some("/ws"), Some(&bad_val), 0, None, server)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid WebSocket matching header value"
+            );
+
+            let dup_keys = HashMap::from_iter([
+                ("x-edge".into(), "v1".into()),
+                ("X-Edge".into(), "v2".into()),
+            ]);
+            assert_eq!(
+                validate_early_data(Some("/ws"), Some(&dup_keys), 0, None, server)
+                    .unwrap_err()
+                    .to_string(),
+                "duplicate or conflicting WebSocket header"
+            );
+
+            let bad_host = HashMap::from_iter([("HOST".into(), "user@example.test".into())]);
+            assert_eq!(
+                validate_early_data(Some("/ws"), Some(&bad_host), 0, None, server)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid WebSocket Host authority"
+            );
+
+            let valid_non_host = HashMap::from_iter([
+                ("X-Edge".into(), "t3".into()),
+                ("X-Empty".into(), "".into()),
+            ]);
+            assert!(
+                validate_early_data(Some("/ws"), Some(&valid_non_host), 0, None, server).is_ok()
+            );
+            assert!(
+                validate_early_data(Some("/ws"), Some(&valid_non_host), 0, Some(""), server)
+                    .is_ok()
+            );
+        }
+
+        let handshake = HashMap::from_iter([("Connection".into(), "Upgrade".into())]);
+        assert_eq!(
+            validate_early_data(Some("/ws"), Some(&handshake), 0, None, false)
+                .unwrap_err()
+                .to_string(),
+            "matching_headers conflicts with WebSocket handshake"
+        );
+        assert!(validate_early_data(Some("/ws"), Some(&handshake), 0, None, true).is_ok());
     }
 }

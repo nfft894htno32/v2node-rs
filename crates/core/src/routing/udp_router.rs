@@ -99,6 +99,11 @@ impl BufferPool {
     }
 
     #[inline]
+    fn has_available(&self) -> bool {
+        !self.buffers.is_empty() || self.created_count < self.max_count
+    }
+
+    #[inline]
     fn acquire(&mut self) -> Option<Box<[u8]>> {
         // Try to reuse existing buffer
         if let Some(buf) = self.buffers.pop() {
@@ -580,9 +585,9 @@ impl<'a> UdpRouter<'a> {
             startup_admitted: 0,
             startup_written: 0,
             startup_queue_drops: 0,
-            remote_write_queue: VecDeque::with_capacity(REMOTE_WRITE_POOL_SIZE),
-            remote_flush_queue: VecDeque::with_capacity(REMOTE_WRITE_POOL_SIZE),
-            server_write_queue: VecDeque::with_capacity(SERVER_WRITE_POOL_SIZE),
+            remote_write_queue: VecDeque::new(),
+            remote_flush_queue: VecDeque::new(),
+            server_write_queue: VecDeque::new(),
             needs_server_flush: need_initial_flush,
             server_read_eof: false,
             server_write_eof: false,
@@ -689,18 +694,42 @@ impl<'a> UdpRouter<'a> {
     /// Returns (made_progress, exhausted) - exhausted only if read hit Pending, not pool exhaustion
     #[inline]
     fn poll_read_server(&mut self, cx: &mut Context<'_>) -> (bool, bool) {
-        // Acquire buffer from outbound pool
-        let Some(mut buf) = self.remote_write_pool.acquire() else {
+        if !self.remote_write_pool.has_available() {
             debug!("outbound pool exhausted, applying backpressure");
             return (false, false); // not exhausted, just pool-limited
-        };
+        }
+
+        thread_local! {
+            static SERVER_READ_SCRATCH: std::cell::Cell<Option<Box<[u8]>>> =
+                const { std::cell::Cell::new(None) };
+        }
+        struct ScratchGuard(Option<Box<[u8]>>);
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                if let Some(buf) = self.0.take() {
+                    let _ = SERVER_READ_SCRATCH.try_with(|cell| {
+                        if cell.take().is_none() {
+                            cell.set(Some(buf));
+                        }
+                    });
+                }
+            }
+        }
+        let mut scratch = ScratchGuard(Some(
+            SERVER_READ_SCRATCH
+                .try_with(|cell| cell.take())
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| allocate_vec(MAX_UDP_PACKET_SIZE).into_boxed_slice()),
+        ));
+        let buf: &mut [u8] = scratch.0.as_mut().unwrap();
 
         let mut server_read_progress = false;
         let mut remote_writes_progress = false;
 
         loop {
-            // Read packet from server directly into pool buffer
-            let mut read_buf = ReadBuf::new(&mut buf);
+            // Read packet from server directly into scratch buffer
+            let mut read_buf = ReadBuf::new(buf);
             let poll_result = self.server.poll_read_message(cx, &mut read_buf);
             self.drain_closed_server_sessions();
             let packet = match poll_result {
@@ -783,16 +812,19 @@ impl<'a> UdpRouter<'a> {
                             }
                         }
                         Poll::Pending => {
+                            let Some(mut pooled) = self.remote_write_pool.acquire() else {
+                                return (server_read_progress, remote_writes_progress);
+                            };
+                            pooled[..len].copy_from_slice(&buf[..len]);
                             session.in_remote_write_queue += 1;
                             self.remote_write_queue.push_back(PendingWrite {
                                 id: *id,
-                                buf: PendingWriteBuffer::Pooled(buf),
+                                buf: PendingWriteBuffer::Pooled(pooled),
                                 len,
                             });
-                            let Some(new_buf) = self.remote_write_pool.acquire() else {
+                            if !self.remote_write_pool.has_available() {
                                 return (server_read_progress, remote_writes_progress);
-                            };
-                            buf = new_buf;
+                            }
                         }
                         Poll::Ready(Err(e)) => {
                             warn!("remote write error: {}", e);
@@ -843,7 +875,6 @@ impl<'a> UdpRouter<'a> {
             }
         }
 
-        self.remote_write_pool.release(buf);
         (server_read_progress, remote_writes_progress)
     }
 
@@ -960,11 +991,35 @@ impl<'a> UdpRouter<'a> {
         if !self.server_write_queue.is_empty() {
             return (false, false);
         }
-        // Acquire one buffer upfront - reused across sessions
-        let Some(mut buf) = self.server_write_pool.acquire() else {
+        if !self.server_write_pool.has_available() {
             debug!("inbound pool exhausted, applying backpressure");
             return (false, false); // pool-limited, not exhausted
-        };
+        }
+
+        thread_local! {
+            static REMOTE_READ_SCRATCH: std::cell::Cell<Option<Box<[u8]>>> =
+                const { std::cell::Cell::new(None) };
+        }
+        struct ScratchGuard(Option<Box<[u8]>>);
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                if let Some(buf) = self.0.take() {
+                    let _ = REMOTE_READ_SCRATCH.try_with(|cell| {
+                        if cell.take().is_none() {
+                            cell.set(Some(buf));
+                        }
+                    });
+                }
+            }
+        }
+        let mut scratch = ScratchGuard(Some(
+            REMOTE_READ_SCRATCH
+                .try_with(|cell| cell.take())
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| allocate_vec(MAX_UDP_PACKET_SIZE).into_boxed_slice()),
+        ));
+        let buf: &mut [u8] = scratch.0.as_mut().unwrap();
 
         let mut remote_read_progress = false;
         let mut server_write_progress = false;
@@ -988,7 +1043,7 @@ impl<'a> UdpRouter<'a> {
             }
 
             for _ in session.in_server_write_queue..MAX_PENDING_SERVER_WRITES_PER_SESSION {
-                let mut read_buf = ReadBuf::new(&mut buf);
+                let mut read_buf = ReadBuf::new(buf);
 
                 match Pin::new(&mut session.remote).poll_read_message(cx, &mut read_buf) {
                     Poll::Ready(Ok(())) => {
@@ -1024,31 +1079,25 @@ impl<'a> UdpRouter<'a> {
                             }
                             Poll::Pending => {
                                 debug!("[UdpRouter] Write to server pending");
+                                let Some(mut pooled) = self.server_write_pool.acquire() else {
+                                    return (remote_read_progress, server_write_progress);
+                                };
+                                pooled[..len].copy_from_slice(&buf[..len]);
                                 session.in_server_write_queue += 1;
                                 self.server_write_queue.push_back(PendingResponse {
                                     id,
-                                    buf,
+                                    buf: pooled,
                                     len,
                                     source: session.reply_identity.clone(),
                                     session_id: session.session_id,
                                 });
-
-                                match self.server_write_pool.acquire() {
-                                    Some(new_buf) => {
-                                        buf = new_buf;
-                                        // Queued a write, break burst to allow other sessions/draining
-                                        break;
-                                    }
-                                    None => {
-                                        // Pool exhausted, pool_limited = true but we return
-                                        // immediately
-                                        return (remote_read_progress, server_write_progress);
-                                    }
+                                if !self.server_write_pool.has_available() {
+                                    return (remote_read_progress, server_write_progress);
                                 }
+                                break;
                             }
                             Poll::Ready(Err(e)) => {
                                 warn!("server write error: {}", e);
-                                self.server_write_pool.release(buf); // release in-hand buffer
                                 self.set_server_write_eof();
                                 return (remote_read_progress, server_write_progress);
                             }
@@ -1073,8 +1122,6 @@ impl<'a> UdpRouter<'a> {
         if session_count > 0 {
             self.session_poll_position = (self.session_poll_position + 1) % session_count;
         }
-
-        self.server_write_pool.release(buf);
 
         // exhausted only if we made no progress (all reads returned Pending)
         (remote_read_progress, server_write_progress)

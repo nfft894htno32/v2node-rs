@@ -3,6 +3,7 @@
 //! Users are not written into the config. The inbound gets a random placeholder
 //! credential under which the node registers its live `UserStore`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -55,7 +56,7 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
     }
     let (rules, outbounds) = rules_and_outbounds(info, ctx);
     let dns = build_dns_config(&info.routes, ctx);
-    let address = bind_address(&info.listen_ip, info.port);
+    let address = bind_address(&info.listen_ip, info.port)?;
 
     let mut server = match info.protocol {
         Protocol::Hysteria2 | Protocol::Tuic => {
@@ -153,17 +154,26 @@ fn attach_ech_settings(obj: &mut Value, info: &NodeInfo) {
     }
 }
 
-fn bind_address(listen_ip: &str, port: u16) -> String {
-    let ip = listen_ip
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let ip = if ip.is_empty() { "0.0.0.0" } else { ip };
-    if ip.contains(':') {
+fn bind_address(listen_ip: &str, port: u16) -> Result<String> {
+    let trimmed = listen_ip.trim();
+    let ip = if trimmed.is_empty() {
+        "0.0.0.0"
+    } else if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner
+    } else {
+        trimmed
+    };
+    let formatted = if ip.contains(':') {
         format!("[{ip}]:{port}")
     } else {
         format!("{ip}:{port}")
+    };
+    if formatted.parse::<std::net::SocketAddr>().is_err()
+        && formatted.parse::<std::net::SocketAddrV6>().is_err()
+    {
+        bail!("invalid listen_ip {listen_ip:?}");
     }
+    Ok(formatted)
 }
 
 fn inner_protocol(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Value> {
@@ -223,7 +233,16 @@ fn inner_protocol(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Value> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                v["congestion_control"] = json!(cc);
+                match cc.to_ascii_lowercase().as_str() {
+                    "bbr" => v["congestion_control"] = json!("bbr"),
+                    "cubic" => v["congestion_control"] = json!("cubic"),
+                    "new_reno" | "newreno" => v["congestion_control"] = json!("new_reno"),
+                    _ => {
+                        warn!(
+                            "TUIC congestion_control {cc:?} is not supported; falling back to default"
+                        );
+                    }
+                }
             }
             v
         }
@@ -299,7 +318,7 @@ pub fn salamander(info: &NodeInfo) -> Option<(std::net::SocketAddr, String)> {
     if info.protocol != Protocol::Hysteria2 || info.obfs.as_deref() != Some("salamander") {
         return None;
     }
-    let addr = bind_address(&info.listen_ip, info.port).parse().ok()?;
+    let addr = bind_address(&info.listen_ip, info.port).ok()?.parse().ok()?;
     Some((addr, info.obfs_password.clone()?))
 }
 
@@ -353,16 +372,25 @@ fn setting_bool(map: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
 
 fn header_host_from_map(map: &serde_json::Map<String, Value>) -> Option<String> {
     let headers = map.get("headers").and_then(Value::as_object)?;
-    for key in ["Host", "host"] {
-        if let Some(val) = headers.get(key) {
-            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(s.to_string());
-            }
-            if let Some(arr) = val.as_array()
-                && let Some(first) = arr.iter().find_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            {
-                return Some(first.to_string());
-            }
+    for (key, val) in headers {
+        if !key.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        if let Some(s) = val
+            .as_str()
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+        if let Some(arr) = val.as_array()
+            && let Some(first) = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim_matches([' ', '\t']))
+                .find(|s| !s.is_empty())
+        {
+            return Some(first.to_string());
         }
     }
     None
@@ -394,11 +422,13 @@ fn string_map(v: &Value) -> serde_json::Map<String, Value> {
     };
     for (k, val) in obj {
         if let Some(s) = val.as_str() {
-            out.insert(k.clone(), json!(s));
+            out.insert(k.clone(), json!(s.trim_matches([' ', '\t'])));
         } else if let Some(arr) = val.as_array() {
             let joined = arr
                 .iter()
                 .filter_map(Value::as_str)
+                .map(|s| s.trim_matches([' ', '\t']))
+                .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
             if !joined.is_empty() {
@@ -407,6 +437,52 @@ fn string_map(v: &Value) -> serde_json::Map<String, Value> {
         }
     }
     out
+}
+
+fn check_http_headers(context: &str, v: &Value) -> Result<()> {
+    let Some(obj) = v.as_object() else {
+        return Ok(());
+    };
+    let mut seen = HashSet::with_capacity(obj.len());
+    for (k, val) in obj {
+        if val.is_null() {
+            continue;
+        }
+        if k.trim().is_empty() {
+            bail!("{context} header name must not be empty");
+        }
+        let name = http::header::HeaderName::from_bytes(k.as_bytes())
+            .with_context(|| format!("invalid {context} header name {k:?}"))?;
+        if !seen.insert(name) {
+            bail!("duplicate {context} header {k:?}");
+        }
+        if let Some(s) = val.as_str() {
+            http::HeaderValue::from_str(s.trim_matches([' ', '\t']))
+                .with_context(|| format!("invalid {context} header value for {k:?}"))?;
+        } else if let Some(arr) = val.as_array() {
+            let mut parts = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim_matches([' ', '\t']);
+                    http::HeaderValue::from_str(trimmed)
+                        .with_context(|| format!("invalid {context} header value for {k:?}"))?;
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed);
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                let joined = parts.join(", ");
+                http::HeaderValue::from_str(&joined)
+                    .with_context(|| format!("invalid {context} header value for {k:?}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_ws_headers(v: &Value) -> Result<()> {
+    check_http_headers("WebSocket", v)
 }
 
 fn ss_http_obfs(info: &NodeInfo) -> Option<(Vec<String>, Option<String>)> {
@@ -453,17 +529,22 @@ fn wrap_transport(info: &NodeInfo, inner: Value) -> Result<Value> {
                     bail!("TCP header obfuscation type {htype:?} is not supported");
                 }
                 let req = header.get("request").and_then(Value::as_object);
+                if let Some(raw_req_headers) = req.and_then(|r| r.get("headers")) {
+                    check_http_headers("TCP HTTP obfs request", raw_req_headers)?;
+                }
                 let paths = req
                     .and_then(|r| r.get("path"))
                     .map(string_or_array)
                     .unwrap_or_default();
                 let host = req.and_then(header_host_from_map);
-                let resp_headers = header
+                let raw_resp_headers = header
                     .get("response")
                     .and_then(Value::as_object)
-                    .and_then(|r| r.get("headers"))
-                    .map(string_map)
-                    .unwrap_or_default();
+                    .and_then(|r| r.get("headers"));
+                if let Some(raw_headers) = raw_resp_headers {
+                    check_http_headers("TCP HTTP obfs response", raw_headers)?;
+                }
+                let resp_headers = raw_resp_headers.map(string_map).unwrap_or_default();
                 let mut v = json!({
                     "type": "tcp_http_obfs",
                     "paths": paths,
@@ -482,11 +563,23 @@ fn wrap_transport(info: &NodeInfo, inner: Value) -> Result<Value> {
         "ws" | "websocket" | "httpupgrade" => {
             let (path, early) = split_early_data(setting_str(info, &["path"]).unwrap_or("/"));
             let mut target = json!({"matching_path": path, "protocol": inner});
+            if let Some(raw_headers) = info.network_settings.get("headers") {
+                check_ws_headers(raw_headers)?;
+            }
             if let Some(host) = setting_str(info, &["host", "Host"])
                 .map(str::to_string)
                 .or_else(|| header_host_from_map(&info.network_settings))
             {
                 target["matching_host"] = json!(host);
+            }
+            let mut matching_headers = info
+                .network_settings
+                .get("headers")
+                .map(string_map)
+                .unwrap_or_default();
+            matching_headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
+            if !matching_headers.is_empty() {
+                target["matching_headers"] = Value::Object(matching_headers);
             }
             if !info.trusted_x_forwarded_for.is_empty() {
                 target["trusted_x_forwarded_for"] = json!(info.trusted_x_forwarded_for);
@@ -524,6 +617,9 @@ fn wrap_transport(info: &NodeInfo, inner: Value) -> Result<Value> {
             {
                 hosts.push(h);
             }
+            if let Some(raw_headers) = info.network_settings.get("headers") {
+                check_http_headers("HTTP/2", raw_headers)?;
+            }
             let headers = info
                 .network_settings
                 .get("headers")
@@ -543,12 +639,150 @@ fn wrap_transport(info: &NodeInfo, inner: Value) -> Result<Value> {
             }
             v
         }
-        "xhttp" | "splithttp" => build_xhttp_config(info, inner),
+        "xhttp" | "splithttp" => build_xhttp_config(info, inner)?,
         other => bail!("transport {other:?} is not supported by this build yet"),
     })
 }
 
-fn build_xhttp_config(info: &NodeInfo, inner: Value) -> Value {
+fn coerce_bool(val: &Value) -> Option<Value> {
+    match val {
+        Value::Bool(b) => Some(Value::Bool(*b)),
+        Value::Number(n) => match n.as_u64() {
+            Some(1) => Some(Value::Bool(true)),
+            Some(0) => Some(Value::Bool(false)),
+            _ => None,
+        },
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(Value::Bool(true)),
+            "false" | "0" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn coerce_u64(val: &Value) -> Option<Value> {
+    match val {
+        Value::Number(n) if n.as_u64().is_some() => Some(val.clone()),
+        Value::String(s) => s.trim().parse::<u64>().ok().map(|n| json!(n)),
+        _ => None,
+    }
+}
+
+fn coerce_i64(val: &Value) -> Option<Value> {
+    match val {
+        Value::Number(n) if n.as_i64().is_some() => Some(val.clone()),
+        Value::String(s) => s.trim().parse::<i64>().ok().map(|n| json!(n)),
+        _ => None,
+    }
+}
+
+fn coerce_xmux(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = obj.clone();
+    for key in [
+        "maxConnections",
+        "max_connections",
+        "cMaxReuseTimes",
+        "c_max_reuse_times",
+        "hKeepAlivePeriod",
+        "h_keep_alive_period",
+    ] {
+        if let Some(raw) = out.get(key)
+            && let Some(coerced) = coerce_i64(raw)
+        {
+            out.insert(key.to_string(), coerced);
+        }
+    }
+    Value::Object(out)
+}
+
+fn coerce_download_settings(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = obj.clone();
+    if let Some(port) = out.get("port").and_then(coerce_u64) {
+        out.insert("port".to_string(), port);
+    }
+    Value::Object(out)
+}
+
+fn coerce_xhttp_limits(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = obj.clone();
+    for key in [
+        "max_sessions",
+        "max_pending_sessions",
+        "max_buffered_bytes",
+        "max_session_buffered_bytes",
+        "max_requests_per_connection",
+        "max_requests_per_session",
+        "max_requests",
+        "h2_stream_window_bytes",
+        "h2_connection_window_bytes",
+        "setup_timeout_secs",
+        "packet_timeout_secs",
+        "response_header_timeout_secs",
+    ] {
+        if let Some(raw) = out.get(key)
+            && let Some(coerced) = coerce_u64(raw)
+        {
+            out.insert(key.to_string(), coerced);
+        }
+    }
+    Value::Object(out)
+}
+
+fn coerce_xhttp_pool(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = obj.clone();
+    for key in ["max_connections", "max_h1_connections", "idle_timeout_secs"] {
+        if let Some(raw) = out.get(key)
+            && let Some(coerced) = coerce_u64(raw)
+        {
+            out.insert(key.to_string(), coerced);
+        }
+    }
+    if let Some(raw) = out.get("h2_receive_admission")
+        && let Some(coerced) = coerce_bool(raw)
+    {
+        out.insert("h2_receive_admission".to_string(), coerced);
+    }
+    Value::Object(out)
+}
+
+fn is_empty_string_value(val: &Value) -> bool {
+    val.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
+fn check_xpadding_key(key: &str) -> Result<()> {
+    if key.is_empty()
+        || key.bytes().any(|b| {
+            !b.is_ascii()
+                || b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b';' | b'=' | b'&' | b'?' | b'#')
+        })
+        || http::HeaderValue::from_str(key).is_err()
+    {
+        bail!(
+            "invalid XHTTP xPaddingKey {key:?}: must be non-empty ASCII without whitespace, control chars, or ';', '=', '&', '?', '#'"
+        );
+    }
+    Ok(())
+}
+
+fn build_xhttp_config(info: &NodeInfo, inner: Value) -> Result<Value> {
+    if let Some(headers) = info.network_settings.get("headers") {
+        check_http_headers("XHTTP", headers)?;
+    }
     let extra = match info.network_settings.get("extra") {
         Some(Value::Object(m)) => m.clone(),
         Some(Value::String(s)) => serde_json::from_str::<serde_json::Map<String, Value>>(s).unwrap_or_default(),
@@ -589,10 +823,53 @@ fn build_xhttp_config(info: &NodeInfo, inner: Value) -> Value {
         ("download_settings", &["downloadSettings", "download_settings"][..]),
     ] {
         if let Some(val) = keys.iter().filter_map(|k| extra.get(*k)).find(|val| !val.is_null()) {
-            v[dst] = val.clone();
+            match dst {
+                "x_padding_obfs_mode" | "no_sse_header" | "no_grpc_header" => {
+                    if let Some(b) = coerce_bool(val) {
+                        v[dst] = b;
+                    } else if !is_empty_string_value(val) {
+                        v[dst] = val.clone();
+                    }
+                }
+                "sc_max_buffered_posts" | "server_max_header_bytes" => {
+                    if let Some(n) = coerce_u64(val) {
+                        v[dst] = n;
+                    } else if !is_empty_string_value(val) {
+                        v[dst] = val.clone();
+                    }
+                }
+                "sc_max_each_post_bytes" => {
+                    v[dst] = coerce_i64(val).unwrap_or_else(|| val.clone());
+                }
+                "x_padding_key" => {
+                    let s = val
+                        .as_str()
+                        .context("invalid XHTTP xPaddingKey: expected string")?;
+                    check_xpadding_key(s)?;
+                    v[dst] = json!(s);
+                }
+                "x_padding_header" => {
+                    let s = val
+                        .as_str()
+                        .context("invalid XHTTP xPaddingHeader: expected string")?;
+                    http::header::HeaderName::from_bytes(s.as_bytes())
+                        .with_context(|| format!("invalid XHTTP xPaddingHeader {s:?}"))?;
+                    v[dst] = json!(s);
+                }
+                "xmux" => {
+                    v[dst] = coerce_xmux(val);
+                }
+                "download_settings" => {
+                    v[dst] = coerce_download_settings(val);
+                }
+                _ => {
+                    v[dst] = val.clone();
+                }
+            }
         }
     }
     if let Some(headers) = extra.get("headers") {
+        check_http_headers("XHTTP", headers)?;
         let map = string_map(headers);
         if !map.is_empty() {
             v["headers"] = Value::Object(map);
@@ -601,7 +878,7 @@ fn build_xhttp_config(info: &NodeInfo, inner: Value) -> Value {
     if !info.trusted_x_forwarded_for.is_empty() {
         v["trusted_x_forwarded_for"] = json!(info.trusted_x_forwarded_for);
     }
-    v
+    Ok(v)
 }
 
 /// Splits Xray's `/path?ed=2048` into the path and the early-data size.
@@ -632,14 +909,25 @@ fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
         .as_deref()
         .or(tls.server_names.first().map(String::as_str))
         .context("REALITY node without dest/server_name")?;
-    let dest = if dest_host
-        .rsplit_once(':')
-        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-        && !dest_host.ends_with(']')
+    let default_port = tls.dest_port.unwrap_or(443);
+    let dest = if dest_host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{dest_host}]:{default_port}")
+    } else if dest_host.starts_with('[') && dest_host.ends_with(']') {
+        format!("{dest_host}:{default_port}")
+    } else if dest_host
+        .strip_prefix('[')
+        .and_then(|s| s.rsplit_once("]:"))
+        .is_some_and(|(h, p)| h.parse::<std::net::Ipv6Addr>().is_ok() && p.parse::<u16>().is_ok())
+    {
+        dest_host.to_string()
+    } else if !dest_host.starts_with('[')
+        && dest_host
+            .rsplit_once(':')
+            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
     {
         dest_host.to_string()
     } else {
-        format!("{dest_host}:{}", tls.dest_port.unwrap_or(443))
+        format!("{dest_host}:{default_port}")
     };
     let mut short_ids = tls.short_ids.clone();
     if short_ids.is_empty() {
@@ -1510,6 +1798,24 @@ fn wrap_detour_stream(
                             other => other,
                         };
                         v[dst] = json!(norm);
+                    } else if dst == "no_grpc_header" {
+                        if let Some(b) = coerce_bool(val) {
+                            v[dst] = b;
+                        } else if !is_empty_string_value(val) {
+                            v[dst] = val.clone();
+                        }
+                    } else if matches!(dst, "download_idle_timeout_secs" | "packet_pipeline_depth") {
+                        if let Some(n) = coerce_u64(val) {
+                            v[dst] = n;
+                        } else if !is_empty_string_value(val) {
+                            v[dst] = val.clone();
+                        }
+                    } else if dst == "sc_max_each_post_bytes" {
+                        v[dst] = coerce_i64(val).unwrap_or_else(|| val.clone());
+                    } else if dst == "limits" {
+                        v[dst] = coerce_xhttp_limits(val);
+                    } else if dst == "pool" {
+                        v[dst] = coerce_xhttp_pool(val);
                     } else {
                         v[dst] = val.clone();
                     }
@@ -2623,5 +2929,494 @@ mod tests {
             path.to_string_lossy().into_owned(),
         ]))
         .unwrap();
+    }
+
+    #[test]
+    fn bind_address_validates_ip_literals_and_rejects_hostnames() {
+        assert_eq!(bind_address("", 443).unwrap(), "0.0.0.0:443");
+        assert_eq!(bind_address("  127.0.0.1 ", 8443).unwrap(), "127.0.0.1:8443");
+        assert_eq!(bind_address("::", 443).unwrap(), "[::]:443");
+        assert_eq!(bind_address("[2001:db8::1]", 443).unwrap(), "[2001:db8::1]:443");
+        assert_eq!(bind_address("fe80::1%2", 443).unwrap(), "[fe80::1%2]:443");
+        assert_eq!(bind_address("[fe80::1%2]", 443).unwrap(), "[fe80::1%2]:443");
+        assert!(bind_address("not-a-valid-ip", 443).is_err());
+        assert!(bind_address("example.com", 443).is_err());
+        assert!(bind_address("[", 443).is_err());
+        assert!(bind_address("]", 443).is_err());
+        assert!(bind_address("[]", 443).is_err());
+    }
+
+    #[test]
+    fn m_t2_xhttp_string_coercion_tuic_fallback_and_reality_ipv6_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let validate_cfg = |name: &str, servers: &[Value]| {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string(servers).unwrap()).unwrap();
+            rt.block_on(shoes::tunnix::check_config(vec![
+                path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap();
+        };
+
+        // 1. xhttp inbound & outbound stringified booleans/integers in extra
+        let xhttp_out = json!({
+            "tag": "xh-str-out",
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "198.51.100.10", "port": 443, "users": [{"id": "550e8400-e29b-41d4-a716-446655440000"}]}]},
+            "streamSettings": {
+                "network": "xhttp",
+                "security": "tls",
+                "xhttpSettings": {
+                    "path": "/out",
+                    "extra": {
+                        "noGRPCHeader": "1",
+                        "scMaxEachPostBytes": "512000",
+                        "downloadIdleTimeoutSecs": "120",
+                        "packetPipelineDepth": "8",
+                        "pool": {"max_connections": "4", "h2_receive_admission": "TRUE"}
+                    }
+                }
+            }
+        })
+        .to_string();
+        let xhttp_node = node(json!({
+            "protocol": "vless",
+            "server_port": 8443,
+            "tls": 1,
+            "network": "xhttp",
+            "tls_settings": {"server_name": "xstr.example.com"},
+            "network_settings": {
+                "path": "/in",
+                "mode": "stream-up",
+                "extra": {
+                    "xPaddingObfsMode": "TRUE",
+                    "noGRPCHeader": "1",
+                    "noSSEHeader": "false",
+                    "scMaxBufferedPosts": "20",
+                    "scMaxEachPostBytes": "1000000",
+                    "serverMaxHeaderBytes": "16384",
+                    "xmux": {"maxConnections": "0", "cMaxReuseTimes": "5", "hKeepAlivePeriod": "15"},
+                    "downloadSettings": {"address": "dl.example.com", "port": "8443"}
+                }
+            },
+            "routes": [{"id": 1, "action": "route", "match": ["domain:out.example.com"], "action_value": xhttp_out}]
+        }));
+        let servers = build_servers(&xhttp_node, &ctx).unwrap();
+        let xcfg = &servers[0]["protocol"]["default_tls_target"]["protocol"];
+        assert_eq!(xcfg["x_padding_obfs_mode"], true);
+        assert_eq!(xcfg["no_grpc_header"], true);
+        assert_eq!(xcfg["no_sse_header"], false);
+        assert_eq!(xcfg["sc_max_buffered_posts"], 20);
+        assert_eq!(xcfg["sc_max_each_post_bytes"], 1000000);
+        assert_eq!(xcfg["server_max_header_bytes"], 16384);
+        assert_eq!(xcfg["xmux"]["maxConnections"], 0);
+        assert_eq!(xcfg["xmux"]["cMaxReuseTimes"], 5);
+        assert_eq!(xcfg["xmux"]["hKeepAlivePeriod"], 15);
+        assert_eq!(xcfg["download_settings"]["port"], 8443);
+
+        let out_xh = &servers[1]["client_chains"][0]["protocol"]["protocol"];
+        assert_eq!(out_xh["no_grpc_header"], true);
+        assert_eq!(out_xh["sc_max_each_post_bytes"], 512000);
+        assert_eq!(out_xh["download_idle_timeout_secs"], 120);
+        assert_eq!(out_xh["packet_pipeline_depth"], 8);
+        assert_eq!(out_xh["pool"]["max_connections"], 4);
+        assert_eq!(out_xh["pool"]["h2_receive_admission"], true);
+        validate_cfg("xhttp_coerced", &servers);
+
+        // 2. TUIC congestion_control normalization and unknown fallback
+        for (raw, expected) in [
+            ("BBR", Some("bbr")),
+            ("Cubic", Some("cubic")),
+            ("NewReno", Some("new_reno")),
+            ("new_reno", Some("new_reno")),
+            ("unknown_cc_algo", None),
+        ] {
+            let tuic_node = node(json!({
+                "protocol": "tuic",
+                "server_port": 9443,
+                "congestion_control": raw,
+                "tls_settings": {"server_name": "tuic.example.com"}
+            }));
+            let built = build_servers(&tuic_node, &ctx).unwrap();
+            assert_eq!(built[0]["protocol"].get("congestion_control").and_then(Value::as_str), expected);
+            validate_cfg(&format!("tuic_{raw}"), &built);
+        }
+
+        // 3. REALITY IPv6 dest formatting (unbracketed, bracketed, bracketed+port)
+        for (raw_dest, port_opt, expected) in [
+            ("::1", None, "[::1]:443"),
+            ("2001:db8::", Some(8443), "[2001:db8::]:8443"),
+            ("[::1]", Some(8443), "[::1]:8443"),
+            ("[2001:db8::1]:9443", Some(443), "[2001:db8::1]:9443"),
+            ("127.0.0.1:7443", Some(443), "127.0.0.1:7443"),
+            ("127.0.0.1", Some(7443), "127.0.0.1:7443"),
+        ] {
+            let mut tls_settings = json!({
+                "server_names": ["r.example.com"],
+                "dest": raw_dest,
+                "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                "short_id": "ab"
+            });
+            if let Some(p) = port_opt {
+                tls_settings["server_port"] = json!(p);
+            }
+            let r_node = node(json!({
+                "protocol": "vless",
+                "server_port": 443,
+                "tls": 2,
+                "network": "tcp",
+                "tls_settings": tls_settings
+            }));
+            let built = build_servers(&r_node, &ctx).unwrap();
+            assert_eq!(
+                built[0]["protocol"]["reality_targets"]["r.example.com"]["dest"],
+                expected
+            );
+            validate_cfg("reality_dest", &built);
+        }
+    }
+
+    #[test]
+    fn ws_and_httpupgrade_forward_non_host_matching_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let validate_cfg = |name: &str, servers: &[Value]| {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string(servers).unwrap()).unwrap();
+            rt.block_on(shoes::tunnix::check_config(vec![
+                path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap();
+        };
+        for net in ["ws", "httpupgrade"] {
+            let n = node(json!({
+                "protocol": "vmess",
+                "server_port": 8450,
+                "tls": 0,
+                "network": net,
+                "network_settings": {
+                    "path": "/ws4",
+                    "headers": {
+                        "Host": "ws4.example.com",
+                        "X-Edge": "t3",
+                        "X-Custom": "val"
+                    }
+                }
+            }));
+            let built = build_servers(&n, &ctx).unwrap();
+            let target = &built[0]["protocol"]["targets"][0];
+            assert_eq!(target["matching_path"], "/ws4");
+            assert_eq!(target["matching_host"], "ws4.example.com");
+            let headers = target["matching_headers"].as_object().unwrap();
+            assert!(!headers.contains_key("Host"));
+            assert!(!headers.contains_key("host"));
+            assert_eq!(headers.get("X-Edge").and_then(Value::as_str), Some("t3"));
+            assert_eq!(headers.get("X-Custom").and_then(Value::as_str), Some("val"));
+            validate_cfg(&format!("ws_headers_{net}"), &built);
+        }
+
+        let host_only = node(json!({
+            "protocol": "vmess",
+            "server_port": 8451,
+            "tls": 0,
+            "network": "ws",
+            "network_settings": {
+                "path": "/ws-host-only",
+                "headers": {
+                    "host": "only.example.com"
+                }
+            }
+        }));
+        let built_host_only = build_servers(&host_only, &ctx).unwrap();
+        let target_host_only = &built_host_only[0]["protocol"]["targets"][0];
+        assert_eq!(target_host_only["matching_host"], "only.example.com");
+        assert!(target_host_only.get("matching_headers").is_none());
+        validate_cfg("ws_host_only", &built_host_only);
+    }
+
+    #[test]
+    fn ws_and_httpupgrade_header_case_normalization_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let validate_cfg = |name: &str, servers: &[Value]| {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string(servers).unwrap()).unwrap();
+            rt.block_on(shoes::tunnix::check_config(vec![
+                path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap();
+        };
+
+        for (net, host_key, host_val) in [
+            ("ws", "HOST", "expected.probe.test"),
+            ("httpupgrade", "hOsT", "  mixed.probe.test  "),
+        ] {
+            let n = node(json!({
+                "protocol": "vmess",
+                "server_port": 8452,
+                "tls": 0,
+                "network": net,
+                "network_settings": {
+                    "path": "/ws",
+                    "headers": {
+                        host_key: host_val,
+                        "X-Space": "  val  ",
+                        "X-Empty": ""
+                    }
+                }
+            }));
+            let built = build_servers(&n, &ctx).unwrap();
+            let target = &built[0]["protocol"]["targets"][0];
+            assert_eq!(target["matching_host"], host_val.trim());
+            let headers = target["matching_headers"].as_object().unwrap();
+            assert!(!headers.keys().any(|k| k.eq_ignore_ascii_case("host")));
+            assert_eq!(headers.get("X-Space").and_then(Value::as_str), Some("val"));
+            assert_eq!(headers.get("X-Empty").and_then(Value::as_str), Some(""));
+            validate_cfg(&format!("ws_norm_{net}"), &built);
+        }
+
+        for bad_headers in [
+            json!({"x-edge": "v1", "X-Edge": "v2"}),
+            json!({"Host": "a.test", "HOST": "b.test"}),
+            json!({"": "v"}),
+            json!({"   ": "v"}),
+        ] {
+            for net in ["ws", "httpupgrade"] {
+                let n = node(json!({
+                    "protocol": "vmess",
+                    "server_port": 8453,
+                    "tls": 0,
+                    "network": net,
+                    "network_settings": {
+                        "path": "/ws",
+                        "headers": bad_headers
+                    }
+                }));
+                assert!(
+                    build_servers(&n, &ctx).is_err(),
+                    "expected error for {net} with headers {bad_headers}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn http2_and_tcp_http_obfs_and_xhttp_header_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let validate_cfg = |name: &str, servers: &[Value]| {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string(servers).unwrap()).unwrap();
+            rt.block_on(shoes::tunnix::check_config(vec![
+                path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap();
+        };
+
+        // Valid H2 headers (including HOST extraction, space trimming, explicit empty value)
+        let h2_ok = node(json!({
+            "protocol": "vmess",
+            "server_port": 8460,
+            "tls": 0,
+            "network": "http",
+            "network_settings": {
+                "path": "/h2",
+                "headers": {
+                    "HOST": "h2.probe.test",
+                    "X-Resp": "  rval  ",
+                    "X-Empty": ""
+                }
+            }
+        }));
+        let h2_built = build_servers(&h2_ok, &ctx).unwrap();
+        assert_eq!(h2_built[0]["protocol"]["hosts"], json!(["h2.probe.test"]));
+        assert_eq!(h2_built[0]["protocol"]["headers"]["X-Resp"], "rval");
+        assert_eq!(h2_built[0]["protocol"]["headers"]["X-Empty"], "");
+        validate_cfg("h2_headers_ok", &h2_built);
+
+        // Valid tcp_http_obfs response headers
+        let obfs_ok = node(json!({
+            "protocol": "vmess",
+            "server_port": 8461,
+            "tls": 0,
+            "network": "tcp",
+            "network_settings": {
+                "header": {
+                    "type": "http",
+                    "request": {
+                        "path": ["/obfs"],
+                        "headers": {"HOST": "obfs.probe.test"}
+                    },
+                    "response": {
+                        "headers": {
+                            "X-Resp": "  ok  ",
+                            "X-Empty": ""
+                        }
+                    }
+                }
+            }
+        }));
+        let obfs_built = build_servers(&obfs_ok, &ctx).unwrap();
+        assert_eq!(obfs_built[0]["protocol"]["host"], "obfs.probe.test");
+        assert_eq!(obfs_built[0]["protocol"]["response_headers"]["X-Resp"], "ok");
+        assert_eq!(obfs_built[0]["protocol"]["response_headers"]["X-Empty"], "");
+        validate_cfg("obfs_headers_ok", &obfs_built);
+
+        // Invalid headers rejected for H2, tcp_http_obfs response, and xhttp extra.headers
+        for bad_headers in [
+            json!({"": "v"}),
+            json!({"   ": "v"}),
+            json!({"bad name": "v"}),
+            json!({"X-Bad": "a\r\nb"}),
+            json!({"X-Bad": "a\r\n"}),
+            json!({"X-Bad": ["ok", "bad\r\n"]}),
+            json!({"X-Resp": "ok\r\nX-Injected: pwn"}),
+            json!({"x-resp": "v1", "X-Resp": "v2"}),
+        ] {
+            let bad_h2 = node(json!({
+                "protocol": "vmess",
+                "server_port": 8462,
+                "tls": 0,
+                "network": "http",
+                "network_settings": {
+                    "path": "/h2",
+                    "headers": bad_headers
+                }
+            }));
+            assert!(
+                build_servers(&bad_h2, &ctx).is_err(),
+                "H2 must reject {bad_headers}"
+            );
+
+            let bad_obfs = node(json!({
+                "protocol": "vmess",
+                "server_port": 8463,
+                "tls": 0,
+                "network": "tcp",
+                "network_settings": {
+                    "header": {
+                        "type": "http",
+                        "response": {
+                            "headers": bad_headers
+                        }
+                    }
+                }
+            }));
+            assert!(
+                build_servers(&bad_obfs, &ctx).is_err(),
+                "tcp_http_obfs must reject {bad_headers}"
+            );
+
+            let bad_xhttp = node(json!({
+                "protocol": "vless",
+                "server_port": 8464,
+                "tls": 0,
+                "network": "xhttp",
+                "network_settings": {
+                    "path": "/xh",
+                    "extra": {
+                        "headers": bad_headers
+                    }
+                }
+            }));
+            assert!(
+                build_servers(&bad_xhttp, &ctx).is_err(),
+                "xhttp extra.headers must reject {bad_headers}"
+            );
+        }
+
+        for obfs_mode in [false, true] {
+            for (key, valid) in [
+                (json!("x_padding"), true),
+                (json!("xp-key_1"), true),
+                (json!("token"), true),
+                (json!(""), false),
+                (json!("   "), false),
+                (json!("xp\r\nX-Evil: pwn"), false),
+                (json!("xp\n"), false),
+                (json!("xp;Secure"), false),
+                (json!("xp=1"), false),
+                (json!("xp&a=1"), false),
+                (json!("xp?a=1"), false),
+                (json!("xp#frag"), false),
+                (json!("xp key"), false),
+                (json!(123), false),
+            ] {
+                let n = node(json!({
+                    "protocol": "vless",
+                    "server_port": 8465,
+                    "tls": 0,
+                    "network": "xhttp",
+                    "network_settings": {
+                        "path": "/xh",
+                        "extra": {
+                            "xPaddingObfsMode": obfs_mode,
+                            "xPaddingKey": key
+                        }
+                    }
+                }));
+                let built = build_servers(&n, &ctx);
+                assert_eq!(
+                    built.is_ok(),
+                    valid,
+                    "obfs={obfs_mode}, xPaddingKey={key}"
+                );
+                if let Ok(servers) = built {
+                    validate_cfg("xhttp_xpadding_key_ok", &servers);
+                }
+            }
+
+            for (header, valid) in [
+                (json!("X-Pad"), true),
+                (json!(""), false),
+                (json!("bad header"), false),
+                (json!("X-Bad\r\n"), false),
+                (json!(123), false),
+            ] {
+                let n = node(json!({
+                    "protocol": "vless",
+                    "server_port": 8466,
+                    "tls": 0,
+                    "network": "xhttp",
+                    "network_settings": {
+                        "path": "/xh",
+                        "extra": {
+                            "xPaddingObfsMode": obfs_mode,
+                            "xPaddingHeader": header
+                        }
+                    }
+                }));
+                let built = build_servers(&n, &ctx);
+                assert_eq!(
+                    built.is_ok(),
+                    valid,
+                    "obfs={obfs_mode}, xPaddingHeader={header}"
+                );
+                if let Ok(servers) = built {
+                    validate_cfg("xhttp_xpadding_header_ok", &servers);
+                }
+            }
+        }
     }
 }

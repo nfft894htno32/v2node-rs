@@ -44,12 +44,31 @@ impl TcpHttpObfsServerHandler {
         }
     }
 
-    fn build_response_head(&self) -> Vec<u8> {
+    fn build_response_head(&self) -> io::Result<Vec<u8>> {
         let mut head = String::from("HTTP/1.1 200 OK\r\n");
         let mut has_cache = false;
         let mut has_pragma = false;
         let mut has_conn = false;
+        let mut seen = std::collections::HashSet::with_capacity(self.response_headers.len());
         for (k, v) in &self.response_headers {
+            let name = http::header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid TCP HTTP obfs response header name {k:?}"),
+                )
+            })?;
+            if !seen.insert(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("duplicate TCP HTTP obfs response header {k:?}"),
+                ));
+            }
+            http::HeaderValue::from_str(v).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid TCP HTTP obfs response header value for {k:?}"),
+                )
+            })?;
             let kl = k.to_ascii_lowercase();
             if kl == "cache-control" {
                 has_cache = true;
@@ -70,7 +89,7 @@ impl TcpHttpObfsServerHandler {
             head.push_str("Connection: keep-alive\r\n");
         }
         head.push_str("\r\n");
-        head.into_bytes()
+        Ok(head.into_bytes())
     }
 }
 
@@ -176,10 +195,8 @@ impl TcpServerHandler for TcpHttpObfsServerHandler {
                 Some(leftover.to_vec().into_boxed_slice()),
             ))
         };
-        let wrapped = Box::new(HttpObfsResponseStream::new(
-            stream,
-            self.build_response_head(),
-        ));
+        let head = self.build_response_head()?;
+        let wrapped = Box::new(HttpObfsResponseStream::new(stream, head));
         self.inner.setup_server_stream(wrapped).await
     }
 }
@@ -346,5 +363,45 @@ mod tests {
         let n = cli.read(&mut err_buf).await.unwrap();
         assert!(String::from_utf8_lossy(&err_buf[..n]).starts_with("HTTP/1.1 404 Not Found"));
         assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_http_obfs_rejects_invalid_and_duplicate_response_headers() {
+        for bad_headers in [
+            std::collections::BTreeMap::from([(
+                "X-Resp".to_string(),
+                "ok\r\nX-Injected: pwn".to_string(),
+            )]),
+            std::collections::BTreeMap::from([(String::new(), "ok".to_string())]),
+            std::collections::BTreeMap::from([("bad name".to_string(), "ok".to_string())]),
+            std::collections::BTreeMap::from([
+                ("x-resp".to_string(), "v1".to_string()),
+                ("X-Resp".to_string(), "v2".to_string()),
+            ]),
+        ] {
+            let handler = TcpHttpObfsServerHandler::new(
+                vec!["/obfs".to_string()],
+                Some("obfs.example.com".to_string()),
+                bad_headers,
+                Box::new(EchoInner),
+            );
+            let (srv, mut cli) = tokio::io::duplex(4096);
+            let task = tokio::spawn(async move {
+                handler.setup_server_stream(Box::new(srv)).await
+            });
+            cli.write_all(b"GET /obfs HTTP/1.1\r\nHost: obfs.example.com\r\n\r\nPING")
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            let _ = cli.read_to_end(&mut buf).await;
+            assert!(
+                buf.is_empty(),
+                "must not write injected response headers on wire, got {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+            let res = task.await.unwrap();
+            assert!(res.is_err());
+            assert_eq!(res.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }
