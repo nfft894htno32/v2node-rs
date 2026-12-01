@@ -180,7 +180,8 @@ async fn prepare_tracking(
     control: &mut Option<crate::control::runtime::ControlService>,
 ) -> io::Result<PreparedServers> {
     let mut cache_lease = previous_servers.and_then(|previous| previous.cache_lease.clone());
-    let (mut validated, _snapshot, _memory) = load_candidate(
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let (mut validated, snapshot, memory) = load_candidate(
         paths,
         configs,
         discovered,

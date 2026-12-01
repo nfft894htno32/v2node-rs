@@ -747,7 +747,7 @@ pub(crate) struct TcpListeners {
     sockets: HashMap<SocketAddr, Arc<tokio::net::TcpListener>>,
     // Automatic ports participate in overlap checks without extending socket ownership.
     automatic_sockets: Vec<Weak<tokio::net::TcpListener>>,
-    admission: Option<tokio_util::sync::CancellationToken>,
+    pub(crate) admission: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl TcpListeners {
@@ -983,8 +983,13 @@ async fn start_tcp_servers(
                 }
                 let listener = crate::socket_util::new_unix_listener(path_buf, 4096)?;
                 let tcp_handler: Arc<dyn TcpServerHandler> =
-                    create_tcp_server_handler(protocol, &client_proxy_selector, &resolver, None)?
-                        .into();
+                    super::tcp_server_handler_factory::create_tcp_server_handler(
+                        protocol,
+                        &client_proxy_selector,
+                        &resolver,
+                        None,
+                    )?
+                    .into();
                 let admission = sockets.admission.clone();
                 let handle = crate::network_tasks::spawn(async move {
                     if let Some(admission) = admission {
