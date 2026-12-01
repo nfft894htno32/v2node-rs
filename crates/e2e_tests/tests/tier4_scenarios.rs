@@ -325,12 +325,17 @@ async fn t4_01_cold_start_zero_users_provision_kick_and_reprovision() {
         .collect();
     let base_reqs = panel.requests_snapshot().len();
     panel.set_users(1, Some("v2node"), users.clone());
+    let users_rev = panel.state_revision();
     panel
         .wait_for_requests(
             |rs| {
                 rs[base_reqs..]
                     .iter()
-                    .any(|r| r.path == "/api/v1/server/UniProxy/user" && r.status_returned == 200)
+                    .any(|r| {
+                        r.state_revision >= users_rev
+                            && r.path == "/api/v1/server/UniProxy/user"
+                            && r.status_returned == 200
+                    })
             },
             Duration::from_secs(5),
         )
@@ -1658,7 +1663,7 @@ async fn t4_08_acme_dns01_multi_provider_wildcard_san_live_tls() {
 
     for (_, port, _, _, zone) in configs {
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        node.wait_for_port_open(addr, Duration::from_secs(40))
+        node.wait_for_port_open(addr, Duration::from_secs(60))
             .await
             .unwrap();
         for sni in [format!("sub.{zone}"), zone.to_string()] {

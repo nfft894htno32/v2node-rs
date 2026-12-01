@@ -54,6 +54,7 @@ pub struct NodePanelData {
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
     pub timestamp_ms: u128,
+    pub state_revision: u64,
     pub method: String,
     pub path: String,
     pub query: String,
@@ -83,6 +84,7 @@ pub struct PanelState {
     pub ua_filter_enabled: bool,
     pub ua_strict_mode: bool,
     pub ua_trap_hits: Arc<AtomicUsize>,
+    pub state_revision: u64,
     pub nodes: BTreeMap<(i64, Option<String>), NodePanelData>,
     pub requests: Vec<RecordedRequest>,
     pub pushes: Vec<PushRecord>,
@@ -97,6 +99,7 @@ impl PanelState {
             ua_filter_enabled: true,
             ua_strict_mode: true,
             ua_trap_hits: Arc::new(AtomicUsize::new(0)),
+            state_revision: 0,
             nodes: BTreeMap::new(),
             requests: Vec::new(),
             pushes: Vec::new(),
@@ -247,6 +250,7 @@ impl MockPanel {
 
     pub fn set_v2_config(&self, node_id: i64, cfg: Value) {
         let mut s = self.state.write().unwrap();
+        s.state_revision = s.state_revision.saturating_add(1);
         let entry = s.nodes.entry((node_id, Some("v2node".to_string()))).or_default();
         entry.v2_config = Some(cfg);
     }
@@ -254,6 +258,7 @@ impl MockPanel {
     pub fn set_v1_config(&self, node_id: i64, node_type: Option<&str>, cfg: Value) {
         let key = (node_id, node_type.map(normalize_node_type));
         let mut s = self.state.write().unwrap();
+        s.state_revision = s.state_revision.saturating_add(1);
         let entry = s.nodes.entry(key).or_default();
         entry.v1_config = Some(cfg);
     }
@@ -264,6 +269,7 @@ impl MockPanel {
             Some(normalize_node_type(node_type.unwrap_or("v2node"))),
         );
         let mut s = self.state.write().unwrap();
+        s.state_revision = s.state_revision.saturating_add(1);
         let entry = s.nodes.entry(key).or_default();
         entry.users = users;
     }
@@ -279,13 +285,19 @@ impl MockPanel {
             Some(normalize_node_type(node_type.unwrap_or("v2node"))),
         );
         let mut s = self.state.write().unwrap();
+        s.state_revision = s.state_revision.saturating_add(1);
         let entry = s.nodes.entry(key).or_default();
         entry.alivelist = alivelist;
     }
 
     pub fn inject_fault(&self, endpoint: EndpointKind, fault: PanelFault) {
         let mut s = self.state.write().unwrap();
+        s.state_revision = s.state_revision.saturating_add(1);
         s.faults.entry(endpoint).or_default().push_back(fault);
+    }
+
+    pub fn state_revision(&self) -> u64 {
+        self.state.read().unwrap().state_revision
     }
 
     pub fn set_ua_filter(&self, enabled: bool, strict_mode: bool) {
@@ -473,8 +485,10 @@ async fn handle_panel_request(
     let params = extract_params(&query, &body_bytes);
 
     let mut close_conn = false;
+    let request_revision;
     let resp = {
         let mut s = state.write().unwrap();
+        request_revision = s.state_revision;
 
         // 1. UAfilter check
         if s.ua_filter_enabled {
@@ -492,6 +506,7 @@ async fn handle_panel_request(
                     .unwrap();
                 s.requests.push(RecordedRequest {
                     timestamp_ms: now_ms(),
+                    state_revision: request_revision,
                     method,
                     path,
                     query,
@@ -582,6 +597,7 @@ async fn handle_panel_request(
                             let r = json_response(StatusCode::INTERNAL_SERVER_ERROR, &b, None);
                             s.requests.push(RecordedRequest {
                                 timestamp_ms: now_ms(),
+                                state_revision: request_revision,
                                 method,
                                 path,
                                 query,
@@ -597,6 +613,7 @@ async fn handle_panel_request(
                             let r = json_response(StatusCode::INTERNAL_SERVER_ERROR, &b, None);
                             s.requests.push(RecordedRequest {
                                 timestamp_ms: now_ms(),
+                                state_revision: request_revision,
                                 method,
                                 path,
                                 query,
@@ -731,6 +748,7 @@ async fn handle_panel_request(
         let mut s = state.write().unwrap();
         s.requests.push(RecordedRequest {
             timestamp_ms: now_ms(),
+            state_revision: request_revision,
             method,
             path,
             query,

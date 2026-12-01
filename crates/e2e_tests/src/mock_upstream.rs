@@ -377,9 +377,10 @@ async fn handle_socks5_conn(
 
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
-    if req[0] != 0x05 || req[1] != 0x01 {
+    if req[0] != 0x05 || (req[1] != 0x01 && req[1] != 0x03) {
         bail!("unsupported socks cmd {}", req[1]);
     }
+    let cmd = req[1];
     let host = match req[3] {
         0x01 => {
             let mut ip = [0u8; 4];
@@ -403,6 +404,82 @@ async fn handle_socks5_conn(
     let mut port_buf = [0u8; 2];
     client.read_exact(&mut port_buf).await?;
     let port = u16::from_be_bytes(port_buf);
+
+    if cmd == 0x03 {
+        let udp_relay = UdpSocket::bind("127.0.0.1:0").await?;
+        let relay_port = udp_relay.local_addr()?.port();
+        let mut reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
+        reply[8..10].copy_from_slice(&relay_port.to_be_bytes());
+        client.write_all(&reply).await?;
+
+        let upstream_udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut tcp_buf = [0u8; 64];
+        let mut udp_buf = [0u8; 65535];
+        let mut up_buf = [0u8; 65535];
+        let mut client_udp_addr: Option<SocketAddr> = None;
+
+        loop {
+            tokio::select! {
+                res = client.read(&mut tcp_buf) => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                res = udp_relay.recv_from(&mut udp_buf) => {
+                    let Ok((n, src)) = res else { break };
+                    client_udp_addr = Some(src);
+                    if n < 10 || udp_buf[2] != 0 {
+                        continue;
+                    }
+                    let (dst_host, off) = match udp_buf[3] {
+                        0x01 if n >= 10 => {
+                            let ip = Ipv4Addr::new(udp_buf[4], udp_buf[5], udp_buf[6], udp_buf[7]);
+                            (ip.to_string(), 8usize)
+                        }
+                        0x03 if n >= 7 => {
+                            let dlen = udp_buf[4] as usize;
+                            if n < 5 + dlen + 2 {
+                                continue;
+                            }
+                            (String::from_utf8_lossy(&udp_buf[5..5 + dlen]).to_string(), 5 + dlen)
+                        }
+                        0x04 if n >= 22 => {
+                            let ip_bytes: [u8; 16] = udp_buf[4..20].try_into().unwrap();
+                            (IpAddr::from(ip_bytes).to_string(), 20usize)
+                        }
+                        _ => continue,
+                    };
+                    let dst_port = u16::from_be_bytes([udp_buf[off], udp_buf[off + 1]]);
+                    let payload = &udp_buf[off + 2..n];
+                    dialed_targets.lock().unwrap().push((dst_host.clone(), dst_port));
+                    let _ = upstream_udp.send_to(payload, (dst_host.as_str(), dst_port)).await;
+                }
+                res = upstream_udp.recv_from(&mut up_buf) => {
+                    let Ok((n, from)) = res else { break };
+                    if let Some(peer) = client_udp_addr {
+                        let mut pkt = Vec::with_capacity(24 + n);
+                        pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+                        match from {
+                            SocketAddr::V4(v4) => {
+                                pkt.push(0x01);
+                                pkt.extend_from_slice(&v4.ip().octets());
+                                pkt.extend_from_slice(&v4.port().to_be_bytes());
+                            }
+                            SocketAddr::V6(v6) => {
+                                pkt.push(0x04);
+                                pkt.extend_from_slice(&v6.ip().octets());
+                                pkt.extend_from_slice(&v6.port().to_be_bytes());
+                            }
+                        }
+                        pkt.extend_from_slice(&up_buf[..n]);
+                        let _ = udp_relay.send_to(&pkt, peer).await;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
 
     dialed_targets.lock().unwrap().push((host.clone(), port));
     let mut upstream = TcpStream::connect((host.as_str(), port))

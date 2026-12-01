@@ -179,8 +179,18 @@ fn exe_candidates(dir: &Path, custom_bin: Option<&str>) -> Vec<PathBuf> {
 
 fn default_target_roots() -> Vec<PathBuf> {
     let mut target_roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(target_root) = exe
+            .parent()
+            .and_then(|p| if p.ends_with("deps") { p.parent() } else { Some(p) })
+            .and_then(|p| p.parent())
+    {
+        target_roots.push(target_root.to_path_buf());
+    }
     let e2e_td = e2e_target_dir();
-    target_roots.push(e2e_td);
+    if !target_roots.contains(&e2e_td) {
+        target_roots.push(e2e_td);
+    }
     let root_td = repo_root().join("target");
     if !target_roots.contains(&root_td) {
         target_roots.push(root_td);
@@ -205,6 +215,25 @@ fn find_existing_binary_in_roots(
             for cand in exe_candidates(&dir, custom_bin) {
                 if cand.is_file() {
                     return Some(cand);
+                }
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling_is_release = dir.components().any(|c| c.as_os_str() == "release");
+        if sibling_is_release == release_only {
+            for cand in exe_candidates(dir, custom_bin) {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            if let Some(parent_dir) = dir.parent() {
+                for cand in exe_candidates(parent_dir, custom_bin) {
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
                 }
             }
         }
@@ -646,7 +675,7 @@ mod tests {
     #[test]
     fn find_existing_binary_never_picks_release_for_debug() {
         let ws = TempWorkspace::new().unwrap();
-        let td = ws.root().join("target-e2e");
+        let td = ws.root().join("mock-target");
         let suffix = std::env::consts::EXE_SUFFIX;
         let rel_bin = td.join("release").join(format!("my-node{suffix}"));
         let other_dbg_bin = td.join("debug").join(format!("tunnix-node{suffix}"));
@@ -677,7 +706,7 @@ mod tests {
         use std::ffi::OsString;
 
         let ws = TempWorkspace::new().unwrap();
-        let td = ws.root().join("target-e2e");
+        let td = ws.root().join("mock-target");
         let suffix = std::env::consts::EXE_SUFFIX;
         let dbg_bin = td.join("debug").join(format!("v2node{suffix}"));
         let rel_bin = td.join("release").join(format!("v2node{suffix}"));
@@ -811,6 +840,7 @@ pub enum InstallSha256Mode {
     Missing404,
     Mismatch,
     TamperedTarball,
+    WrongFilename,
 }
 
 fn tamper_tarball_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -994,6 +1024,13 @@ pub async fn run_install_sh_sandboxed(mode: InstallSha256Mode) -> Result<Install
                                         .next()
                                         .unwrap_or("tunnix-node-linux-amd64.tar.gz");
                                     let body = format!("{:064x}  {fname}\n", 0u8);
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap()
+                                }
+                                InstallSha256Mode::WrongFilename => {
+                                    let body = format!("{valid_sha}  wrong-archive.tar.gz\n");
                                     Response::builder()
                                         .status(StatusCode::OK)
                                         .body(Full::new(Bytes::from(body)))

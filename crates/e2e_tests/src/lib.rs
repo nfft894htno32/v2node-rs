@@ -27,12 +27,14 @@ pub fn ref_repo_dir(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Returns the isolated target directory for E2E builds (`CARGO_TARGET_DIR` if set, else `<repo_root>/target-e2e`).
+/// Returns the safe non-deadlocking nested target directory for E2E `cargo` sub-invocations
+/// (`<CARGO_TARGET_DIR>/e2e-nested` if set, else `<repo_root>/target/e2e-nested`).
 pub fn e2e_target_dir() -> PathBuf {
-    match std::env::var_os("CARGO_TARGET_DIR") {
+    let base = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => repo_root().join("target-e2e"),
-    }
+        _ => repo_root().join("target"),
+    };
+    base.join("e2e-nested")
 }
 
 /// Allocates an available ephemeral TCP port on `127.0.0.1`.

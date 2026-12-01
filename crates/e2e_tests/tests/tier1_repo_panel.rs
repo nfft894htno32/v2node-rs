@@ -286,6 +286,8 @@ fn f2_t1_no_release_max_level_info_in_manifests() {
 fn f2_t1_cargo_check_workspace_passes() {
     let out = Command::new("cargo")
         .arg("check")
+        .arg("--workspace")
+        .arg("--all-targets")
         .arg("--locked")
         .arg("--target-dir")
         .arg(e2e_target_dir())
