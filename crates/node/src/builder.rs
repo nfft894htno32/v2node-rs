@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use log::warn;
+use log::{error, warn};
 use serde_json::{Value, json};
 
 use crate::panel::{NodeInfo, Protocol, Security};
@@ -34,9 +34,11 @@ const BLOCKED_RANGES: &[&str] = &[
 pub struct BuildContext<'a> {
     /// Unique per node, e.g. `node-3`.
     pub tag: &'a str,
+    /// Panel node ID (used for legacy Go v2node `/etc/v2node/{protocol}{node_id}.cer/.key` fallback).
+    pub node_id: Option<i64>,
     pub placeholder: &'a str,
     pub cert_dir: &'a Path,
-    /// Certificate obtained by ACME for cert_mode http/dns: (cert, key).
+    /// Certificate obtained by ACME for cert_mode http/tls/dns: (cert, key).
     pub acme: Option<(String, String)>,
     pub data_dir: Option<&'a Path>,
     pub asset_dir: Option<&'a Path>,
@@ -54,8 +56,8 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
     if vision && info.protocol != Protocol::Vless {
         bail!("flow xtls-rprx-vision requires VLESS");
     }
-    let (rules, outbounds) = rules_and_outbounds(info, ctx);
-    let dns = build_dns_config(&info.routes, ctx);
+    let (rules, outbounds) = rules_and_outbounds(info, ctx)?;
+    let dns = build_dns_config(&info.routes, ctx)?;
     let address = bind_address(&info.listen_ip, info.port)?;
 
     let mut server = match info.protocol {
@@ -79,6 +81,12 @@ pub fn build_servers(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<Vec<Valu
             let protocol = match info.security {
                 Security::None => transported,
                 Security::Reality => reality(info, transported, vision)?,
+                Security::Tls if matches!(info.tls.cert_mode.as_str(), "none" | "") => {
+                    // Reverse-proxy TLS termination (Nginx/Caddy/Cloudflare):
+                    // panel sets tls=1 for client subscriptions while cert_mode="none"/""
+                    // keeps the node inbound plaintext (matching Go v2node core/inbound.go).
+                    transported
+                }
                 Security::Tls => {
                     let (cert, key) = certificate(info, ctx)?;
                     let mut target = json!({
@@ -945,12 +953,10 @@ fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
         .strip_prefix('[')
         .and_then(|s| s.rsplit_once("]:"))
         .is_some_and(|(h, p)| is_ipv6_literal(h) && p.parse::<u16>().is_ok())
-    {
-        dest_host.to_string()
-    } else if !dest_host.starts_with('[')
-        && dest_host
-            .rsplit_once(':')
-            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        || (!dest_host.starts_with('[')
+            && dest_host
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok()))
     {
         dest_host.to_string()
     } else {
@@ -989,6 +995,34 @@ fn reality(info: &NodeInfo, protocol: Value, vision: bool) -> Result<Value> {
     Ok(json!({"type": "tls", "reality_targets": targets}))
 }
 
+/// Candidate `(cert, key)` paths for pre-existing node certificates (e.g., `/etc/v2node/{protocol}{node_id}.cer/.key`).
+fn existing_cert_candidates(info: &NodeInfo, ctx: &BuildContext<'_>) -> Vec<(PathBuf, PathBuf)> {
+    let mut candidates = Vec::new();
+    if let Some(nid) = ctx.node_id {
+        let mut bases = vec![format!("{}{}", info.protocol, nid)];
+        if info.protocol == Protocol::Hysteria2 {
+            bases.push(format!("hysteria{nid}"));
+        }
+        for base in bases {
+            for dir in [
+                Path::new("/etc/v2node"),
+                Path::new("/etc/tunnix-node"),
+                ctx.cert_dir,
+            ] {
+                candidates.push((
+                    dir.join(format!("{base}.cer")),
+                    dir.join(format!("{base}.key")),
+                ));
+                candidates.push((
+                    dir.join(format!("{base}.crt")),
+                    dir.join(format!("{base}.key")),
+                ));
+            }
+        }
+    }
+    candidates
+}
+
 /// Resolves the certificate files for a TLS/QUIC inbound.
 fn certificate(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<(String, String)> {
     let tls = &info.tls;
@@ -1006,15 +1040,37 @@ fn certificate(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<(String, Strin
     };
     match tls.cert_mode.as_str() {
         "file" => {
-            let (c, k) = default_paths();
-            let cert = tls
-                .cert_file
-                .clone()
-                .unwrap_or_else(|| c.display().to_string());
-            let key = tls
-                .key_file
-                .clone()
-                .unwrap_or_else(|| k.display().to_string());
+            let (default_c, default_k) = default_paths();
+            let (cert, key) = match (&tls.cert_file, &tls.key_file) {
+                (Some(c), Some(k)) => (c.clone(), k.clone()),
+                (c_opt, k_opt) => {
+                    let mut candidates: Vec<(PathBuf, PathBuf)> =
+                        vec![(default_c.clone(), default_k.clone())];
+                    candidates.extend(existing_cert_candidates(info, ctx));
+                    let resolved = candidates.into_iter().find_map(|(cand_c, cand_k)| {
+                        let c = c_opt
+                            .as_ref()
+                            .map(PathBuf::from)
+                            .unwrap_or(cand_c);
+                        let k = k_opt
+                            .as_ref()
+                            .map(PathBuf::from)
+                            .unwrap_or(cand_k);
+                        (c.exists() && k.exists()).then(|| (c.display().to_string(), k.display().to_string()))
+                    });
+                    match resolved {
+                        Some(pair) => pair,
+                        None => (
+                            c_opt
+                                .clone()
+                                .unwrap_or_else(|| default_c.display().to_string()),
+                            k_opt
+                                .clone()
+                                .unwrap_or_else(|| default_k.display().to_string()),
+                        ),
+                    }
+                }
+            };
             if !Path::new(&cert).exists() || !Path::new(&key).exists() {
                 bail!("cert_mode=file but {cert} / {key} not found on this server");
             }
@@ -1029,7 +1085,46 @@ fn certificate(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<(String, Strin
             write_private(&k, key)?;
             Ok((c.display().to_string(), k.display().to_string()))
         }
-        "self" | "none" | "" => {
+        "self" => {
+            let explicit_cert = tls
+                .cert_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_key = tls
+                .key_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (explicit_cert, explicit_key) {
+                (Some(cert), Some(key)) => {
+                    if !Path::new(cert).is_file() || !Path::new(key).is_file() {
+                        bail!(
+                            "cert_mode=self specifies cert_file/key_file but {cert} / {key} not found on this server"
+                        );
+                    }
+                    Ok((cert.to_string(), key.to_string()))
+                }
+                (Some(cert), None) => {
+                    bail!("cert_mode=self specifies cert_file ({cert}) without key_file");
+                }
+                (None, Some(key)) => {
+                    bail!("cert_mode=self specifies key_file ({key}) without cert_file");
+                }
+                (None, None) => {
+                    if let Some((c, k)) = existing_cert_candidates(info, ctx)
+                        .into_iter()
+                        .find(|(c, k)| c.is_file() && k.is_file())
+                    {
+                        return Ok((c.display().to_string(), k.display().to_string()));
+                    }
+                    let (c, k) = default_paths();
+                    self_signed(&names, &c, &k)?;
+                    Ok((c.display().to_string(), k.display().to_string()))
+                }
+            }
+        }
+        "none" | "" => {
             let (c, k) = default_paths();
             self_signed(&names, &c, &k)?;
             Ok((c.display().to_string(), k.display().to_string()))
@@ -1094,6 +1189,7 @@ enum DetourTarget {
     Direct {
         tag: Option<String>,
         override_address: Option<String>,
+        bind_address: Option<String>,
     },
     Client {
         tag: Option<String>,
@@ -1106,7 +1202,7 @@ tokio::task_local! {
     pub(crate) static TEST_ALLOW_PRIVATE: bool;
 }
 
-fn rules_and_outbounds(info: &NodeInfo, ctx: &BuildContext<'_>) -> (Value, Vec<Value>) {
+fn rules_and_outbounds(info: &NodeInfo, ctx: &BuildContext<'_>) -> Result<(Value, Vec<Value>)> {
     // TUNNIX_ALLOW_PRIVATE=1 lifts the private-range block (local testing only).
     let allow_private = std::env::var("TUNNIX_ALLOW_PRIVATE").is_ok_and(|v| v == "1")
         || {
@@ -1131,22 +1227,34 @@ fn rules_and_outbounds(info: &NodeInfo, ctx: &BuildContext<'_>) -> (Value, Vec<V
         let action = route.action.as_str();
         match action {
             "block" => {
-                if let Some(cond) = combine_conditions(domain_conditions(&route.matches, action, ctx)) {
+                let has_entries = route.matches.iter().any(|m| !m.trim().is_empty());
+                if let Some(cond) = combine_conditions(domain_conditions(&route.matches, action, ctx)?) {
                     rules.push(json!({
                         "conditions": cond,
                         "action": "block",
                         "overrides_dns_interception": true,
                     }));
+                } else if has_entries {
+                    bail!(
+                        "route rule (block) has non-empty matches {:?} but none are valid or supported; refusing fail-open",
+                        route.matches
+                    );
                 }
             }
             "block_ip" => {
-                if let Some(cond) = combine_conditions(ip_conditions(&route.matches, action, ctx)) {
+                let has_entries = route.matches.iter().any(|m| !m.trim().is_empty());
+                if let Some(cond) = combine_conditions(ip_conditions(&route.matches, action, ctx)?) {
                     rules.push(json!({
                         "conditions": cond,
                         "no_resolve": true,
                         "action": "block",
                         "overrides_dns_interception": true,
                     }));
+                } else if has_entries {
+                    bail!(
+                        "route rule (block_ip) has non-empty matches {:?} but none are valid or supported; refusing fail-open",
+                        route.matches
+                    );
                 }
             }
             "block_port" => {
@@ -1169,59 +1277,92 @@ fn rules_and_outbounds(info: &NodeInfo, ctx: &BuildContext<'_>) -> (Value, Vec<V
             }
             "dns" | "" => {}
             "route" => {
-                let Some(cond) = combine_conditions(domain_conditions(&route.matches, action, ctx))
+                let Some(cond) = combine_conditions(domain_conditions(&route.matches, action, ctx)?)
                 else {
                     continue;
                 };
-                if let Some(raw) = route.action_value.as_deref()
-                    && let Some(detour) = parse_outbound_detour(raw, action)
-                {
-                    emit_detour_rule(
-                        cond,
-                        false,
-                        detour,
-                        &mut rules,
-                        &mut outbounds,
-                        &mut seen_tags,
-                    );
-                } else if route.action_value.is_none() {
-                    warn!("route rule (route) missing action_value; skipped");
-                }
+                let detour = match route.action_value.as_deref() {
+                    Some(raw) => match parse_outbound_detour(raw, action) {
+                        Some(d) => d,
+                        None => {
+                            error!(
+                                "route rule (route) outbound is unsupported or invalid; blocking matched traffic (fail-closed)"
+                            );
+                            DetourTarget::Block
+                        }
+                    },
+                    None => {
+                        error!(
+                            "route rule (route) missing action_value; blocking matched traffic (fail-closed)"
+                        );
+                        DetourTarget::Block
+                    }
+                };
+                emit_detour_rule(
+                    cond,
+                    false,
+                    detour,
+                    &mut rules,
+                    &mut outbounds,
+                    &mut seen_tags,
+                );
             }
             "route_ip" => {
-                let Some(cond) = combine_conditions(ip_conditions(&route.matches, action, ctx)) else {
+                let Some(cond) = combine_conditions(ip_conditions(&route.matches, action, ctx)?) else {
                     continue;
                 };
-                if let Some(raw) = route.action_value.as_deref()
-                    && let Some(detour) = parse_outbound_detour(raw, action)
-                {
-                    emit_detour_rule(
-                        cond,
-                        true,
-                        detour,
-                        &mut rules,
-                        &mut outbounds,
-                        &mut seen_tags,
-                    );
-                } else if route.action_value.is_none() {
-                    warn!("route rule (route_ip) missing action_value; skipped");
-                }
+                let detour = match route.action_value.as_deref() {
+                    Some(raw) => match parse_outbound_detour(raw, action) {
+                        Some(d) => d,
+                        None => {
+                            error!(
+                                "route rule (route_ip) outbound is unsupported or invalid; blocking matched traffic (fail-closed)"
+                            );
+                            DetourTarget::Block
+                        }
+                    },
+                    None => {
+                        error!(
+                            "route rule (route_ip) missing action_value; blocking matched traffic (fail-closed)"
+                        );
+                        DetourTarget::Block
+                    }
+                };
+                emit_detour_rule(
+                    cond,
+                    true,
+                    detour,
+                    &mut rules,
+                    &mut outbounds,
+                    &mut seen_tags,
+                );
             }
             "default_out" => {
-                if let Some(raw) = route.action_value.as_deref()
-                    && let Some(detour) = parse_outbound_detour(raw, action)
-                {
-                    emit_detour_rule(
-                        json!({"any_destination": true}),
-                        false,
-                        detour,
-                        &mut rules,
-                        &mut outbounds,
-                        &mut seen_tags,
-                    );
-                } else if route.action_value.is_none() {
-                    warn!("route rule (default_out) missing action_value; skipped");
-                }
+                let detour = match route.action_value.as_deref() {
+                    Some(raw) => match parse_outbound_detour(raw, action) {
+                        Some(d) => d,
+                        None => {
+                            error!(
+                                "route rule (default_out) outbound is unsupported or invalid; blocking unmatched traffic (fail-closed)"
+                            );
+                            DetourTarget::Block
+                        }
+                    },
+                    None => {
+                        error!(
+                            "route rule (default_out) missing action_value; blocking unmatched traffic (fail-closed)"
+                        );
+                        DetourTarget::Block
+                    }
+                };
+                emit_detour_rule(
+                    json!({"any_destination": true}),
+                    false,
+                    detour,
+                    &mut rules,
+                    &mut outbounds,
+                    &mut seen_tags,
+                );
             }
             other => {
                 warn!("route action {other:?} is not supported; skipped");
@@ -1234,7 +1375,7 @@ fn rules_and_outbounds(info: &NodeInfo, ctx: &BuildContext<'_>) -> (Value, Vec<V
         "action": "allow",
         "client_chain": {"protocol": {"type": "direct"}},
     }));
-    (Value::Array(rules), outbounds)
+    Ok((Value::Array(rules), outbounds))
 }
 
 fn register_client_group(
@@ -1289,18 +1430,23 @@ fn emit_detour_rule(
         DetourTarget::Direct {
             tag,
             override_address,
+            bind_address,
         } => {
+            let mut direct_chain = json!({"protocol": {"type": "direct"}});
+            if let Some(ip) = bind_address {
+                direct_chain["bind_address"] = json!(ip);
+            }
             let client_chain = match tag {
                 Some(t) if t != "direct" => {
                     let group_name = register_client_group(
                         t,
-                        json!([{"protocol": {"type": "direct"}}]),
+                        json!([direct_chain]),
                         outbounds,
                         seen_tags,
                     );
                     json!(group_name)
                 }
-                _ => json!({"protocol": {"type": "direct"}}),
+                _ => direct_chain,
             };
             let mut r = json!({
                 "conditions": conditions,
@@ -1347,7 +1493,10 @@ fn combine_conditions(mut conds: Vec<Value>) -> Option<Value> {
     }
 }
 
-fn build_dns_config(routes: &[crate::panel::Route], ctx: &BuildContext<'_>) -> Option<Value> {
+fn build_dns_config(
+    routes: &[crate::panel::Route],
+    ctx: &BuildContext<'_>,
+) -> Result<Option<Value>> {
     let mut default_servers: Vec<String> = Vec::new();
     let mut dns_routes: Vec<Value> = Vec::new();
     for route in routes {
@@ -1366,7 +1515,9 @@ fn build_dns_config(routes: &[crate::panel::Route], ctx: &BuildContext<'_>) -> O
             if !default_servers.contains(&server_url) {
                 default_servers.push(server_url);
             }
-        } else if let Some(cond) = combine_conditions(domain_conditions(&route.matches, "dns", ctx)) {
+        } else if let Some(cond) =
+            combine_conditions(domain_conditions(&route.matches, "dns", ctx)?)
+        {
             dns_routes.push(json!({
                 "conditions": cond,
                 "servers": [server_url],
@@ -1375,7 +1526,7 @@ fn build_dns_config(routes: &[crate::panel::Route], ctx: &BuildContext<'_>) -> O
         }
     }
     if default_servers.is_empty() && dns_routes.is_empty() {
-        return None;
+        return Ok(None);
     }
     if default_servers.is_empty() {
         default_servers.push("system".to_string());
@@ -1384,7 +1535,7 @@ fn build_dns_config(routes: &[crate::panel::Route], ctx: &BuildContext<'_>) -> O
     if !dns_routes.is_empty() {
         cfg["routes"] = Value::Array(dns_routes);
     }
-    Some(cfg)
+    Ok(Some(cfg))
 }
 
 fn normalize_dns_server(raw: &str) -> Option<String> {
@@ -1442,11 +1593,31 @@ fn is_allowed_shoes_client_proxy(val: &Value) -> bool {
         return false;
     };
     match kind.to_ascii_lowercase().as_str() {
-        "direct" | "http" | "socks" | "socks5" | "shadowsocks" | "ss" | "vless" => true,
+        "direct" | "http" | "socks" | "socks5" | "shadowsocks" | "ss" | "vless" | "trojan"
+        | "vmess" => true,
         "tls" | "reality" | "websocket" | "ws" | "xhttp" | "splithttp" => obj
             .get("protocol")
             .is_some_and(is_allowed_shoes_client_proxy),
         _ => false,
+    }
+}
+
+fn extract_send_through(
+    obj: &serde_json::Map<String, Value>,
+    action: &str,
+) -> std::result::Result<Option<String>, ()> {
+    let Some(raw) = map_str(obj, &["sendThrough", "send_through", "bind_address"]) else {
+        return Ok(None);
+    };
+    if raw.eq_ignore_ascii_case("origin") {
+        return Ok(None);
+    }
+    match raw.parse::<std::net::IpAddr>() {
+        Ok(ip) => Ok(Some(ip.to_string())),
+        Err(_) => {
+            error!("route rule ({action}) invalid sendThrough IP {raw:?}");
+            Err(())
+        }
     }
 }
 
@@ -1490,7 +1661,9 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
             .and_then(|p| p.get("type"))
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("direct"))
-            && obj.get("bind_interface").is_none();
+            && obj.get("bind_interface").is_none()
+            && obj.get("bind_address").is_none()
+            && obj.get("send_through").is_none();
         if let Err(e) = serde_json::from_value::<shoes::config::ClientConfig>(value.clone()) {
             warn!("route rule ({action}) invalid shoes ClientConfig JSON ({e}); skipped");
             return None;
@@ -1499,6 +1672,7 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
             return Some(DetourTarget::Direct {
                 tag,
                 override_address: None,
+                bind_address: None,
             });
         }
         return Some(DetourTarget::Client { tag, config: value });
@@ -1511,6 +1685,7 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let send_through = extract_send_through(obj, action).ok()?;
     let Some(proto) = obj.get("protocol").and_then(Value::as_str) else {
         warn!("route rule ({action}) outbound missing protocol; skipped");
         return None;
@@ -1533,6 +1708,7 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
             Some(DetourTarget::Direct {
                 tag,
                 override_address,
+                bind_address: send_through,
             })
         }
         "socks" | "socks5" => {
@@ -1547,7 +1723,7 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
                 inner["password"] = json!(p);
             }
             let wrapped = wrap_detour_stream(inner, stream, false, action)?;
-            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, send_through, action)
         }
         "http" => {
             let server = extract_xray_server(settings, "servers")?;
@@ -1561,7 +1737,7 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
                 inner["password"] = json!(p);
             }
             let wrapped = wrap_detour_stream(inner, stream, false, action)?;
-            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, send_through, action)
         }
         "shadowsocks" | "ss" => {
             let server = extract_xray_server(settings, "servers")?;
@@ -1586,7 +1762,59 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
                 "udp_enabled": udp_enabled,
             });
             let wrapped = wrap_detour_stream(inner, stream, false, action)?;
-            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, send_through, action)
+        }
+        "trojan" => {
+            let server = extract_xray_server(settings, "servers")?;
+            let (addr, port) = extract_addr_port(server, action, "trojan")?;
+            let Some(password) = map_str(server, &["password"]) else {
+                warn!("route rule ({action}) trojan outbound missing password");
+                return None;
+            };
+            let udp_enabled = server
+                .get("udp_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let inner = json!({
+                "type": "trojan",
+                "password": password,
+                "udp_enabled": udp_enabled,
+            });
+            let wrapped = wrap_detour_stream(inner, stream, false, action)?;
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, send_through, action)
+        }
+        "vmess" => {
+            let server = extract_xray_server(settings, "vnext")
+                .or_else(|| extract_xray_server(settings, "servers"))?;
+            let (addr, port) = extract_addr_port(server, action, "vmess")?;
+            let user = server
+                .get("users")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_object)
+                .unwrap_or(server);
+            let Some(user_id) = map_str(user, &["id", "user_id"]) else {
+                warn!("route rule ({action}) vmess outbound missing user id");
+                return None;
+            };
+            let cipher = map_str(user, &["security", "cipher"]).unwrap_or("aes-128-gcm");
+            if cipher.eq_ignore_ascii_case("none") || cipher.eq_ignore_ascii_case("zero") {
+                warn!(
+                    "route rule ({action}) vmess outbound uses cipher {cipher:?}; Xray-core v26+ removed VMess SecurityType_NONE (5) and will reject it — use \"aes-128-gcm\" or \"chacha20-poly1305\" for Xray v26+ upstreams (v2fly/tunnix/sing-box remain supported)"
+                );
+            }
+            let udp_enabled = server
+                .get("udp_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let inner = json!({
+                "type": "vmess",
+                "user_id": user_id,
+                "cipher": cipher,
+                "udp_enabled": udp_enabled,
+            });
+            let wrapped = wrap_detour_stream(inner, stream, false, action)?;
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, send_through, action)
         }
         "vless" => {
             let server = extract_xray_server(settings, "vnext")
@@ -1632,10 +1860,12 @@ fn parse_outbound_detour(raw: &str, action: &str) -> Option<DetourTarget> {
                 inner["vision"] = json!(true);
             }
             let wrapped = wrap_detour_stream(inner, stream, vision_on_tls, action)?;
-            validate_detour_client(tag, format_host_port(&addr, port), wrapped, action)
+            validate_detour_client(tag, format_host_port(&addr, port), wrapped, send_through, action)
         }
         other => {
-            warn!("route rule ({action}) outbound protocol {other:?} is not supported; skipped");
+            error!(
+                "route rule ({action}) outbound protocol {other:?} is not supported (hint: for WireGuard/WARP, use a local SOCKS5/HTTP proxy or kernel WireGuard + sendThrough)"
+            );
             None
         }
     }
@@ -1645,14 +1875,18 @@ fn validate_detour_client(
     tag: Option<String>,
     address: String,
     protocol: Value,
+    bind_address: Option<String>,
     action: &str,
 ) -> Option<DetourTarget> {
-    let config = json!({
+    let mut config = json!({
         "address": address,
         "protocol": protocol,
     });
+    if let Some(ip) = bind_address {
+        config["bind_address"] = json!(ip);
+    }
     if let Err(e) = serde_json::from_value::<shoes::config::ClientConfig>(config.clone()) {
-        warn!("route rule ({action}) generated invalid ClientConfig ({e}); skipped");
+        error!("route rule ({action}) generated invalid ClientConfig ({e})");
         return None;
     }
     Some(DetourTarget::Client { tag, config })
@@ -1717,15 +1951,21 @@ fn wrap_detour_stream(
         .to_ascii_lowercase();
     let transported = match network.as_str() {
         "tcp" | "raw" | "" => inner,
-        "ws" | "websocket" => {
+        "ws" | "websocket" | "httpupgrade" => {
             let ws = stream
                 .get("wsSettings")
                 .or_else(|| stream.get("ws_settings"))
+                .or_else(|| stream.get("httpupgradeSettings"))
+                .or_else(|| stream.get("httpupgrade_settings"))
                 .and_then(Value::as_object);
             let raw_path = ws
                 .and_then(|m| map_str(m, &["path"]))
                 .unwrap_or("/");
-            let (path, early) = split_early_data(raw_path);
+            let (path, early) = if network == "httpupgrade" {
+                (raw_path.to_string(), None)
+            } else {
+                split_early_data(raw_path)
+            };
             let mut headers = ws
                 .and_then(|m| m.get("headers"))
                 .map(string_map)
@@ -1740,12 +1980,34 @@ fn wrap_detour_stream(
                 "matching_path": path,
                 "protocol": inner,
             });
+            if network == "httpupgrade" {
+                v["mode"] = json!("httpupgrade");
+            }
             if !headers.is_empty() {
                 v["matching_headers"] = Value::Object(headers);
             }
             if let Some(max) = early {
                 v["max_early_data"] = json!(max);
                 v["early_data_header_name"] = json!("sec-websocket-protocol");
+            }
+            v
+        }
+        "grpc" | "gun" => {
+            let grpc = stream
+                .get("grpcSettings")
+                .or_else(|| stream.get("grpc_settings"))
+                .and_then(Value::as_object);
+            let service = grpc
+                .and_then(|m| map_str(m, &["serviceName", "service_name"]))
+                .unwrap_or("");
+            let mut v = json!({
+                "type": "websocket",
+                "mode": "grpc",
+                "matching_path": service,
+                "protocol": inner,
+            });
+            if let Some(authority) = grpc.and_then(|m| map_str(m, &["authority"])) {
+                v["matching_headers"] = json!({"Host": authority});
             }
             v
         }
@@ -1894,6 +2156,9 @@ fn wrap_detour_stream(
                     }
                 }
             }
+            if matches!(network.as_str(), "grpc" | "gun") && v.get("alpn_protocols").is_none() {
+                v["alpn_protocols"] = json!(["h2"]);
+            }
             Some(v)
         }
         "reality" => {
@@ -1969,6 +2234,8 @@ fn resolve_geo_path(filename: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> P
     }
     for dir in [
         "/etc/tunnix-node",
+        "/etc/v2node-rs",
+        "/var/lib/v2node-rs",
         "/etc/v2node",
         "/usr/local/share/xray",
         "/usr/share/xray",
@@ -1988,19 +2255,23 @@ fn resolve_geo_path(filename: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> P
 
 /// Translates `geosite:<tag>[@attr...]`, `geoip:<tag>`, or `ext:<file>:<tag>[@attr...]`
 /// into a streaming `RuleSource` condition validated against the `.dat` file on disk.
-fn parse_geo_match(m: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> Option<Value> {
+/// Returns `Err` (fail-closed) when a geo rule's `.dat` file is missing, unreadable,
+/// corrupt, or fails validation, so audit/geo-blocking rules never silently degrade to fail-open.
+fn parse_geo_match(m: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> Result<Option<Value>> {
     let (file, raw_tag) = if !is_geoip && let Some(rest) = m.strip_prefix("geosite:") {
         ("geosite.dat", rest)
     } else if is_geoip && let Some(rest) = m.strip_prefix("geoip:") {
         ("geoip.dat", rest)
     } else if let Some(rest) = m.strip_prefix("ext:") {
-        let (file, tag) = rest.split_once(':')?;
+        let Some((file, tag)) = rest.split_once(':') else {
+            bail!("invalid ext geo rule {m:?}: expected ext:<file>:<tag>");
+        };
         if file.trim().is_empty() {
-            return None;
+            bail!("invalid ext geo rule {m:?}: missing filename");
         }
         (file.trim(), tag)
     } else {
-        return None;
+        return Ok(None);
     };
 
     let raw_tag = raw_tag.trim();
@@ -2010,25 +2281,33 @@ fn parse_geo_match(m: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> Option<Va
         (false, raw_tag)
     };
     if tag_spec.is_empty() {
-        return None;
+        bail!("invalid geo rule {m:?}: missing tag");
     }
 
     let (code, attrs): (&str, Vec<&str>) = if is_geoip {
         if tag_spec.contains('@') {
-            return None;
+            bail!("invalid geoip rule {m:?}: attributes are only supported on geosite");
         }
         (tag_spec, Vec::new())
     } else {
         let mut parts = tag_spec.split('@');
-        let code = parts.next()?.trim();
+        let Some(code) = parts.next().map(str::trim) else {
+            bail!("invalid geosite rule {m:?}: missing tag");
+        };
         let attrs: Vec<&str> = parts.map(str::trim).filter(|a| !a.is_empty()).collect();
         (code, attrs)
     };
     if code.is_empty() {
-        return None;
+        bail!("invalid geo rule {m:?}: empty code");
     }
 
     let path = resolve_geo_path(file, is_geoip, ctx);
+    if !path.is_file() {
+        bail!(
+            "geo rule {m:?} requires {file} (not found at {} or standard asset paths); refusing fail-open",
+            path.display()
+        );
+    }
     let mut src = json!({
         "path": path.display().to_string(),
         "format": if is_geoip { "geoip_dat" } else { "geosite_dat" },
@@ -2038,10 +2317,20 @@ fn parse_geo_match(m: &str, is_geoip: bool, ctx: &BuildContext<'_>) -> Option<Va
         src["attributes"] = json!(attrs);
     }
     let expr = if negate { json!({"not": src}) } else { src };
-    shoes::tunnix::is_valid_condition(&expr).then_some(expr)
+    if !shoes::tunnix::is_valid_condition(&expr) {
+        bail!(
+            "geo rule {m:?} failed validation against {} (corrupt .dat or unknown tag {code:?}); refusing fail-open",
+            path.display()
+        );
+    }
+    Ok(Some(expr))
 }
 
-fn domain_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -> Vec<Value> {
+fn domain_conditions(
+    matches: &[String],
+    action: &str,
+    ctx: &BuildContext<'_>,
+) -> Result<Vec<Value>> {
     let mut lists: std::collections::BTreeMap<&'static str, Vec<Value>> = Default::default();
     let mut extra_conditions: Vec<Value> = Vec::new();
     for m in matches.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
@@ -2054,10 +2343,8 @@ fn domain_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -
         } else if let Some(v) = m.strip_prefix("regexp:") {
             Some(("domain_regex", json!(v)))
         } else if m.starts_with("geosite:") || m.starts_with("ext:") {
-            if let Some(expr) = parse_geo_match(m, false, ctx) {
+            if let Some(expr) = parse_geo_match(m, false, ctx)? {
                 extra_conditions.push(expr);
-            } else {
-                warn!("route rule ({action}) match {m:?} is not supported; skipped");
             }
             continue;
         } else if m.contains(':') {
@@ -2076,10 +2363,14 @@ fn domain_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -
         .map(|(key, values)| json!({ key: values }))
         .collect();
     conditions.extend(extra_conditions);
-    conditions
+    Ok(conditions)
 }
 
-fn ip_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -> Vec<Value> {
+fn ip_conditions(
+    matches: &[String],
+    action: &str,
+    ctx: &BuildContext<'_>,
+) -> Result<Vec<Value>> {
     let mut lists: std::collections::BTreeMap<&'static str, Vec<Value>> = Default::default();
     let mut extra_conditions: Vec<Value> = Vec::new();
     for m in matches.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
@@ -2087,10 +2378,8 @@ fn ip_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -> Ve
             && m.parse::<std::net::Ipv6Addr>().is_err()
             && !m.contains('/')
         {
-            if let Some(expr) = parse_geo_match(m, true, ctx) {
+            if let Some(expr) = parse_geo_match(m, true, ctx)? {
                 extra_conditions.push(expr);
-            } else {
-                warn!("route rule ({action}) match {m:?} is not supported; skipped");
             }
             continue;
         }
@@ -2113,7 +2402,7 @@ fn ip_conditions(matches: &[String], action: &str, ctx: &BuildContext<'_>) -> Ve
         .map(|(key, values)| json!({ key: values }))
         .collect();
     conditions.extend(extra_conditions);
-    conditions
+    Ok(conditions)
 }
 
 fn port_conditions(matches: &[String], action: &str) -> Vec<Value> {
@@ -2195,6 +2484,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let ctx = BuildContext {
             tag: "node-1",
+            node_id: None,
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: &dir,
             acme: None,
@@ -2235,10 +2525,12 @@ mod tests {
             {"id": 7, "action": "default_out", "match": [], "action_value": "{bad json"},
             {"id": 8, "action": "dns", "match": ["example.com"], "action_value": "1.1.1.1"},
         ]}));
-        let (r, outbounds) = rules_and_outbounds(&info, &ctx(&std::env::temp_dir()));
+        let (r, outbounds) = rules_and_outbounds(&info, &ctx(&std::env::temp_dir())).unwrap();
         let arr = r.as_array().unwrap();
-        // Rule 0: BLOCKED_RANGES; Rule 1: protocol; Rule 2: route(ai); Rule 3: block; Rule 4: block_ip; Rule 5: block_port; Rule 6: fallback direct.
-        assert_eq!(arr.len(), 7);
+        // Rule 0: BLOCKED_RANGES; Rule 1: protocol; Rule 2: route(ai); Rule 3: block; Rule 4: block_ip;
+        // Rule 5: block_port; Rule 6: fail-closed block for unsupported wireguard;
+        // Rule 7: fail-closed block for invalid default_out JSON; Rule 8: fallback direct.
+        assert_eq!(arr.len(), 9);
         assert_eq!(
             arr[1]["conditions"],
             json!({"protocol": ["quic", "bittorrent", "http", "tls"]})
@@ -2273,9 +2565,13 @@ mod tests {
                 {"destination_port_range": ["6881:6889"]},
             ])
         );
-        assert_eq!(arr[6]["conditions"], json!({"any_destination": true}));
-        assert_eq!(arr[6]["action"], "allow");
-        assert!(arr[6].get("overrides_dns_interception").is_none());
+        assert_eq!(arr[6]["conditions"], json!({"domain_suffix": ["bad.example"]}));
+        assert_eq!(arr[6]["action"], "block");
+        assert_eq!(arr[7]["conditions"], json!({"any_destination": true}));
+        assert_eq!(arr[7]["action"], "block");
+        assert_eq!(arr[8]["conditions"], json!({"any_destination": true}));
+        assert_eq!(arr[8]["action"], "allow");
+        assert!(arr[8].get("overrides_dns_interception").is_none());
 
         assert_eq!(outbounds.len(), 1);
         assert_eq!(outbounds[0]["client_group"], "ai");
@@ -2303,15 +2599,16 @@ mod tests {
     fn no_routes_adds_no_block_rule() {
         let info =
             node(json!({"protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp"}));
-        let (r, outbounds) = rules_and_outbounds(&info, &ctx(&std::env::temp_dir()));
+        let (r, outbounds) = rules_and_outbounds(&info, &ctx(&std::env::temp_dir())).unwrap();
         assert!(outbounds.is_empty());
         assert_eq!(r.as_array().unwrap().len(), 2); // BLOCKED_RANGES + fallback direct
-        assert!(build_dns_config(&info.routes, &ctx(&std::env::temp_dir())).is_none());
+        assert!(build_dns_config(&info.routes, &ctx(&std::env::temp_dir())).unwrap().is_none());
     }
 
     fn ctx(dir: &Path) -> BuildContext<'_> {
         BuildContext {
             tag: "node-t",
+            node_id: None,
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: dir,
             acme: None,
@@ -2390,6 +2687,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tn-test-{}", std::process::id()));
         let ctx = BuildContext {
             tag: "node-2",
+            node_id: None,
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: &dir,
             acme: None,
@@ -2417,6 +2715,7 @@ mod tests {
         }));
         let ctx_no_geo = BuildContext {
             tag: "node-nogeo",
+            node_id: None,
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: dir.path(),
             acme: None,
@@ -2450,11 +2749,11 @@ mod tests {
         }
         let mut attr = Vec::new();
         encode_len(1, b"cn", &mut attr);
-        encode_varint((2 << 3) | 0, &mut attr);
+        encode_varint(2 << 3, &mut attr);
         encode_varint(1, &mut attr);
 
         let mut dom = Vec::new();
-        encode_varint((1 << 3) | 0, &mut dom);
+        encode_varint(1 << 3, &mut dom);
         encode_varint(2, &mut dom); // DomainSuffix
         encode_len(2, b"ad.example", &mut dom);
         encode_len(3, &attr, &mut dom);
@@ -2469,7 +2768,7 @@ mod tests {
 
         let mut cidr = Vec::new();
         encode_len(1, &[203, 0, 113, 0], &mut cidr);
-        encode_varint((2 << 3) | 0, &mut cidr);
+        encode_varint(2 << 3, &mut cidr);
         encode_varint(24, &mut cidr);
         let mut geoip = Vec::new();
         encode_len(1, b"CN", &mut geoip);
@@ -2488,6 +2787,7 @@ mod tests {
         }));
         let ctx_geo = BuildContext {
             tag: "node-geo",
+            node_id: None,
             placeholder: "11111111-1111-1111-1111-111111111111",
             cert_dir: dir.path(),
             acme: None,
@@ -2826,8 +3126,9 @@ mod tests {
         );
 
         let rules = srv["rules"].as_array().unwrap();
-        // BLOCKED_RANGES + 13 valid rules (dns x2 and disallowed x4 skipped from routing rules) + fallback direct = 15
-        assert_eq!(rules.len(), 15);
+        // BLOCKED_RANGES + 13 valid rules + 3 fail-closed blocks (incomplete vm/tr + unsupported wg)
+        // + 1 allowed Form A trojan (#18) + fallback direct = 19
+        assert_eq!(rules.len(), 19);
         assert_eq!(rules[1]["action"], "block");
         assert_eq!(rules[1]["overrides_dns_interception"], true);
         assert_eq!(rules[2]["no_resolve"], true);
@@ -2842,9 +3143,14 @@ mod tests {
         assert_eq!(rules[10]["no_resolve"], true);
         assert_eq!(rules[11]["action"], "block"); // blackhole
         assert_eq!(rules[12]["client_chain"], "direct-out"); // freedom
-        assert_eq!(rules[13]["conditions"], json!({"any_destination": true})); // default_out -> proxy-socks
-        assert_eq!(rules[13]["client_chain"], "proxy-socks");
-        assert_eq!(rules[13]["overrides_dns_interception"], true);
+        assert_eq!(rules[13]["action"], "block"); // fail-closed incomplete vmess
+        assert_eq!(rules[14]["action"], "block"); // fail-closed incomplete trojan
+        assert_eq!(rules[15]["action"], "block"); // fail-closed unsupported wireguard
+        assert_eq!(rules[16]["action"], "allow"); // valid Form A trojan
+        assert_eq!(rules[16]["client_chain"]["protocol"]["type"], "trojan");
+        assert_eq!(rules[17]["conditions"], json!({"any_destination": true})); // default_out -> proxy-socks
+        assert_eq!(rules[17]["client_chain"], "proxy-socks");
+        assert_eq!(rules[17]["overrides_dns_interception"], true);
 
         // proxy-socks was referenced by both route_ip (#12) and default_out (#19) -> deduplicated to 1 client_group!
         let sock_groups = servers
@@ -3575,5 +3881,328 @@ mod tests {
             assert_eq!(target_dest, expected_dest, "raw_dest={raw_dest}");
             validate_cfg(&format!("t5_reality_scoped_ipv6_{idx}"), &servers_rel);
         }
+    }
+
+    #[test]
+    fn audit_remediation_p1_p2_builder_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path());
+        ctx.placeholder = "550e8400-e29b-41d4-a716-446655440000";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let validate_cfg = |name: &str, servers: &[Value]| {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string(servers).unwrap()).unwrap();
+            rt.block_on(shoes::tunnix::check_config(vec![
+                path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap();
+        };
+
+        // 1. P1-2: tls=1 + cert_mode="none" or "" on non-QUIC listens plaintext (no TLS wrapper).
+        for cm in ["none", ""] {
+            let rev = node(json!({
+                "protocol": "vless",
+                "server_port": 10080,
+                "tls": 1,
+                "network": "ws",
+                "network_settings": {"path": "/ws"},
+                "tls_settings": {"server_name": "cdn.example.com", "cert_mode": cm}
+            }));
+            let built = build_servers(&rev, &ctx).unwrap();
+            assert_eq!(
+                built[0]["protocol"]["type"], "websocket",
+                "cert_mode={cm:?} must listen plaintext for reverse proxy TLS termination"
+            );
+            validate_cfg(&format!("rev_proxy_{}", if cm.is_empty() { "empty" } else { cm }), &built);
+        }
+
+        // 2. P2-1: AnyTLS + REALITY builds reality_targets wrapping anytls and passes check_config.
+        let anytls_rel = node(json!({
+            "protocol": "anytls",
+            "server_port": 8443,
+            "tls": 2,
+            "tls_settings": {
+                "server_names": ["www.apple.com"],
+                "dest": "www.apple.com:443",
+                "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "short_ids": ["ab"]
+            }
+        }));
+        let built_rel = build_servers(&anytls_rel, &ctx).unwrap();
+        assert_eq!(
+            built_rel[0]["protocol"]["reality_targets"]["www.apple.com"]["protocol"]["type"],
+            "anytls"
+        );
+        validate_cfg("anytls_reality", &built_rel);
+
+        // 3. P1-3: Missing geoip.dat / geosite.dat fails closed (Err instead of silently skipping).
+        let missing_dir = dir.path().join("no_geo_here");
+        let missing_ctx = BuildContext {
+            tag: "node-geo-fail",
+            node_id: None,
+            placeholder: "550e8400-e29b-41d4-a716-446655440000",
+            cert_dir: dir.path(),
+            acme: None,
+            data_dir: Some(&missing_dir),
+            asset_dir: Some(&missing_dir),
+            geoip_path: Some(&missing_dir.join("geoip.dat")),
+            geosite_path: Some(&missing_dir.join("geosite.dat")),
+        };
+        let geo_ip_node = node(json!({
+            "protocol": "vless",
+            "server_port": 8444,
+            "tls": 0,
+            "routes": [{"id": 1, "action": "block_ip", "match": ["geoip:cn"]}]
+        }));
+        assert!(build_servers(&geo_ip_node, &missing_ctx).is_err());
+        let geo_site_node = node(json!({
+            "protocol": "vless",
+            "server_port": 8445,
+            "tls": 0,
+            "routes": [{"id": 1, "action": "block", "match": ["geosite:category-ads"]}]
+        }));
+        assert!(build_servers(&geo_site_node, &missing_ctx).is_err());
+
+        // 4. P1-4: Trojan, VMess, gRPC, HTTPUpgrade, and sendThrough outbounds compile cleanly.
+        let trojan_grpc = json!({
+            "tag": "out-trojan-grpc",
+            "protocol": "trojan",
+            "sendThrough": "127.0.0.1",
+            "settings": {"servers": [{"address": "198.51.100.11", "port": 443, "password": "secret"}]},
+            "streamSettings": {
+                "network": "grpc",
+                "security": "tls",
+                "grpcSettings": {"serviceName": "gun-svc", "authority": "tr.example.com"},
+                "tlsSettings": {"serverName": "tr.example.com"}
+            }
+        });
+        let vmess_hu = json!({
+            "tag": "out-vmess-hu",
+            "protocol": "vmess",
+            "settings": {"vnext": [{"address": "198.51.100.12", "port": 443, "users": [{"id": "550e8400-e29b-41d4-a716-446655440000", "security": "chacha20-poly1305"}]}]},
+            "streamSettings": {
+                "network": "httpupgrade",
+                "security": "tls",
+                "httpupgradeSettings": {"path": "/hu", "host": "vm.example.com"},
+                "tlsSettings": {"serverName": "vm.example.com"}
+            }
+        });
+        let direct_bind = json!({
+            "tag": "out-egress-ip",
+            "protocol": "freedom",
+            "sendThrough": "198.51.100.55"
+        });
+        let out_node = node(json!({
+            "protocol": "vless",
+            "server_port": 8446,
+            "tls": 0,
+            "routes": [
+                {"id": 1, "action": "route", "match": ["domain:tr.example"], "action_value": trojan_grpc.to_string()},
+                {"id": 2, "action": "route", "match": ["domain:vm.example"], "action_value": vmess_hu.to_string()},
+                {"id": 3, "action": "route", "match": ["domain:egress.example"], "action_value": direct_bind.to_string()}
+            ]
+        }));
+        let built_out = build_servers(&out_node, &ctx).unwrap();
+        assert_eq!(built_out[1]["client_chains"][0]["bind_address"], "127.0.0.1");
+        assert_eq!(
+            built_out[1]["client_chains"][0]["protocol"]["alpn_protocols"],
+            json!(["h2"]),
+            "gRPC + TLS outbound must default ALPN to h2"
+        );
+        assert_eq!(built_out[1]["client_chains"][0]["protocol"]["protocol"]["mode"], "grpc");
+        assert_eq!(built_out[1]["client_chains"][0]["protocol"]["protocol"]["protocol"]["type"], "trojan");
+        assert_eq!(built_out[2]["client_chains"][0]["protocol"]["protocol"]["mode"], "httpupgrade");
+        assert_eq!(built_out[2]["client_chains"][0]["protocol"]["protocol"]["protocol"]["type"], "vmess");
+        assert_eq!(built_out[3]["client_chains"][0]["bind_address"], "198.51.100.55");
+        validate_cfg("p1_4_outbounds", &built_out);
+
+        // 5. P1-6: cert_mode="file" with empty paths discovers {protocol}{node_id}.cer/.key in cert_dir.
+        let cert_dir = dir.path().join("legacy_certs");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        let generated = rcgen::generate_simple_self_signed(vec!["legacy.example.com".into()]).unwrap();
+        let cer_path = cert_dir.join("trojan42.cer");
+        let key_path = cert_dir.join("trojan42.key");
+        std::fs::write(&cer_path, generated.cert.pem()).unwrap();
+        std::fs::write(&key_path, generated.signing_key.serialize_pem()).unwrap();
+        let legacy_ctx = BuildContext {
+            tag: "node-legacy-42",
+            node_id: Some(42),
+            placeholder: "550e8400-e29b-41d4-a716-446655440000",
+            cert_dir: &cert_dir,
+            acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
+        };
+        let legacy_node = node(json!({
+            "protocol": "trojan",
+            "server_port": 8447,
+            "tls": 1,
+            "tls_settings": {"server_name": "legacy.example.com", "cert_mode": "file"}
+        }));
+        let built_legacy = build_servers(&legacy_node, &legacy_ctx).unwrap();
+        assert_eq!(
+            built_legacy[0]["protocol"]["default_tls_target"]["cert"],
+            cer_path.display().to_string()
+        );
+        validate_cfg("p1_6_legacy_cert", &built_legacy);
+    }
+
+    #[test]
+    fn self_cert_mode_honors_explicit_files_and_reuses_existing_certs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_dir = dir.path().join("certs");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["custom.example.com".into()]).unwrap();
+        let custom_cert = dir.path().join("custom.pem");
+        let custom_key = dir.path().join("custom.key");
+        std::fs::write(&custom_cert, generated.cert.pem()).unwrap();
+        std::fs::write(&custom_key, generated.signing_key.serialize_pem()).unwrap();
+
+        let test_ctx = BuildContext {
+            tag: "node-self-11",
+            node_id: Some(11),
+            placeholder: "550e8400-e29b-41d4-a716-446655440000",
+            cert_dir: &cert_dir,
+            acme: None,
+            data_dir: None,
+            asset_dir: None,
+            geoip_path: None,
+            geosite_path: None,
+        };
+
+        // 1. Explicit cert_file + key_file both exist -> returned verbatim (no self-signed fallback).
+        let explicit_ok = node(json!({
+            "protocol": "trojan",
+            "server_port": 8443,
+            "tls": 1,
+            "tls_settings": {
+                "server_name": "custom.example.com",
+                "cert_mode": "self",
+                "cert_file": custom_cert.display().to_string(),
+                "key_file": custom_key.display().to_string()
+            }
+        }));
+        let (c, k) = certificate(&explicit_ok, &test_ctx).unwrap();
+        assert_eq!(c, custom_cert.display().to_string());
+        assert_eq!(k, custom_key.display().to_string());
+
+        // 2. Only cert_file without key_file -> Err (never silently falls back to self-signed).
+        let only_cert = node(json!({
+            "protocol": "trojan",
+            "server_port": 8443,
+            "tls": 1,
+            "tls_settings": {
+                "server_name": "custom.example.com",
+                "cert_mode": "self",
+                "cert_file": custom_cert.display().to_string()
+            }
+        }));
+        assert!(certificate(&only_cert, &test_ctx).is_err());
+
+        // 3. Only key_file without cert_file -> Err.
+        let only_key = node(json!({
+            "protocol": "trojan",
+            "server_port": 8443,
+            "tls": 1,
+            "tls_settings": {
+                "server_name": "custom.example.com",
+                "cert_mode": "self",
+                "key_file": custom_key.display().to_string()
+            }
+        }));
+        assert!(certificate(&only_key, &test_ctx).is_err());
+
+        // 4. Both specified but file missing -> Err (never silently falls back to self-signed).
+        let missing_explicit = node(json!({
+            "protocol": "trojan",
+            "server_port": 8443,
+            "tls": 1,
+            "tls_settings": {
+                "server_name": "custom.example.com",
+                "cert_mode": "self",
+                "cert_file": dir.path().join("nope.pem").display().to_string(),
+                "key_file": custom_key.display().to_string()
+            }
+        }));
+        assert!(certificate(&missing_explicit, &test_ctx).is_err());
+
+        // 5. Neither specified & no existing {protocol}{id} -> generates self-signed in default_paths.
+        let fresh_self = node(json!({
+            "protocol": "trojan",
+            "server_port": 8443,
+            "tls": 1,
+            "tls_settings": {"server_name": "fresh.example.com", "cert_mode": "self"}
+        }));
+        let (sc, sk) = certificate(&fresh_self, &test_ctx).unwrap();
+        assert_eq!(sc, cert_dir.join("node-self-11.crt").display().to_string());
+        assert_eq!(sk, cert_dir.join("node-self-11.key").display().to_string());
+        assert!(Path::new(&sc).is_file() && Path::new(&sk).is_file());
+
+        // 6. Existing {protocol}{node_id}.cer/.key -> reused directly under cert_mode="self".
+        let legacy_cer = cert_dir.join("trojan11.cer");
+        let legacy_key = cert_dir.join("trojan11.key");
+        std::fs::write(&legacy_cer, generated.cert.pem()).unwrap();
+        std::fs::write(&legacy_key, generated.signing_key.serialize_pem()).unwrap();
+        let (rc, rk) = certificate(&fresh_self, &test_ctx).unwrap();
+        assert_eq!(rc, legacy_cer.display().to_string());
+        assert_eq!(rk, legacy_key.display().to_string());
+
+        // 7. Hysteria2 reuses hysteria{node_id}.crt/.key alias under cert_mode="self".
+        let hy_crt = cert_dir.join("hysteria11.crt");
+        let hy_key = cert_dir.join("hysteria11.key");
+        std::fs::write(&hy_crt, generated.cert.pem()).unwrap();
+        std::fs::write(&hy_key, generated.signing_key.serialize_pem()).unwrap();
+        let hy_node = node(json!({
+            "protocol": "hysteria2",
+            "server_port": 8444,
+            "tls": 1,
+            "tls_settings": {"server_name": "hy.example.com", "cert_mode": "self"}
+        }));
+        let (hc, hk) = certificate(&hy_node, &test_ctx).unwrap();
+        assert_eq!(hc, hy_crt.display().to_string());
+        assert_eq!(hk, hy_key.display().to_string());
+    }
+
+    #[test]
+    fn block_and_block_ip_fail_closed_when_all_matches_are_unsupported_or_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+
+        let bad_block_syntax = node(json!({
+            "protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp",
+            "routes": [{"id": 1, "action": "block", "match": ["unsupported:foo", "unknown:bar"]}]
+        }));
+        let err = rules_and_outbounds(&bad_block_syntax, &c).unwrap_err();
+        assert!(err.to_string().contains("refusing fail-open"), "{err}");
+
+        let bad_block_regex = node(json!({
+            "protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp",
+            "routes": [{"id": 1, "action": "block", "match": ["regexp:("]}]
+        }));
+        assert!(rules_and_outbounds(&bad_block_regex, &c).is_err());
+
+        let bad_block_ip = node(json!({
+            "protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp",
+            "routes": [{"id": 1, "action": "block_ip", "match": ["unsupported:cn", "1.2.3.0/abc"]}]
+        }));
+        let err = rules_and_outbounds(&bad_block_ip, &c).unwrap_err();
+        assert!(err.to_string().contains("refusing fail-open"), "{err}");
+
+        // Effectively empty match list must remain allowed (no-op).
+        let empty_block = node(json!({
+            "protocol": "vless", "server_port": 8443, "tls": 0, "network": "tcp",
+            "routes": [
+                {"id": 1, "action": "block", "match": []},
+                {"id": 2, "action": "block_ip", "match": ["   "]}
+            ]
+        }));
+        assert!(rules_and_outbounds(&empty_block, &c).is_ok());
     }
 }

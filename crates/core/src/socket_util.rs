@@ -15,11 +15,29 @@ pub fn new_udp_socket(
     is_ipv6: bool,
     bind_interface: Option<String>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = new_outbound_socket2_udp_socket(
-        is_ipv6,
-        bind_interface,
-        Some(get_unspecified_socket_addr(is_ipv6)),
-    )?;
+    new_udp_socket_with_bind(is_ipv6, bind_interface, None)
+}
+
+pub fn new_udp_socket_with_bind(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<IpAddr>,
+) -> std::io::Result<tokio::net::UdpSocket> {
+    let bind_addr = match bind_address {
+        Some(ip) => {
+            if ip.is_ipv6() != is_ipv6 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "bind_address {ip} IP family does not match target (ipv6={is_ipv6})"
+                    ),
+                ));
+            }
+            SocketAddr::new(ip, 0)
+        }
+        None => get_unspecified_socket_addr(is_ipv6),
+    };
+    let socket = new_outbound_socket2_udp_socket(is_ipv6, bind_interface, Some(bind_addr))?;
 
     into_tokio_udp_socket(socket)
 }
@@ -190,6 +208,14 @@ pub fn new_tcp_socket(
     bind_interface: Option<String>,
     is_ipv6: bool,
 ) -> std::io::Result<tokio::net::TcpSocket> {
+    new_tcp_socket_with_bind(bind_interface, None, is_ipv6)
+}
+
+pub fn new_tcp_socket_with_bind(
+    bind_interface: Option<String>,
+    bind_address: Option<IpAddr>,
+    is_ipv6: bool,
+) -> std::io::Result<tokio::net::TcpSocket> {
     let tcp_socket = if is_ipv6 {
         tokio::net::TcpSocket::new_v6()?
     } else {
@@ -207,6 +233,18 @@ pub fn new_tcp_socket(
         // This should be handled during config validation.
         #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
         panic!("Could not bind to device, unsupported platform.")
+    }
+
+    if let Some(ip) = bind_address {
+        if ip.is_ipv6() != is_ipv6 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "bind_address {ip} IP family does not match target (ipv6={is_ipv6})"
+                ),
+            ));
+        }
+        tcp_socket.bind(SocketAddr::new(ip, 0))?;
     }
 
     Ok(tcp_socket)

@@ -852,10 +852,11 @@ impl NodeInfo {
 
         let tls_flag = get_u64(obj, &["tls"]);
         let security = match (protocol, tls_flag) {
-            (Protocol::Hysteria2 | Protocol::Tuic | Protocol::AnyTls, _) => Security::Tls,
-            (Protocol::Trojan, None) => Security::Tls,
+            (Protocol::Hysteria2 | Protocol::Tuic, _) => Security::Tls,
             (Protocol::Shadowsocks, _) => Security::None,
             (_, Some(2)) => Security::Reality,
+            (Protocol::AnyTls, _) => Security::Tls,
+            (Protocol::Trojan, None) => Security::Tls,
             (_, Some(1)) => Security::Tls,
             _ => Security::None,
         };
@@ -877,12 +878,16 @@ impl NodeInfo {
             };
         }
         let dest = get_str(tls_obj, &["dest"]).or_else(|| server_names.first().cloned());
-        let cert_mode = get_str(cert_obj, &["cert_mode", "mode"])
-            .unwrap_or_else(|| match kind {
-                PanelType::Xboard => "none".into(),
-                _ => "self".into(),
-            })
-            .to_ascii_lowercase();
+        // Preserve explicit empty string `cert_mode: ""` so reverse-proxy TLS termination
+        // (tls=1, cert_mode=""|"none") is not coerced into self-signed TLS.
+        let explicit_cert_mode = get(cert_obj, &["cert_mode", "mode"]).and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+            _ => None,
+        });
+        let cert_mode = explicit_cert_mode.unwrap_or_else(|| match kind {
+            PanelType::Xboard => "none".into(),
+            _ => "self".into(),
+        });
         let tls = TlsInfo {
             server_names,
             cert_mode,
@@ -1013,6 +1018,62 @@ impl NodeInfo {
                 * 1000,
             routes,
         })
+    }
+
+    /// Applies optional local `CertConfig` overrides from `config.json` (used for
+    /// original V2Board 1.7.x nodes that do not return certificate settings via API).
+    pub fn apply_local_cert(&mut self, local: &crate::config::LocalCertConfig) {
+        if let Some(mode) = &local.cert_mode {
+            self.tls.cert_mode = mode.trim().to_ascii_lowercase();
+        }
+        if let Some(domain) = local
+            .cert_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !self
+                .tls
+                .server_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(domain))
+        {
+            self.tls.server_names.insert(0, domain.to_string());
+        }
+        if let Some(cf) = local
+            .cert_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.tls.cert_file = Some(cf.to_string());
+        }
+        if let Some(kf) = local
+            .key_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.tls.key_file = Some(kf.to_string());
+        }
+        if let Some(provider) = local
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.tls.provider = Some(provider.to_string());
+        }
+        if let Some(env) = local
+            .dns_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.tls.dns_env = Some(env.to_string());
+        }
+        if let Some(reject) = local.reject_unknown_sni {
+            self.tls.reject_unknown_sni = reject;
+        }
     }
 }
 
@@ -1180,6 +1241,7 @@ mod tests {
             node_type: None,
             timeout: 5,
             speed_limit: 0,
+            cert_config: None,
         }
     }
 
@@ -1483,5 +1545,64 @@ mod tests {
         let body = seen.lock().await.clone().unwrap();
         assert_eq!(body["42"], json!([150, 275]));
         task.abort();
+    }
+
+    #[test]
+    fn anytls_reality_and_explicit_empty_cert_mode_and_local_cert_override() {
+        let anytls_rel = NodeInfo::parse(
+            &json!({
+                "protocol": "anytls",
+                "server_port": 443,
+                "tls": 2,
+                "tls_settings": {
+                    "server_name": "www.apple.com",
+                    "private_key": "PK",
+                    "short_id": "ab"
+                }
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        assert_eq!(anytls_rel.protocol, Protocol::AnyTls);
+        assert_eq!(anytls_rel.security, Security::Reality);
+
+        let rev_proxy = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 10000,
+                "network": "ws",
+                "tls": 1,
+                "tls_settings": {"server_name": "cdn.example.com", "cert_mode": ""}
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        assert_eq!(rev_proxy.security, Security::Tls);
+        assert_eq!(rev_proxy.tls.cert_mode, "");
+
+        let mut v2b = NodeInfo::parse(
+            &json!({
+                "server_port": 443,
+                "host": "v2b.example.com"
+            }),
+            PanelType::V2board,
+            "trojan",
+        )
+        .unwrap();
+        v2b.apply_local_cert(&crate::config::LocalCertConfig {
+            cert_mode: Some("file".into()),
+            cert_domain: Some("override.example.com".into()),
+            cert_file: Some("/etc/v2node/trojan1.cer".into()),
+            key_file: Some("/etc/v2node/trojan1.key".into()),
+            provider: None,
+            dns_env: None,
+            reject_unknown_sni: Some(true),
+        });
+        assert_eq!(v2b.tls.cert_mode, "file");
+        assert_eq!(v2b.tls.cert_file.as_deref(), Some("/etc/v2node/trojan1.cer"));
+        assert_eq!(v2b.tls.server_names[0], "override.example.com");
+        assert!(v2b.tls.reject_unknown_sni);
     }
 }

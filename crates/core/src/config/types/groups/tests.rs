@@ -12,6 +12,7 @@ fn create_test_client_config() -> ClientConfig {
         name: None,
         control: None,
         bind_interface: crate::option_util::NoneOrOne::One("eth0".to_string()),
+        bind_address: None,
         address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1080),
         protocol: ClientProxyConfig::Socks {
             username: Some("client_user".to_string()),
@@ -59,6 +60,7 @@ fn test_client_config_group() {
                 name: None,
                 control: None,
                 bind_interface: crate::option_util::NoneOrOne::None,
+                bind_address: None,
                 address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
                 protocol: ClientProxyConfig::Http {
                     username: None,

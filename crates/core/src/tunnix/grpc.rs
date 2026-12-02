@@ -14,9 +14,12 @@ use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::address::ResolvedLocation;
+use crate::async_stream::{AsyncMessageStream, AsyncPing, AsyncStream};
 use crate::resolver::Resolver;
-use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
+};
 
 /// Largest gRPC message accepted from a client.
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -429,6 +432,355 @@ impl TcpServerHandler for GrpcServerHandler {
     }
 }
 
+/// gRPC ("gun") client transport handler: opens an HTTP/2 POST `/<service>/Tun` stream
+/// and wraps it in [`GunStream`] for the inner proxy protocol.
+#[derive(Debug)]
+pub struct GrpcClientHandler {
+    authority: String,
+    service: String,
+    inner: Box<dyn TcpClientHandler>,
+}
+
+impl GrpcClientHandler {
+    pub fn new(authority: String, service: Option<String>, inner: Box<dyn TcpClientHandler>) -> Self {
+        Self {
+            authority,
+            service: service.unwrap_or_default().trim().to_string(),
+            inner,
+        }
+    }
+
+    fn request_path(&self) -> String {
+        if self.service.starts_with('/') {
+            let first = self.service.split('|').next().unwrap_or("/Tun");
+            if first.is_empty() {
+                "/Tun".to_string()
+            } else {
+                first.to_string()
+            }
+        } else {
+            let trimmed = self.service.trim_matches('/');
+            if trimmed.is_empty() {
+                "/Tun".to_string()
+            } else {
+                format!("/{trimmed}/Tun")
+            }
+        }
+    }
+
+    async fn open_gun_stream(
+        &self,
+        stream: Box<dyn AsyncStream>,
+    ) -> io::Result<Box<dyn AsyncStream>> {
+        let peer = stream.peer_addr();
+        let (send_request, connection) = tokio::time::timeout(
+            Duration::from_secs(10),
+            h2::client::Builder::new()
+                .initial_window_size(crate::http2::STREAM_WINDOW)
+                .initial_connection_window_size(crate::http2::CONNECTION_WINDOW)
+                .handshake::<_, Bytes>(stream),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "gRPC client handshake timed out"))?
+        .map_err(io::Error::other)?;
+
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                log::debug!("gRPC client HTTP/2 connection ended: {e}");
+            }
+        });
+
+        let mut ready = send_request.ready().await.map_err(io::Error::other)?;
+        let path = self.request_path();
+        let uri: http::Uri = format!("https://{}{}", self.authority, path)
+            .parse()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid gRPC URI: {e}")))?;
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(uri)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header(http::header::TE, "trailers")
+            .body(())
+            .map_err(io::Error::other)?;
+        let (resp_fut, send_stream) = ready.send_request(req, false).map_err(io::Error::other)?;
+        // Resolve the HTTP/2 response lazily on first read so inner proxy protocols
+        // (VLESS/VMess/Trojan) can write their request header immediately without
+        // deadlocking servers that wait for the first gRPC message before sending 200 OK.
+        let raw = GrpcH2Stream::new(send_stream, resp_fut, peer);
+        Ok(Box::new(GunStream::new(raw)))
+    }
+}
+
+/// Lazy-response HTTP/2 client stream for gRPC ("gun"): allows immediate writes
+/// via `SendStream` while resolving `ResponseFuture` on the first `poll_read`.
+struct GrpcH2Stream {
+    send: h2::SendStream<Bytes>,
+    recv_pending: Option<h2::client::ResponseFuture>,
+    recv: Option<h2::RecvStream>,
+    recv_buf: Bytes,
+    recv_eof: bool,
+    recv_failed: bool,
+    shutdown_sent: bool,
+    peer: Option<std::net::SocketAddr>,
+}
+
+fn check_grpc_status(headers: &http::HeaderMap) -> io::Result<()> {
+    if let Some(grpc_status) = headers.get("grpc-status") {
+        let status_str = grpc_status.to_str().unwrap_or("<non-utf8>").trim();
+        if status_str != "0" {
+            let grpc_msg = headers
+                .get("grpc-message")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            return Err(io::Error::other(if grpc_msg.is_empty() {
+                format!("gRPC server returned error status {status_str}")
+            } else {
+                format!("gRPC server returned error status {status_str}: {grpc_msg}")
+            }));
+        }
+    }
+    Ok(())
+}
+
+impl GrpcH2Stream {
+    fn new(
+        send: h2::SendStream<Bytes>,
+        resp_fut: h2::client::ResponseFuture,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Self {
+        Self {
+            send,
+            recv_pending: Some(resp_fut),
+            recv: None,
+            recv_buf: Bytes::new(),
+            recv_eof: false,
+            recv_failed: false,
+            shutdown_sent: false,
+            peer,
+        }
+    }
+
+    fn poll_resolve_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.recv.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(rx) = self.recv_pending.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gRPC response stream unavailable",
+            )));
+        };
+        match Pin::new(rx).poll(cx) {
+            Poll::Ready(Ok(resp)) => {
+                self.recv_pending = None;
+                if resp.status() != http::StatusCode::OK {
+                    return Poll::Ready(Err(io::Error::other(format!(
+                        "gRPC server rejected request with HTTP {}",
+                        resp.status()
+                    ))));
+                }
+                if let Err(e) = check_grpc_status(resp.headers()) {
+                    return Poll::Ready(Err(e));
+                }
+                self.recv = Some(resp.into_body());
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                self.recv_pending = None;
+                Poll::Ready(Err(io::Error::other(e)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncRead for GrpcH2Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.recv_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gRPC response stream previously failed",
+            )));
+        }
+        if self.recv_eof && self.recv_buf.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        if let Err(e) = std::task::ready!(self.poll_resolve_recv(cx)) {
+            self.recv_failed = true;
+            return Poll::Ready(Err(e));
+        }
+        for _ in 0..32 {
+            if !self.recv_buf.is_empty() {
+                let count = self.recv_buf.len().min(buf.remaining());
+                buf.put_slice(&self.recv_buf.split_to(count));
+                if let Some(recv) = self.recv.as_mut() {
+                    recv.flow_control()
+                        .release_capacity(count)
+                        .map_err(io::Error::other)?;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            let Some(recv) = self.recv.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            match std::task::ready!(recv.poll_data(cx)) {
+                Some(Ok(data)) => self.recv_buf = data,
+                Some(Err(e)) => {
+                    self.recv_failed = true;
+                    return Poll::Ready(Err(io::Error::other(e)));
+                }
+                None => {
+                    match std::task::ready!(recv.poll_trailers(cx)) {
+                        Ok(Some(trailers)) => {
+                            if let Err(e) = check_grpc_status(&trailers) {
+                                self.recv_failed = true;
+                                return Poll::Ready(Err(e));
+                            }
+                            self.recv_eof = true;
+                        }
+                        Ok(None) => {
+                            self.recv_eof = true;
+                        }
+                        Err(e) => {
+                            self.recv_failed = true;
+                            return Poll::Ready(Err(io::Error::other(e)));
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for GrpcH2Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.shutdown_sent {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let wanted = buf.len().min(16 * 1024);
+        self.send.reserve_capacity(wanted);
+        loop {
+            let capacity = self.send.capacity();
+            if capacity != 0 {
+                let count = wanted.min(capacity);
+                self.send
+                    .send_data(Bytes::copy_from_slice(&buf[..count]), false)
+                    .map_err(io::Error::other)?;
+                return Poll::Ready(Ok(count));
+            }
+            match std::task::ready!(self.send.poll_capacity(cx)) {
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.shutdown_sent {
+            self.send
+                .send_data(Bytes::new(), true)
+                .map_err(io::Error::other)?;
+            self.shutdown_sent = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncPing for GrpcH2Stream {
+    fn supports_ping(&self) -> bool {
+        false
+    }
+
+    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        Poll::Ready(Ok(false))
+    }
+}
+
+impl AsyncStream for GrpcH2Stream {
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.peer
+    }
+}
+
+#[async_trait]
+impl TcpClientHandler for GrpcClientHandler {
+    fn has_session_pool(&self) -> bool {
+        self.inner.has_session_pool()
+    }
+
+    async fn connect_client_tcp(
+        &self,
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> io::Result<TcpClientSetupResult> {
+        let transport = transport.wrap(|stream| self.open_gun_stream(stream));
+        self.inner.connect_client_tcp(transport, target).await
+    }
+
+    async fn connect_client_udp(
+        &self,
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        let transport = transport.wrap(|stream| self.open_gun_stream(stream));
+        self.inner.connect_client_udp(transport, target).await
+    }
+
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+    ) -> io::Result<ResolvedLocation> {
+        self.inner.prepare_target(target, resolver).await
+    }
+
+    async fn setup_client_tcp_stream(
+        &self,
+        client_stream: Box<dyn AsyncStream>,
+        remote_location: ResolvedLocation,
+    ) -> io::Result<TcpClientSetupResult> {
+        let gun = self.open_gun_stream(client_stream).await?;
+        self.inner
+            .setup_client_tcp_stream(gun, remote_location)
+            .await
+    }
+
+    fn supports_udp_over_tcp(&self) -> bool {
+        self.inner.supports_udp_over_tcp()
+    }
+
+    async fn setup_client_udp_bidirectional(
+        &self,
+        client_stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        let gun = self.open_gun_stream(client_stream).await?;
+        self.inner.setup_client_udp_bidirectional(gun, target).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +823,345 @@ mod tests {
         assert!(h("svc").path_matches("/svc/TunMulti"));
         assert!(!h("svc").path_matches("/other/Tun"));
         assert!(h("/my/path|multi").path_matches("/my/path"));
+    }
+
+    #[tokio::test]
+    async fn grpc_client_and_server_roundtrip() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+
+        #[derive(Debug)]
+        struct EchoInner(tokio::sync::mpsc::Sender<Vec<u8>>);
+        #[async_trait]
+        impl TcpServerHandler for EchoInner {
+            async fn setup_server_stream(
+                &self,
+                mut stream: Box<dyn AsyncStream>,
+            ) -> io::Result<TcpServerSetupResult> {
+                let tx = self.0.clone();
+                Ok(TcpServerSetupResult::Session(Box::pin(async move {
+                    let mut buf = [0u8; 64];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    let _ = tx.send(buf[..n].to_vec()).await;
+                    let _ = stream.write_all(b"grpc-pong").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                })))
+            }
+        }
+
+        #[derive(Debug)]
+        struct PassthroughClient;
+        #[async_trait]
+        impl TcpClientHandler for PassthroughClient {
+            async fn setup_client_tcp_stream(
+                &self,
+                client_stream: Box<dyn AsyncStream>,
+                _remote_location: ResolvedLocation,
+            ) -> io::Result<TcpClientSetupResult> {
+                Ok(TcpClientSetupResult {
+                    client_stream,
+                    early_data: None,
+                })
+            }
+        }
+
+        let srv = Arc::new(GrpcServerHandler::new(
+            Some("my-svc".into()),
+            Arc::new(EchoInner(tx)),
+            Arc::new(crate::resolver::NativeResolver::new()),
+        ));
+        let srv_task = tokio::spawn(async move {
+            let _ = srv.serve(Box::new(b)).await;
+        });
+
+        let cli = GrpcClientHandler::new(
+            "grpc.example.com".into(),
+            Some("my-svc".into()),
+            Box::new(PassthroughClient),
+        );
+        let mut setup = cli
+            .setup_client_tcp_stream(
+                Box::new(a),
+                ResolvedLocation::new(crate::address::NetLocation::from_str("1.1.1.1:80", None).unwrap()),
+            )
+            .await
+            .unwrap();
+        setup.client_stream.write_all(b"grpc-ping").await.unwrap();
+        setup.client_stream.flush().await.unwrap();
+        let mut resp = [0u8; 9];
+        setup.client_stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"grpc-pong");
+        assert_eq!(rx.recv().await.unwrap(), b"grpc-ping");
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_client_does_not_deadlock_when_server_reads_before_sending_response_headers() {
+        // Simulates grpc-go / Xray servers that read the first client DATA frame
+        // (e.g. VLESS/Trojan header) before emitting HTTP/2 200 OK response headers.
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(b).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            assert_eq!(req.uri().path(), "/lazy-svc/Tun");
+            let mut body = req.into_body();
+            let stream_task = tokio::spawn(async move {
+                // MUST receive client DATA BEFORE sending HTTP/2 200 OK!
+                let first = body.data().await.unwrap().unwrap();
+                let mut decoded = Vec::new();
+                let mut gun_in = first.as_ref();
+                assert!(gun_in.len() > 7);
+                // Skip 5-byte gRPC frame header + protobuf field 1 (0x0a + varint len)
+                gun_in = &gun_in[5..];
+                assert_eq!(gun_in[0], 0x0a);
+                let plen = gun_in[1] as usize;
+                decoded.extend_from_slice(&gun_in[2..2 + plen]);
+                assert_eq!(decoded, b"hello-lazy");
+
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, "application/grpc")
+                    .body(())
+                    .unwrap();
+                let send = respond.send_response(resp, false).unwrap();
+                let raw = WithPeer {
+                    inner: crate::http2::stream::H2MultiStream::new(send, body),
+                    peer: None,
+                };
+                let mut gun = GunStream::new(raw);
+                gun.write_all(b"lazy-ack").await.unwrap();
+                gun.flush().await.unwrap();
+                gun.shutdown().await.unwrap();
+            });
+            while conn.accept().await.is_some() {}
+            let _ = stream_task.await;
+        });
+
+        #[derive(Debug)]
+        struct PassthroughClient;
+        #[async_trait]
+        impl TcpClientHandler for PassthroughClient {
+            async fn setup_client_tcp_stream(
+                &self,
+                client_stream: Box<dyn AsyncStream>,
+                _remote_location: ResolvedLocation,
+            ) -> io::Result<TcpClientSetupResult> {
+                Ok(TcpClientSetupResult {
+                    client_stream,
+                    early_data: None,
+                })
+            }
+        }
+
+        let cli = GrpcClientHandler::new(
+            "lazy.example.com".into(),
+            Some("lazy-svc".into()),
+            Box::new(PassthroughClient),
+        );
+        let mut setup = tokio::time::timeout(
+            Duration::from_secs(3),
+            cli.setup_client_tcp_stream(
+                Box::new(a),
+                ResolvedLocation::new(
+                    crate::address::NetLocation::from_str("1.1.1.1:80", None).unwrap(),
+                ),
+            ),
+        )
+        .await
+        .expect("setup must not block waiting for server response headers")
+        .unwrap();
+        setup.client_stream.write_all(b"hello-lazy").await.unwrap();
+        setup.client_stream.flush().await.unwrap();
+        let mut reply = [0u8; 8];
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            setup.client_stream.read_exact(&mut reply),
+        )
+        .await
+        .expect("lazy response must arrive promptly")
+        .unwrap();
+        assert_eq!(&reply, b"lazy-ack");
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_client_returns_error_on_nonzero_grpc_status_header() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(b).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, "application/grpc")
+                    .header("grpc-status", "12")
+                    .header("grpc-message", "unknown service wrong-svc")
+                    .body(())
+                    .unwrap();
+                let _ = respond.send_response(resp, true);
+            }
+            while conn.accept().await.is_some() {}
+        });
+
+        #[derive(Debug)]
+        struct PassthroughClient;
+        #[async_trait]
+        impl TcpClientHandler for PassthroughClient {
+            async fn setup_client_tcp_stream(
+                &self,
+                client_stream: Box<dyn AsyncStream>,
+                _remote_location: ResolvedLocation,
+            ) -> io::Result<TcpClientSetupResult> {
+                Ok(TcpClientSetupResult {
+                    client_stream,
+                    early_data: None,
+                })
+            }
+        }
+
+        let cli = GrpcClientHandler::new(
+            "grpc.example.com".into(),
+            Some("wrong-svc".into()),
+            Box::new(PassthroughClient),
+        );
+        let mut setup = cli
+            .setup_client_tcp_stream(
+                Box::new(a),
+                ResolvedLocation::new(
+                    crate::address::NetLocation::from_str("1.1.1.1:80", None).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let err = setup.client_stream.read(&mut buf).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("12"), "expected grpc-status 12 in error, got: {msg}");
+        assert!(
+            msg.contains("unknown service"),
+            "expected grpc-message in error, got: {msg}"
+        );
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_client_returns_error_on_nonzero_grpc_status_trailer() {
+        #[derive(Debug)]
+        struct PassthroughClient;
+        #[async_trait]
+        impl TcpClientHandler for PassthroughClient {
+            async fn setup_client_tcp_stream(
+                &self,
+                client_stream: Box<dyn AsyncStream>,
+                _remote_location: ResolvedLocation,
+            ) -> io::Result<TcpClientSetupResult> {
+                Ok(TcpClientSetupResult {
+                    client_stream,
+                    early_data: None,
+                })
+            }
+        }
+
+        // Case 1: 200 OK headers -> 0 DATA frames -> trailing HEADERS with grpc-status=14.
+        {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let srv_task = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(b).await.unwrap();
+                if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header(http::header::CONTENT_TYPE, "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("14"));
+                    trailers.insert(
+                        "grpc-message",
+                        http::HeaderValue::from_static("backend unavailable"),
+                    );
+                    send.send_trailers(trailers).unwrap();
+                }
+                while conn.accept().await.is_some() {}
+            });
+
+            let cli = GrpcClientHandler::new(
+                "grpc.example.com".into(),
+                Some("svc".into()),
+                Box::new(PassthroughClient),
+            );
+            let mut setup = cli
+                .setup_client_tcp_stream(
+                    Box::new(a),
+                    ResolvedLocation::new(
+                        crate::address::NetLocation::from_str("1.1.1.1:80", None).unwrap(),
+                    ),
+                )
+                .await
+                .unwrap();
+            let mut buf = [0u8; 16];
+            let err = setup.client_stream.read(&mut buf).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("14"), "expected grpc-status 14, got: {msg}");
+            assert!(msg.contains("backend unavailable"), "{msg}");
+            // Repeat read must remain an error rather than returning silent EOF.
+            assert!(setup.client_stream.read(&mut buf).await.is_err());
+            srv_task.abort();
+        }
+
+        // Case 2: 200 OK headers -> valid gun DATA frame -> trailing HEADERS with grpc-status=13.
+        {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let srv_task = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(b).await.unwrap();
+                if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header(http::header::CONTENT_TYPE, "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    // Valid gun frame: [0, len(4), 0x0a, varint(7), "partial"]
+                    let payload = b"partial";
+                    let mut frame = BytesMut::new();
+                    frame.put_u8(0);
+                    frame.put_u32((2 + payload.len()) as u32);
+                    frame.put_u8(0x0a);
+                    frame.put_u8(payload.len() as u8);
+                    frame.put_slice(payload);
+                    send.send_data(frame.freeze(), false).unwrap();
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
+                    trailers.insert("grpc-message", http::HeaderValue::from_static("internal abort"));
+                    send.send_trailers(trailers).unwrap();
+                }
+                while conn.accept().await.is_some() {}
+            });
+
+            let cli = GrpcClientHandler::new(
+                "grpc.example.com".into(),
+                Some("svc".into()),
+                Box::new(PassthroughClient),
+            );
+            let mut setup = cli
+                .setup_client_tcp_stream(
+                    Box::new(a),
+                    ResolvedLocation::new(
+                        crate::address::NetLocation::from_str("1.1.1.1:80", None).unwrap(),
+                    ),
+                )
+                .await
+                .unwrap();
+            let mut first = [0u8; 7];
+            setup.client_stream.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"partial");
+            let mut more = [0u8; 8];
+            let err = setup.client_stream.read(&mut more).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("13"), "expected grpc-status 13, got: {msg}");
+            assert!(msg.contains("internal abort"), "{msg}");
+            srv_task.abort();
+        }
     }
 
     #[derive(Debug)]

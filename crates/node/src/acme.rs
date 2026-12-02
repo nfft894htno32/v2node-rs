@@ -39,6 +39,7 @@ fn renew_before_days() -> i64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Challenge {
     Http,
+    TlsAlpn,
     Dns {
         provider: String,
         env: HashMap<String, String>,
@@ -58,8 +59,10 @@ pub struct AcmeManager {
     directory_url: String,
     email: Option<String>,
     http_port: u16,
+    tls_port: u16,
     http: reqwest::Client,
     tokens: Arc<Mutex<HashMap<String, String>>>,
+    tls_alpn_tokens: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     order_lock: tokio::sync::Mutex<()>,
 }
 
@@ -82,8 +85,13 @@ impl AcmeManager {
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(80),
+            tls_port: std::env::var("TUNNIX_ACME_TLS_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(443),
             http: builder.build()?,
             tokens: Arc::new(Mutex::new(HashMap::new())),
+            tls_alpn_tokens: Arc::new(Mutex::new(HashMap::new())),
             order_lock: tokio::sync::Mutex::new(()),
         }))
     }
@@ -226,6 +234,48 @@ impl AcmeManager {
                         }
                         ch.set_ready().await?;
                     }
+                    Challenge::TlsAlpn => {
+                        if is_wildcard {
+                            bail!(
+                                "TLS-ALPN-01 cannot validate wildcard domain {authz_domain}; use cert_mode=dns"
+                            );
+                        }
+                        let mut ch = authz
+                            .challenge(ChallengeType::TlsAlpn01)
+                            .context("CA offered no tls-alpn-01 challenge")?;
+                        let key_auth = ch.key_authorization();
+                        let digest_bytes =
+                            digest(&SHA256, key_auth.as_str().as_bytes()).as_ref().to_vec();
+                        let domain_key = authz_domain.to_ascii_lowercase();
+                        self.tls_alpn_tokens
+                            .lock()
+                            .insert(domain_key.clone(), digest_bytes.clone());
+                        shoes::tunnix::register_tls_alpn01(&domain_key, digest_bytes);
+                        cleanup.tls_alpn_domains.push(domain_key);
+                        if !cleanup.tls_server_attempted {
+                            cleanup.tls_server_attempted = true;
+                            let port = self.tls_port;
+                            match shoes::tunnix::start_tls_alpn01_responder(
+                                port,
+                                self.tls_alpn_tokens.clone(),
+                            )
+                            .await
+                            {
+                                Ok(handle) => cleanup.tls_server = Some(handle),
+                                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                                    info!(
+                                        "ACME: port {port} already bound; answering tls-alpn-01 via live TLS listener"
+                                    );
+                                }
+                                Err(e) => {
+                                    return Err(anyhow::Error::new(e)).with_context(|| {
+                                        format!("ACME tls-alpn-01 responder failed on port {port}")
+                                    });
+                                }
+                            }
+                        }
+                        ch.set_ready().await?;
+                    }
                     Challenge::Dns { provider, env } => {
                         if dns_client.is_none() {
                             dns_client = Some(DnsProvider::new(provider, env, self.http.clone())?);
@@ -238,7 +288,7 @@ impl AcmeManager {
                         let value = ch.key_authorization().dns_value();
                         let record = dns.create_txt(&name, &value).await?;
                         cleanup.dns.push((dns.clone(), record));
-                        wait_for_txt(&self.http, &name, &value).await;
+                        wait_for_txt(&self.http, provider, &name, &value).await;
                         ch.set_ready().await?;
                     }
                 }
@@ -256,7 +306,14 @@ impl AcmeManager {
         for token in &cleanup.tokens {
             self.tokens.lock().remove(token);
         }
+        for domain in &cleanup.tls_alpn_domains {
+            self.tls_alpn_tokens.lock().remove(domain);
+            shoes::tunnix::unregister_tls_alpn01(domain);
+        }
         if let Some(server) = cleanup.server.take() {
+            server.abort();
+        }
+        if let Some(server) = cleanup.tls_server.take() {
             server.abort();
         }
         for (dns, record) in cleanup.dns.drain(..) {
@@ -270,12 +327,8 @@ impl AcmeManager {
     /// Serves `/.well-known/acme-challenge/<token>` on port 80 while an order runs.
     async fn start_http_responder(&self) -> Result<tokio::task::JoinHandle<()>> {
         let port = self.http_port;
-        let listener = match tokio::net::TcpListener::bind(("::", port)).await {
-            Ok(l) => l,
-            Err(_) => tokio::net::TcpListener::bind(("0.0.0.0", port))
-                .await
-                .with_context(|| format!("ACME http-01 needs port {port} free"))?,
-        };
+        let listener = shoes::tunnix::bind_dual_stack_tcp_listener(port)
+            .with_context(|| format!("ACME http-01 needs port {port} free"))?;
         let tokens = self.tokens.clone();
         Ok(tokio::spawn(async move {
             loop {
@@ -315,7 +368,10 @@ impl AcmeManager {
 #[derive(Default)]
 struct Cleanup {
     tokens: Vec<String>,
+    tls_alpn_domains: Vec<String>,
     server: Option<tokio::task::JoinHandle<()>>,
+    tls_server: Option<tokio::task::JoinHandle<()>>,
+    tls_server_attempted: bool,
     dns: Vec<(DnsProvider, String)>,
 }
 
@@ -328,6 +384,7 @@ struct SavedAccount {
 fn challenge_name(c: &Challenge) -> String {
     match c {
         Challenge::Http => "http-01".into(),
+        Challenge::TlsAlpn => "tls-alpn-01".into(),
         Challenge::Dns { provider, .. } => format!("dns-01 ({provider})"),
     }
 }
@@ -437,41 +494,106 @@ fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Waits until a public resolver sees the TXT value (max ~2 min), then a little more.
-async fn wait_for_txt(http: &reqwest::Client, name: &str, value: &str) {
-    for _ in 0..24 {
-        let seen = async {
-            let resp: serde_json::Value = http
-                .get(doh_url())
+/// Waits until a public DoH resolver sees the TXT value, with bounded per-request
+/// timeout, provider-aware DoH fallbacks (China-reachable endpoints first for CN DNS
+/// providers), and early exit if all DoH resolvers are unreachable.
+async fn wait_for_txt(http: &reqwest::Client, provider: &str, name: &str, value: &str) {
+    let urls = doh_urls_for_provider(provider);
+    let max_wait = Duration::from_secs(
+        std::env::var("TUNNIX_ACME_TXT_WAIT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(90),
+    );
+    let per_req_timeout = Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let mut consecutive_network_failures = 0u32;
+
+    while tokio::time::Instant::now() < deadline {
+        let mut any_reachable = false;
+        let mut seen = false;
+        for url in &urls {
+            let res = http
+                .get(url)
+                .timeout(per_req_timeout)
                 .query(&[("name", name), ("type", "TXT")])
                 .header("Accept", "application/dns-json")
                 .send()
-                .await
-                .ok()?
-                .json()
-                .await
-                .ok()?;
-            let answers = resp.get("Answer")?.as_array()?;
-            Some(answers.iter().any(|a| {
-                a.get("data")
-                    .and_then(|d| d.as_str())
-                    .is_some_and(|d| d.trim_matches('"') == value)
-            }))
+                .await;
+            let Ok(resp) = res else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(json) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if json.get("Status").is_none() && json.get("Answer").is_none() {
+                continue;
+            }
+            any_reachable = true;
+            if json
+                .get("Answer")
+                .and_then(|a| a.as_array())
+                .is_some_and(|answers| {
+                    answers.iter().any(|a| {
+                        a.get("data")
+                            .and_then(|d| d.as_str())
+                            .is_some_and(|d| d.trim_matches('"') == value)
+                    })
+                })
+            {
+                seen = true;
+                break;
+            }
+            // Resolver answered cleanly; don't hammer fallback endpoints in the same poll.
+            break;
         }
-        .await
-        .unwrap_or(false);
         if seen {
             tokio::time::sleep(Duration::from_secs(5)).await;
             return;
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if any_reachable {
+            consecutive_network_failures = 0;
+        } else {
+            consecutive_network_failures += 1;
+            if consecutive_network_failures >= 3 {
+                warn!(
+                    "ACME: all DoH endpoints unreachable for TXT {name}, pausing briefly then asking CA directly"
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                return;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5).min(deadline - now)).await;
     }
     warn!("ACME: TXT {name} not visible yet, asking the CA anyway");
 }
 
-fn doh_url() -> String {
-    std::env::var("TUNNIX_DOH_URL")
-        .unwrap_or_else(|_| "https://cloudflare-dns.com/dns-query".into())
+fn doh_urls_for_provider(provider: &str) -> Vec<String> {
+    if let Ok(explicit) = std::env::var("TUNNIX_DOH_URL") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_string()];
+        }
+    }
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "alidns" | "aliyun" | "dnspod" | "tencentcloud" | "tencentclouddnspod" => vec![
+            "https://dns.alidns.com/resolve".into(),
+            "https://doh.pub/resolve".into(),
+            "https://cloudflare-dns.com/dns-query".into(),
+        ],
+        _ => vec![
+            "https://cloudflare-dns.com/dns-query".into(),
+            "https://dns.google/resolve".into(),
+            "https://dns.alidns.com/resolve".into(),
+        ],
+    }
 }
 
 fn cf_api() -> String {
@@ -1729,5 +1851,16 @@ mod tests {
         ali_task.abort();
         tc_task.abort();
         dp_task.abort();
+    }
+
+    #[test]
+    fn doh_urls_prioritize_cn_endpoints_for_cn_providers() {
+        let ali = doh_urls_for_provider("alidns");
+        assert!(ali[0].contains("alidns.com/resolve"), "got {ali:?}");
+        assert!(ali[1].contains("doh.pub/resolve"), "got {ali:?}");
+        let dp = doh_urls_for_provider("dnspod");
+        assert!(dp[0].contains("alidns.com/resolve"), "got {dp:?}");
+        let cf = doh_urls_for_provider("cloudflare");
+        assert!(cf[0].contains("cloudflare-dns.com"), "got {cf:?}");
     }
 }

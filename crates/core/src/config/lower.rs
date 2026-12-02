@@ -11,6 +11,7 @@ pub(super) fn client(
         name: source.name,
         control: source.control,
         bind_interface: source.bind_interface,
+        bind_address: source.bind_address,
         address: source.address,
         protocol: client_protocol(source.protocol),
         transport: source.transport,
@@ -58,6 +59,22 @@ fn client_protocol(source: ClientProxyConfig) -> ResolvedClientProxyConfig {
             udp_enabled,
             h2mux,
         },
+        ClientProxyConfig::Trojan {
+            password,
+            udp_enabled,
+        } => ResolvedClientProxyConfig::Trojan {
+            password,
+            udp_enabled,
+        },
+        ClientProxyConfig::Vmess {
+            user_id,
+            cipher,
+            udp_enabled,
+        } => ResolvedClientProxyConfig::Vmess {
+            user_id,
+            cipher,
+            udp_enabled,
+        },
         ClientProxyConfig::Reality {
             mldsa65_verify,
             public_key,
@@ -94,6 +111,7 @@ fn client_protocol(source: ClientProxyConfig) -> ResolvedClientProxyConfig {
                 max_early_data: config.max_early_data,
                 early_data_header_name: config.early_data_header_name,
                 ping_type: config.ping_type,
+                mode: config.mode,
                 protocol: Box::new(client_protocol(*config.protocol)),
             })
         }

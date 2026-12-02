@@ -65,6 +65,7 @@ pub(crate) struct PersistentQuicHandle {
     state: PersistentQuicState,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum StagedQuicVariant {
     Xhttp {
         config: crate::config::xhttp::ResolvedXhttpServerConfig,

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Check & Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Validate install.sh syntax
+        run: bash -n scripts/install.sh
+
+      - name: Cargo check workspace
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Clippy tunnix-node (deny warnings)
+        run: cargo clippy -p tunnix-node --all-targets --locked -- -D warnings
+
+      - name: Run tunnix-node unit tests
+        run: cargo test -p tunnix-node --locked
+
+      - name: Run full tunnix-core unit tests
+        run: cargo test -p tunnix-core --lib --locked

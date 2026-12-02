@@ -41,6 +41,7 @@ fn handshake_options(max: usize, header: Option<&str>) -> Arc<ClientHandshake> {
             "example.test".into(),
         )])),
         ping_type: WebsocketPingType::PingFrame,
+        mode: crate::config::WebsocketMode::Websocket,
         early_data: EarlyData::new(max, header),
     })
 }
@@ -1674,4 +1675,125 @@ async fn websocket_and_httpupgrade_host_matching_accept_header_and_xff() {
         stream.peer_addr(),
         Some("198.51.100.42:44444".parse().unwrap())
     );
+}
+
+#[tokio::test]
+async fn httpupgrade_client_and_server_roundtrip() {
+    use crate::address::{NetLocation, ResolvedLocation};
+    use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
+
+    #[derive(Debug)]
+    struct EchoClient;
+    #[async_trait::async_trait]
+    impl TcpClientHandler for EchoClient {
+        async fn setup_client_tcp_stream(
+            &self,
+            client_stream: Box<dyn AsyncStream>,
+            _remote_location: ResolvedLocation,
+        ) -> std::io::Result<TcpClientSetupResult> {
+            Ok(TcpClientSetupResult {
+                client_stream,
+                early_data: None,
+            })
+        }
+    }
+
+    let mut srv_target = target("/hu", 0, None);
+    srv_target.mode = crate::config::WebsocketMode::Httpupgrade;
+    srv_target.matching_host = Some("hu.example.com".to_string());
+    let server_handler = WebsocketTcpServerHandler::new(vec![srv_target]);
+
+    let mut headers = FxHashMap::default();
+    headers.insert("Host".to_string(), "hu.example.com".to_string());
+    let client_handler = WebsocketTcpClientHandler::new(
+        "127.0.0.1:443".to_string(),
+        Some("/hu".to_string()),
+        Some(headers),
+        WebsocketPingType::Disabled,
+        Box::new(EchoClient),
+    )
+    .with_mode(crate::config::WebsocketMode::Httpupgrade);
+
+    let (srv_io, cli_io) = tokio::io::duplex(4096);
+    let srv_task = tokio::spawn(async move { server_handler.setup_server_stream(Box::new(srv_io)).await });
+    let mut cli_setup = client_handler
+        .setup_client_tcp_stream(
+            Box::new(cli_io),
+            ResolvedLocation::new(NetLocation::from_str("1.1.1.1:80", None).unwrap()),
+        )
+        .await
+        .unwrap();
+    let TcpServerSetupResult::TcpForward { mut stream, .. } = srv_task.await.unwrap().unwrap()
+    else {
+        panic!("expected TcpForward");
+    };
+    cli_setup.client_stream.write_all(b"hu-ping").await.unwrap();
+    cli_setup.client_stream.flush().await.unwrap();
+    let mut got = [0u8; 7];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"hu-ping");
+    stream.write_all(b"hu-pong").await.unwrap();
+    stream.flush().await.unwrap();
+    cli_setup.client_stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"hu-pong");
+}
+
+#[tokio::test]
+async fn httpupgrade_client_normalizes_request_path_leading_slash() {
+    use crate::address::{NetLocation, ResolvedLocation};
+    use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
+
+    #[derive(Debug)]
+    struct EchoClient;
+    #[async_trait::async_trait]
+    impl TcpClientHandler for EchoClient {
+        async fn setup_client_tcp_stream(
+            &self,
+            client_stream: Box<dyn AsyncStream>,
+            _remote_location: ResolvedLocation,
+        ) -> std::io::Result<TcpClientSetupResult> {
+            Ok(TcpClientSetupResult {
+                client_stream,
+                early_data: None,
+            })
+        }
+    }
+
+    for (configured, expected) in [("hu", "/hu"), ("", "/"), ("/already", "/already")] {
+        let mut srv_target = target(expected, 0, None);
+        srv_target.mode = crate::config::WebsocketMode::Httpupgrade;
+        srv_target.matching_host = Some("hu.example.com".to_string());
+        let server_handler = WebsocketTcpServerHandler::new(vec![srv_target]);
+
+        let mut headers = FxHashMap::default();
+        headers.insert("Host".to_string(), "hu.example.com".to_string());
+        let client_handler = WebsocketTcpClientHandler::new(
+            "127.0.0.1:443".to_string(),
+            Some(configured.to_string()),
+            Some(headers),
+            WebsocketPingType::Disabled,
+            Box::new(EchoClient),
+        )
+        .with_mode(crate::config::WebsocketMode::Httpupgrade);
+
+        let (srv_io, cli_io) = tokio::io::duplex(4096);
+        let srv_task =
+            tokio::spawn(async move { server_handler.setup_server_stream(Box::new(srv_io)).await });
+        let mut cli_setup = client_handler
+            .setup_client_tcp_stream(
+                Box::new(cli_io),
+                ResolvedLocation::new(NetLocation::from_str("1.1.1.1:80", None).unwrap()),
+            )
+            .await
+            .unwrap();
+        let TcpServerSetupResult::TcpForward { mut stream, .. } = srv_task.await.unwrap().unwrap()
+        else {
+            panic!("expected TcpForward");
+        };
+        cli_setup.client_stream.write_all(b"ok").await.unwrap();
+        cli_setup.client_stream.flush().await.unwrap();
+        let mut got = [0u8; 2];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok");
+    }
 }

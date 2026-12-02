@@ -137,7 +137,11 @@ fn run_server(config_path: &std::path::Path) -> Result<()> {
         // reloads the core with SIGHUP; the default action would kill the process).
         #[cfg(unix)]
         let _hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-        let core = controller::CoreConfig::new(&config.data_dir);
+        let global_settings = config
+            .limits
+            .as_ref()
+            .and_then(|l| l.to_global_settings_json());
+        let core = controller::CoreConfig::with_global_settings(&config.data_dir, global_settings);
         let acme = acme::AcmeManager::new(&config.data_dir, config.acme_email.clone())?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let geo = controller::GeoPaths {

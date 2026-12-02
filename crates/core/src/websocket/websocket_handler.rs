@@ -527,6 +527,7 @@ pub(super) struct ClientHandshake {
     matching_path: Option<String>,
     matching_headers: Option<FxHashMap<String, String>>,
     pub ping_type: WebsocketPingType,
+    pub mode: crate::config::WebsocketMode,
     pub early_data: EarlyData,
 }
 
@@ -544,10 +545,16 @@ impl WebsocketTcpClientHandler {
                 matching_path,
                 matching_headers,
                 ping_type,
+                mode: crate::config::WebsocketMode::Websocket,
                 early_data: EarlyData::default(),
             }),
             handler,
         }
+    }
+
+    pub fn with_mode(mut self, mode: crate::config::WebsocketMode) -> Self {
+        Arc::make_mut(&mut self.handshake).mode = mode;
+        self
     }
 
     pub fn with_early_data(mut self, max: usize, header: Option<&str>) -> Self {
@@ -559,6 +566,9 @@ impl WebsocketTcpClientHandler {
         &self,
         client_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<Box<dyn AsyncStream>> {
+        if self.handshake.mode == crate::config::WebsocketMode::Httpupgrade {
+            return self.handshake.upgrade_httpupgrade(client_stream).await;
+        }
         if self.handshake.early_data.max > 0 {
             Ok(Box::new(EarlyWebsocketStream::new(
                 client_stream,
@@ -571,6 +581,76 @@ impl WebsocketTcpClientHandler {
 }
 
 impl ClientHandshake {
+    pub async fn upgrade_httpupgrade(
+        &self,
+        mut client_stream: Box<dyn AsyncStream>,
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
+        let request_path = self
+            .matching_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("/");
+        let mut http_request = String::with_capacity(512);
+        http_request.push_str("GET ");
+        if !request_path.starts_with('/') {
+            http_request.push('/');
+        }
+        http_request.push_str(request_path);
+        http_request.push_str(" HTTP/1.1\r\n");
+        http_request.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n");
+        if !self
+            .matching_headers
+            .as_ref()
+            .is_some_and(|headers| headers.keys().any(|key| key.eq_ignore_ascii_case("host")))
+        {
+            http_request.push_str("Host: ");
+            http_request.push_str(&self.authority);
+            http_request.push_str("\r\n");
+        }
+        if let Some(ref headers) = self.matching_headers {
+            for (header_key, header_val) in headers {
+                http_request.push_str(header_key);
+                http_request.push_str(": ");
+                http_request.push_str(header_val);
+                http_request.push_str("\r\n");
+            }
+        }
+        http_request.push_str("\r\n");
+        client_stream.write_all(http_request.as_bytes()).await?;
+        client_stream.flush().await?;
+
+        let ParsedHttpData {
+            first_line,
+            headers: response_headers,
+            stream_reader,
+            ..
+        } = ParsedHttpData::parse(&mut client_stream).await?;
+
+        let mut status = first_line.split_whitespace();
+        if !matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0")) || status.next() != Some("101") {
+            return Err(std::io::Error::other("Bad HTTPUpgrade response status"));
+        }
+        if !has_token(&response_headers, "upgrade", "websocket") {
+            return Err(std::io::Error::other(
+                "missing or invalid HTTPUpgrade Upgrade header",
+            ));
+        }
+        if !has_token(&response_headers, "connection", "upgrade") {
+            return Err(std::io::Error::other(
+                "missing or invalid HTTPUpgrade Connection header",
+            ));
+        }
+        let leftover = stream_reader.unparsed_data_owned();
+        if leftover.is_some() {
+            Ok(Box::new(crate::prepend_stream::PrependStream::new(
+                client_stream,
+                leftover,
+            )))
+        } else {
+            Ok(client_stream)
+        }
+    }
     pub async fn upgrade(
         &self,
         mut client_stream: Box<dyn AsyncStream>,

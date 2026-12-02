@@ -23,7 +23,9 @@ use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses, resolve_location};
 use crate::rustls_config_util::try_create_client_config;
-use crate::socket_util::{new_tcp_socket, new_udp_socket, set_tcp_keepalive};
+use crate::socket_util::{
+    new_tcp_socket_with_bind, new_udp_socket_with_bind, set_tcp_keepalive,
+};
 use crate::thread_util::get_num_threads;
 
 use super::socket_connector::SocketConnector;
@@ -165,6 +167,7 @@ fn wrap_quic_socket(
 #[derive(Debug)]
 pub struct SocketConnectorImpl {
     bind_interface: Option<String>,
+    bind_address: Option<std::net::IpAddr>,
     transport: TransportConfig,
 }
 
@@ -193,6 +196,7 @@ impl SocketConnectorImpl {
     ) -> std::io::Result<Self> {
         config.validate_quic_key_exchange(true)?;
         let bind_interface = config.bind_interface.clone().into_option();
+        let bind_address = config.bind_address;
 
         let default_sni_hostname =
             target_address.and_then(|addr| addr.address().hostname().map(ToString::to_string));
@@ -306,10 +310,20 @@ impl SocketConnectorImpl {
                 let mut endpoints = Vec::with_capacity(endpoints_len);
 
                 for _ in 0..endpoints_len {
-                    let udp_socket = if target_address.address().hostname().is_some() {
+                    let udp_socket = if let Some(ip) = bind_address {
+                        new_udp_socket_with_bind(
+                            ip.is_ipv6(),
+                            bind_interface.clone(),
+                            Some(ip),
+                        )?
+                    } else if target_address.address().hostname().is_some() {
                         crate::socket_util::new_hostname_udp_socket(bind_interface.clone())?
                     } else {
-                        new_udp_socket(target_address.address().is_ipv6(), bind_interface.clone())?
+                        new_udp_socket_with_bind(
+                            target_address.address().is_ipv6(),
+                            bind_interface.clone(),
+                            None,
+                        )?
                     };
                     let socket = wrap_quic_socket(
                         udp_socket.into_std()?,
@@ -331,6 +345,7 @@ impl SocketConnectorImpl {
 
         Ok(Self {
             bind_interface,
+            bind_address,
             transport,
         })
     }
@@ -342,6 +357,7 @@ impl SocketConnectorImpl {
     pub fn new_tcp(bind_interface: Option<String>, no_delay: bool) -> Self {
         Self {
             bind_interface,
+            bind_address: None,
             transport: TransportConfig::Tcp { no_delay },
         }
     }
@@ -420,13 +436,28 @@ impl SocketConnector for SocketConnectorImpl {
     ) -> std::io::Result<Box<dyn AsyncStream>> {
         match &self.transport {
             TransportConfig::Tcp { no_delay } => {
-                let target_addrs = match address.resolved_addr() {
+                let mut target_addrs = match address.resolved_addr() {
                     Some(r) => vec![r],
                     None => resolve_addresses(resolver, address.location()).await?,
                 };
+                if let Some(ip) = self.bind_address {
+                    target_addrs.retain(|a| a.is_ipv6() == ip.is_ipv6());
+                    if target_addrs.is_empty() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "no resolved target addresses matching bind_address {ip} IP family"
+                            ),
+                        ));
+                    }
+                }
 
                 let stream = connect_tcp_candidates(target_addrs, |address| {
-                    let socket = new_tcp_socket(self.bind_interface.clone(), address.is_ipv6())?;
+                    let socket = new_tcp_socket_with_bind(
+                        self.bind_interface.clone(),
+                        self.bind_address,
+                        address.is_ipv6(),
+                    )?;
                     Ok(socket.connect(address))
                 })
                 .await?;
@@ -466,8 +497,31 @@ impl SocketConnector for SocketConnectorImpl {
             target.location()
         );
 
-        let remote_addr = resolve_location(&mut target, resolver).await?;
-        let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
+        let remote_addr = if let Some(ip) = self.bind_address {
+            if let Some(r) = target.resolved_addr() {
+                r
+            } else {
+                let addrs = resolve_addresses(resolver, target.location()).await?;
+                addrs
+                    .into_iter()
+                    .find(|a| a.is_ipv6() == ip.is_ipv6())
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "no resolved UDP target addresses matching bind_address {ip} IP family"
+                            ),
+                        )
+                    })?
+            }
+        } else {
+            resolve_location(&mut target, resolver).await?
+        };
+        let client_socket = new_udp_socket_with_bind(
+            remote_addr.is_ipv6(),
+            self.bind_interface.clone(),
+            self.bind_address,
+        )?;
 
         // Don't use connect() - wrap in UnconnectedUdpSocket instead.
         // A connected UDP socket filters incoming packets by source address,
@@ -1155,5 +1209,61 @@ mod tests {
             connector.unwrap().transport,
             TransportConfig::Tcp { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn bind_address_send_through_binds_loopback_tcp_and_udp_and_rejects_family_mismatch() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut cfg = ResolvedClientConfig::default();
+        cfg.bind_address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let connector = SocketConnectorImpl::from_config(&cfg, None).unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+
+        // 1. TCP bind_address
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = ResolvedLocation::with_resolved(
+            NetLocation::from_ip_addr(addr.ip(), addr.port()),
+            addr,
+        );
+        let mut client = connector.connect(&resolver, &target).await.unwrap();
+        let (mut server, peer) = listener.accept().await.unwrap();
+        assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        client.write_all(b"st-tcp").await.unwrap();
+        let mut buf = [0u8; 6];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"st-tcp");
+
+        // 2. UDP bind_address
+        let udp_srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let uaddr = udp_srv.local_addr().unwrap();
+        let utarget = ResolvedLocation::with_resolved(
+            NetLocation::from_ip_addr(uaddr.ip(), uaddr.port()),
+            uaddr,
+        );
+        let mut umsg = connector.connect_udp_bidirectional(&resolver, utarget).await.unwrap();
+        futures::future::poll_fn(|cx| {
+            Pin::new(&mut *umsg).poll_write_message(cx, b"st-udp")
+        })
+        .await
+        .unwrap();
+        let mut ubuf = [0u8; 16];
+        let (n, upeer) = udp_srv.recv_from(&mut ubuf).await.unwrap();
+        assert_eq!(upeer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(&ubuf[..n], b"st-udp");
+
+        // 3. IPv4 bind_address against IPv6 target fails cleanly with InvalidInput.
+        let v6_target = ResolvedLocation::with_resolved(
+            NetLocation::from_ip_addr(IpAddr::V6(Ipv6Addr::LOCALHOST), 9),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9),
+        );
+        let err = connector
+            .connect(&resolver, &v6_target)
+            .await
+            .err()
+            .expect("family mismatch must error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

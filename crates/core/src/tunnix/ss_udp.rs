@@ -119,9 +119,14 @@ impl ReplayWindow {
     }
 }
 
+type LegacyAddrEntry = (Option<i64>, DefaultKey, Arc<User>);
+type ChachaAddrEntry = (Option<i64>, Box<[u8]>, Arc<User>);
+type DecodedChacha2022Packet = (u64, u64, Option<Arc<User>>, Box<[u8]>, NetLocation, Vec<u8>);
+
 struct SessionTable {
     cache: LruCache<SessionKey, Arc<Session>>,
-    legacy_by_addr: FxHashMap<SocketAddr, Vec<(Option<i64>, DefaultKey, Arc<User>)>>,
+    legacy_by_addr: FxHashMap<SocketAddr, Vec<LegacyAddrEntry>>,
+    chacha2022_by_addr: FxHashMap<SocketAddr, Vec<ChachaAddrEntry>>,
 }
 
 impl SessionTable {
@@ -129,6 +134,7 @@ impl SessionTable {
         Self {
             cache: LruCache::new(NonZeroUsize::new(max_sessions.max(1)).unwrap()),
             legacy_by_addr: FxHashMap::default(),
+            chacha2022_by_addr: FxHashMap::default(),
         }
     }
 
@@ -145,6 +151,38 @@ impl SessionTable {
             .unwrap_or_default()
     }
 
+    fn chacha_hints_for_addr(&self, addr: SocketAddr) -> Vec<(Box<[u8]>, Arc<User>)> {
+        self.chacha2022_by_addr
+            .get(&addr)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, _, u)| !u.is_revoked())
+                    .map(|(_, k, u)| (k.clone(), u.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn record_chacha_hint(&mut self, addr: SocketAddr, uid: Option<i64>, upsk: &[u8], user: &Arc<User>) {
+        let entries = self.chacha2022_by_addr.entry(addr).or_default();
+        if let Some(existing) = entries.iter_mut().find(|(u, _, _)| *u == uid) {
+            existing.1 = Box::from(upsk);
+            existing.2 = user.clone();
+        } else {
+            entries.push((uid, Box::from(upsk), user.clone()));
+        }
+    }
+
+    fn remove_chacha_hint(&mut self, addr: SocketAddr, uid: Option<i64>) {
+        if let Some(entries) = self.chacha2022_by_addr.get_mut(&addr) {
+            entries.retain(|(u, _, _)| *u != uid);
+            if entries.is_empty() {
+                self.chacha2022_by_addr.remove(&addr);
+            }
+        }
+    }
+
     fn record_legacy_hint(&mut self, key: SessionKey, session: &Session) {
         if let SessionKey::Legacy { addr, uid } = key
             && let Reply::Aead { key: ref dkey } = session.reply
@@ -157,10 +195,16 @@ impl SessionTable {
             } else {
                 entries.push((uid, dkey.clone(), user.clone()));
             }
+        } else if let SessionKey::Ss2022 { uid, .. } = key
+            && let Reply::Aead2022ChaCha { ref upsk, .. } = session.reply
+            && let Some(user) = session.meter.user()
+        {
+            let addr = *session.client.lock();
+            self.record_chacha_hint(addr, uid, upsk, user);
         }
     }
 
-    fn remove_legacy_hint(&mut self, key: SessionKey) {
+    fn remove_legacy_hint(&mut self, key: SessionKey, session: Option<&Session>) {
         if let SessionKey::Legacy { addr, uid } = key
             && let Some(entries) = self.legacy_by_addr.get_mut(&addr)
         {
@@ -168,6 +212,12 @@ impl SessionTable {
             if entries.is_empty() {
                 self.legacy_by_addr.remove(&addr);
             }
+        } else if let SessionKey::Ss2022 { uid, .. } = key
+            && let Some(session) = session
+            && matches!(session.reply, Reply::Aead2022ChaCha { .. })
+        {
+            let addr = *session.client.lock();
+            self.remove_chacha_hint(addr, uid);
         }
     }
 
@@ -180,7 +230,7 @@ impl SessionTable {
         let evicted = self.cache.push(key, session);
         if let Some((evicted_key, evicted_session)) = evicted {
             if evicted_key != key {
-                self.remove_legacy_hint(evicted_key);
+                self.remove_legacy_hint(evicted_key, Some(&evicted_session));
                 return Some((evicted_key, evicted_session));
             }
             return Some((evicted_key, evicted_session));
@@ -190,8 +240,8 @@ impl SessionTable {
 
     fn remove(&mut self, key: &SessionKey) -> Option<Arc<Session>> {
         let removed = self.cache.pop(key);
-        if removed.is_some() {
-            self.remove_legacy_hint(*key);
+        if let Some(ref session) = removed {
+            self.remove_legacy_hint(*key, Some(session));
         }
         removed
     }
@@ -229,6 +279,7 @@ impl SessionTable {
             out.push((k, s));
         }
         self.legacy_by_addr.clear();
+        self.chacha2022_by_addr.clear();
         out
     }
 }
@@ -320,21 +371,22 @@ enum QueueOutcome {
 }
 
 fn is_permanent_udp_send_error(e: &io::Error) -> bool {
-    if matches!(
+    let permanent_kind = matches!(
         e.kind(),
         io::ErrorKind::BrokenPipe
             | io::ErrorKind::NotConnected
             | io::ErrorKind::InvalidInput
             | io::ErrorKind::PermissionDenied
             | io::ErrorKind::AddrNotAvailable
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
-    if e.raw_os_error() == Some(libc::EBADF) {
-        return true;
+    {
+        permanent_kind || e.raw_os_error() == Some(libc::EBADF)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        permanent_kind
+    }
 }
 
 struct Session {
@@ -452,11 +504,11 @@ fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
     x[1] = 0x3320_646e;
     x[2] = 0x7962_2d32;
     x[3] = 0x6b20_6574;
-    for (i, chunk) in key.chunks_exact(4).enumerate() {
-        x[4 + i] = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (i, chunk) in key.as_chunks::<4>().0.iter().enumerate() {
+        x[4 + i] = u32::from_le_bytes(*chunk);
     }
-    for (i, chunk) in nonce16.chunks_exact(4).enumerate() {
-        x[12 + i] = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (i, chunk) in nonce16.as_chunks::<4>().0.iter().enumerate() {
+        x[12 + i] = u32::from_le_bytes(*chunk);
     }
     for _ in 0..10 {
         qr(&mut x, 0, 4, 8, 12);
@@ -532,23 +584,42 @@ fn legacy_key(len: usize) -> (&'static str, super::users::Derive) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decode_aead2022_chacha_packet_with_id(
     packet: &[u8],
     psk: &[u8],
     store: Option<&UserStore>,
-) -> io::Result<(u64, u64, Option<Arc<User>>, Box<[u8]>, NetLocation, Vec<u8>)> {
+) -> io::Result<DecodedChacha2022Packet> {
+    decode_aead2022_chacha_packet_with_hints(packet, psk, store, &[])
+}
+
+fn decode_aead2022_chacha_packet_with_hints(
+    packet: &[u8],
+    psk: &[u8],
+    store: Option<&UserStore>,
+    hints: &[(Box<[u8]>, Arc<User>)],
+) -> io::Result<DecodedChacha2022Packet> {
     if packet.len() < 24 + 27 + TAG {
         return Err(invalid("short packet"));
     }
     let nonce: &[u8; 24] = packet[..24].try_into().unwrap();
     let ciphertext = &packet[24..];
     let (upsk, user, data): (Box<[u8]>, Option<Arc<User>>, Vec<u8>) = if let Some(store) = store {
-        let index = store.derived("ss2022-chacha-32", upsk_psk32);
         let mut found = None;
-        for (k, u) in index.list.iter() {
+        // O(1) fast path: check users already active from this SocketAddr first.
+        for (k, u) in hints {
             if let Some(plain) = xchacha20_poly1305_open(k, nonce, ciphertext) {
-                found = Some((k.clone().into_boxed_slice(), Some(u.clone()), plain));
+                found = Some((k.clone(), Some(u.clone()), plain));
                 break;
+            }
+        }
+        if found.is_none() {
+            let index = store.derived("ss2022-chacha-32", upsk_psk32);
+            for (k, u) in index.list.iter() {
+                if let Some(plain) = xchacha20_poly1305_open(k, nonce, ciphertext) {
+                    found = Some((k.clone().into_boxed_slice(), Some(u.clone()), plain));
+                    break;
+                }
             }
         }
         found.ok_or_else(|| invalid("unknown user"))?
@@ -883,8 +954,18 @@ impl Server {
                 })
             }
             Mode::Aead2022ChaCha { psk } => {
+                let hints = if self.store.is_some() {
+                    self.sessions.lock().chacha_hints_for_addr(from)
+                } else {
+                    Vec::new()
+                };
                 let (client_session, packet_id, user, upsk, dest, payload) =
-                    decode_aead2022_chacha_packet_with_id(packet, psk, self.store.as_deref())?;
+                    decode_aead2022_chacha_packet_with_hints(
+                        packet,
+                        psk,
+                        self.store.as_deref(),
+                        &hints,
+                    )?;
                 let uid = user.as_ref().map(|u| u.uid);
                 Ok(DecodedPacket {
                     key: SessionKey::Ss2022 {
@@ -1122,9 +1203,10 @@ impl Server {
                     {
                         return Err(invalid("replayed packet"));
                     }
-                    {
+                    let prev_addr = {
                         let mut client_guard = s.client.lock();
-                        if client_guard.ip() != from.ip()
+                        let prev = *client_guard;
+                        if prev.ip() != from.ip()
                             && let (Some(store), Some(user)) = (&self.store, s.meter.user())
                             && !store.admit(user, Some(from.ip()))
                         {
@@ -1133,7 +1215,19 @@ impl Server {
                                 format!("device limit reached for uid {}", user.uid),
                             ));
                         }
-                        *client_guard = from;
+                        if prev != from {
+                            *client_guard = from;
+                            s.meter.set_peer(from);
+                        }
+                        prev
+                    };
+                    if prev_addr != from
+                        && let SessionKey::Ss2022 { uid, .. } = key
+                        && let Reply::Aead2022ChaCha { ref upsk, .. } = s.reply
+                        && let Some(user) = s.meter.user()
+                    {
+                        table.remove_chacha_hint(prev_addr, uid);
+                        table.record_chacha_hint(from, uid, upsk, user);
                     }
                     table.cache.promote(&key);
                     Some(s)
@@ -1233,9 +1327,10 @@ impl Server {
                     {
                         return Err(invalid("replayed packet"));
                     }
-                    {
+                    let prev_addr = {
                         let mut client_guard = winner.client.lock();
-                        if client_guard.ip() != from.ip()
+                        let prev = *client_guard;
+                        if prev.ip() != from.ip()
                             && let (Some(store), Some(user)) = (&self.store, winner.meter.user())
                             && !store.admit(user, Some(from.ip()))
                         {
@@ -1244,7 +1339,20 @@ impl Server {
                                 format!("device limit reached for uid {}", user.uid),
                             ));
                         }
-                        *client_guard = from;
+                        if prev != from {
+                            *client_guard = from;
+                            winner.meter.set_peer(from);
+                        }
+                        prev
+                    };
+                    if prev_addr != from
+                        && let SessionKey::Ss2022 { uid, .. } = key
+                        && let Reply::Aead2022ChaCha { ref upsk, .. } = winner.reply
+                        && let Some(user) = winner.meter.user()
+                    {
+                        let mut table = self.sessions.lock();
+                        table.remove_chacha_hint(prev_addr, uid);
+                        table.record_chacha_hint(from, uid, upsk, user);
                     }
                     winner
                 } else {
@@ -1972,15 +2080,17 @@ pub(crate) fn listener_key_parts(
     Ok((cipher, out))
 }
 
-fn build_ss_udp_parts(
-    config: &ResolvedServerConfig,
-    resolver: &Arc<dyn Resolver>,
-) -> io::Result<(
+type SsUdpParts = (
     ShadowsocksCipher,
     Mode,
     Option<Arc<UserStore>>,
     Arc<ClientProxySelector>,
-)> {
+);
+
+fn build_ss_udp_parts(
+    config: &ResolvedServerConfig,
+    resolver: &Arc<dyn Resolver>,
+) -> io::Result<SsUdpParts> {
     let ResolvedServerProxyConfig::Shadowsocks { config: ss, .. } = &config.protocol else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

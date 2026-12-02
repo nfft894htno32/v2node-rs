@@ -11,7 +11,8 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -27,6 +28,14 @@ use crate::async_stream::{
 pub struct ConnMeter {
     peer: parking_lot::RwLock<Option<SocketAddr>>,
     user: OnceLock<Arc<User>>,
+    store: OnceLock<Weak<UserStore>>,
+    peer_gen: AtomicU32,
+    last_online_stamp: AtomicU64,
+}
+
+#[inline]
+fn pack_online_stamp(peer_gen: u32, epoch: u64) -> u64 {
+    (u64::from(peer_gen) << 32) | (epoch & 0xFFFF_FFFF)
 }
 
 impl ConnMeter {
@@ -34,11 +43,16 @@ impl ConnMeter {
         Arc::new(Self {
             peer: parking_lot::RwLock::new(peer),
             user: OnceLock::new(),
+            store: OnceLock::new(),
+            peer_gen: AtomicU32::new(0),
+            last_online_stamp: AtomicU64::new(0),
         })
     }
 
     pub fn set_peer(&self, peer: SocketAddr) {
         *self.peer.write() = Some(peer);
+        self.peer_gen.fetch_add(1, Ordering::Release);
+        self.last_online_stamp.store(0, Ordering::Relaxed);
     }
 
     pub fn peer(&self) -> Option<SocketAddr> {
@@ -49,19 +63,46 @@ impl ConnMeter {
         self.user.get()
     }
 
+    #[inline]
+    fn touch_online_for(&self, user: &User) {
+        let epoch = user.online_epoch();
+        let peer_gen = self.peer_gen.load(Ordering::Acquire);
+        let wanted = pack_online_stamp(peer_gen, epoch);
+        if self.last_online_stamp.load(Ordering::Relaxed) != wanted {
+            self.touch_online_slow(user, peer_gen, wanted);
+        }
+    }
+
+    #[cold]
+    fn touch_online_slow(&self, user: &User, peer_gen: u32, wanted: u64) {
+        let ip = self.peer().map(|addr| addr.ip());
+        if let Some(store) = self.store.get().and_then(Weak::upgrade) {
+            store.refresh_online(user, ip);
+        }
+        if self.peer_gen.load(Ordering::Acquire) == peer_gen {
+            self.last_online_stamp.store(wanted, Ordering::Relaxed);
+        }
+    }
+
     /// Counts datagram payload received from the client.
     #[inline]
     pub fn count_up(&self, n: usize) {
-        if let Some(user) = self.user.get() {
+        if n > 0
+            && let Some(user) = self.user.get()
+        {
             user.add_up(n as u64);
+            self.touch_online_for(user);
         }
     }
 
     /// Counts datagram payload sent to the client.
     #[inline]
     pub fn count_down(&self, n: usize) {
-        if let Some(user) = self.user.get() {
+        if n > 0
+            && let Some(user) = self.user.get()
+        {
             user.add_down(n as u64);
+            self.touch_online_for(user);
         }
     }
 
@@ -350,6 +391,13 @@ pub fn bind_user_to(
             "user removed",
         ));
     }
+    // Capture epoch and peer generation BEFORE `admit` so a concurrent
+    // `take_online_above` draining `user.online` right after `admit` is never
+    // masked by storing the post-drain epoch.
+    let epoch_before = user.online_epoch();
+    let peer_gen_before = meter
+        .map(|m| m.peer_gen.load(Ordering::Acquire))
+        .unwrap_or(0);
     let ip = meter.and_then(|m| m.peer()).map(|addr| addr.ip());
     if !store.admit(user, ip) {
         return Err(io::Error::new(
@@ -358,7 +406,14 @@ pub fn bind_user_to(
         ));
     }
     if let Some(meter) = meter {
+        let _ = meter.store.set(store.weak_ref());
         let _ = meter.user.set(user.clone());
+        if meter.peer_gen.load(Ordering::Acquire) == peer_gen_before {
+            meter.last_online_stamp.store(
+                pack_online_stamp(peer_gen_before, epoch_before),
+                Ordering::Relaxed,
+            );
+        }
     }
     Ok(())
 }
@@ -984,5 +1039,65 @@ mod tests {
         assert_eq!(n2, 1_199_000);
         assert!(start.elapsed() < std::time::Duration::from_millis(80));
         assert_eq!(writes_seen.load(Ordering::SeqCst), 1_200_000);
+    }
+
+    #[test]
+    fn long_lived_connection_refreshes_online_and_enforces_device_limit_across_windows() {
+        let ip1: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+        let ip2: std::net::IpAddr = "198.51.100.20".parse().unwrap();
+        let ip3: std::net::IpAddr = "198.51.100.30".parse().unwrap();
+
+        // device_limit = 1: long-lived connection from ip1 transfers across 3 push windows.
+        let store = UserStore::new("long-lived-online");
+        store.sync(&[UserSpec {
+            uid: 7,
+            uuid: A.into(),
+            speed_limit: 0,
+            device_limit: 1,
+        }]);
+        let user = store.find_by_password(A).unwrap();
+        let meter = ConnMeter::new(Some(SocketAddr::new(ip1, 50000)));
+        bind_user_to(Some(&meter), &store, &user).unwrap();
+
+        // Window 1: ip1 transfers 100 bytes -> reported in /alive.
+        meter.count_up(100);
+        let w1 = store.take_online_above(10);
+        assert_eq!(w1.get(&7).map(Vec::as_slice), Some(&[ip1.to_string()][..]));
+
+        // Window 2: NO new bind_user call! Long-lived session transfers 50 bytes.
+        meter.count_down(50);
+        // Even before alivelist updates (alive = 0), ip2 MUST be rejected!
+        assert!(
+            !store.admit(&user, Some(ip2)),
+            "ip2 must be blocked while long-lived ip1 is active in window 2"
+        );
+        // And after alivelist reports alive = 1, ip2 MUST still be rejected.
+        store.set_alive(std::collections::HashMap::from([(7, 1)]));
+        assert!(!store.admit(&user, Some(ip2)));
+        let w2 = store.take_online_above(10);
+        assert_eq!(w2.get(&7).map(Vec::as_slice), Some(&[ip1.to_string()][..]));
+
+        // Window 3: long-lived session stays active; device_limit raised to 2 -> ip2 allowed, ip3 rejected.
+        store.sync(&[UserSpec {
+            uid: 7,
+            uuid: A.into(),
+            speed_limit: 0,
+            device_limit: 2,
+        }]);
+        meter.count_up(200);
+        assert!(
+            store.admit(&user, Some(ip2)),
+            "ip1 graced via previous_online must not double-count against alive=1 when limit=2"
+        );
+        assert!(
+            !store.admit(&user, Some(ip3)),
+            "ip3 must be rejected when ip1 (graced) + ip2 (new) fill limit=2"
+        );
+        let mut w3 = store.take_online_above(10).remove(&7).unwrap();
+        w3.sort();
+        assert_eq!(w3, vec![ip1.to_string(), ip2.to_string()]);
+
+        // Window 4: long-lived session is completely idle (0 bytes) -> NOT reported!
+        assert!(store.take_online_above(0).is_empty());
     }
 }

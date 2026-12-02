@@ -385,7 +385,7 @@ impl RunningServers {
         Ok(())
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     async fn start_retry(&mut self, prepared: &mut PreparedServers) -> io::Result<()> {
         // Initial synchronization must not consume the listener rebind budget.
         let mut deadline = None;
@@ -434,7 +434,7 @@ impl RunningServers {
         Ok(())
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     async fn discard_candidate(
         &mut self,
         previous: &mut PreparedServers,
@@ -520,6 +520,7 @@ impl ActiveListener {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum StagedUpdate {
     Tcp(ListenerKey, crate::tcp::tcp_server::StagedTcpUpdate),
     Quic(ListenerKey, crate::quic_server::StagedQuicUpdate),

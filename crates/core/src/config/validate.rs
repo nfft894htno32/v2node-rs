@@ -1535,6 +1535,29 @@ fn validate_client_proxy_config(
                 crate::vless::encryption::ClientEncryption::new(encryption.as_str())?;
             }
         }
+        ClientProxyConfig::Trojan { password, .. } => {
+            if password.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Trojan client requires non-empty password",
+                ));
+            }
+        }
+        ClientProxyConfig::Vmess {
+            user_id, cipher, ..
+        } => {
+            parse_uuid(user_id)?;
+            match cipher.trim().to_ascii_lowercase().as_str() {
+                "" | "auto" | "aes-128-gcm" | "chacha20-poly1305" | "chacha20-ietf-poly1305"
+                | "none" | "zero" => {}
+                other => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unsupported VMess client cipher: {other}"),
+                    ));
+                }
+            }
+        }
         ClientProxyConfig::Reality {
             public_key,
             mldsa65_verify,

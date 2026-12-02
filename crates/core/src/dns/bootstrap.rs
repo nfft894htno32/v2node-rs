@@ -24,6 +24,7 @@ impl Resolver for LiteralResolver {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn controlled(endpoints: &[SocketAddr]) -> io::Result<Arc<dyn Resolver>> {
     if endpoints.is_empty() {
         return Err(io::Error::new(

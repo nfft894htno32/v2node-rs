@@ -159,6 +159,37 @@ impl TcpServerHandler for TlsServerHandler {
                 .find(|t| matches!(t, TlsServerTarget::Reality(_)))
         });
         let Some(target) = target else {
+            if parsed_client_hello.acme_alpn
+                && let Some(config) = crate::tunnix::tls_alpn01_challenge_config(
+                    parsed_client_hello.requested_server_name.as_deref(),
+                )
+            {
+                let mut connection =
+                    rustls::ServerConnection::new(config).map_err(std::io::Error::other)?;
+                feed_rustls_server_connection(
+                    &mut connection,
+                    &parsed_client_hello.client_hello_frame,
+                )?;
+                connection
+                    .process_new_packets()
+                    .map_err(std::io::Error::other)?;
+                let mut stream = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    CryptoTlsStream::handshake(
+                        server_stream,
+                        TlsConnection::new(connection),
+                        TlsReadMode::Stream,
+                        parsed_client_hello.client_reader.unparsed_data(),
+                    ),
+                )
+                .await??;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::io::AsyncWriteExt::shutdown(&mut stream),
+                )
+                .await??;
+                return Ok(TcpServerSetupResult::Session(Box::pin(async {})));
+            }
             // When reject_unknown_sni is enabled and ECH uses an outer public_name not listed
             // in server_names, drive the outer TLS 1.3 server flight if the ClientHello offers
             // ECH (and failed decryption) targeting one of our configured ECH public_name values
@@ -257,6 +288,11 @@ impl TcpServerHandler for TlsServerHandler {
                         .as_ref()
                         .and_then(|source| {
                             source.challenge_config(
+                                parsed_client_hello.requested_server_name.as_deref(),
+                            )
+                        })
+                        .or_else(|| {
+                            crate::tunnix::tls_alpn01_challenge_config(
                                 parsed_client_hello.requested_server_name.as_deref(),
                             )
                         })
@@ -569,5 +605,94 @@ mod tests {
         .unwrap();
         setup.unwrap();
         client.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_tls_server_intercepts_tunnix_acme_tls_alpn01_on_matching_and_unknown_sni() {
+        #[derive(Debug)]
+        struct AcceptAnyCert;
+        impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &rustls::pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+                _server_name: &rustls::pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &rustls::pki_types::CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &rustls::pki_types::CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let cert = rcgen::generate_simple_self_signed(vec!["live.example.test".into()]).unwrap();
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let mut targets = FxHashMap::default();
+        targets.insert(
+            "live.example.test".into(),
+            TlsServerTarget::Tls {
+                certificate_source: None,
+                server_config: Arc::new(server_config(&cert)),
+                effective_selector: selector.clone(),
+                inner_protocol: InnerProtocol::Normal(Box::new(PortForwardServerHandler::new(
+                    vec![NetLocation::new(
+                        crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+                        9,
+                    )],
+                    selector,
+                ))),
+            },
+        );
+        // No default target (simulates reject_unknown_sni=true).
+        let handler = TlsServerHandler::new(
+            targets,
+            None,
+            None,
+            Arc::new(crate::resolver::NativeResolver::new()),
+        );
+
+        let digest = vec![0x42u8; 32];
+        for domain in ["live.example.test", "new-san.example.test"] {
+            crate::tunnix::register_tls_alpn01(domain, digest.clone());
+            let mut client_cfg = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+                .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+            let (server_io, client_io) = tokio::io::duplex(65536);
+            let client_fut = tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
+                .connect(domain.to_string().try_into().unwrap(), client_io);
+            let (srv_res, cli_res) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(handler.setup_server_stream(Box::new(server_io)), client_fut)
+            })
+            .await
+            .unwrap();
+            crate::tunnix::unregister_tls_alpn01(domain);
+            srv_res.unwrap();
+            let tls_stream = cli_res.unwrap();
+            let (_, conn) = tls_stream.get_ref();
+            assert_eq!(conn.alpn_protocol(), Some(b"acme-tls/1".as_slice()));
+            assert_eq!(conn.peer_certificates().unwrap().len(), 1);
+        }
     }
 }

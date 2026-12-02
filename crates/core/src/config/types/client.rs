@@ -11,9 +11,21 @@ use crate::option_util::{NoneOrOne, NoneOrSome};
 use super::common::{
     default_reality_client_short_id, default_true, is_false, is_true, unspecified_address,
 };
-use super::server::WebsocketPingType;
+use super::server::{WebsocketMode, WebsocketPingType};
 use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
+
+fn default_vmess_cipher() -> String {
+    "aes-128-gcm".to_string()
+}
+
+fn is_default_vmess_cipher(s: &str) -> bool {
+    s.eq_ignore_ascii_case("aes-128-gcm")
+}
+
+fn is_default_websocket_mode(m: &WebsocketMode) -> bool {
+    *m == WebsocketMode::Websocket
+}
 
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.
 ///
@@ -159,6 +171,8 @@ pub struct ClientRecord<P> {
     pub control: Option<crate::control::catalog::MemberOrigin>,
     #[serde(default, skip_serializing_if = "NoneOrOne::is_unspecified")]
     pub bind_interface: NoneOrOne<String>,
+    #[serde(default, alias = "send_through", skip_serializing_if = "Option::is_none")]
+    pub bind_address: Option<std::net::IpAddr>,
     #[serde(
         default = "unspecified_address",
         skip_serializing_if = "NetLocation::is_unspecified"
@@ -189,6 +203,8 @@ impl<'de> Deserialize<'de> for ClientConfig {
             name: Option<String>,
             #[serde(default)]
             bind_interface: NoneOrOne<String>,
+            #[serde(default, alias = "send_through")]
+            bind_address: Option<std::net::IpAddr>,
             #[serde(default = "unspecified_address")]
             address: NetLocation,
             protocol: ClientProxyConfig,
@@ -203,6 +219,7 @@ impl<'de> Deserialize<'de> for ClientConfig {
             name: fields.name,
             control: None,
             bind_interface: fields.bind_interface,
+            bind_address: fields.bind_address,
             address: fields.address,
             protocol: fields.protocol,
             transport,
@@ -218,6 +235,7 @@ impl Default for ClientConfig {
             name: None,
             control: None,
             bind_interface: NoneOrOne::None,
+            bind_address: None,
             address: unspecified_address(),
             protocol: ClientProxyConfig::Direct,
             transport: Transport::default(),
@@ -321,6 +339,21 @@ pub enum ClientProxyConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         h2mux: Option<H2MuxConfig>,
     },
+    Trojan {
+        password: String,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        udp_enabled: bool,
+    },
+    Vmess {
+        user_id: String,
+        #[serde(
+            default = "default_vmess_cipher",
+            skip_serializing_if = "is_default_vmess_cipher"
+        )]
+        cipher: String,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        udp_enabled: bool,
+    },
     Reality {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mldsa65_verify: Option<String>,
@@ -368,6 +401,8 @@ impl ClientProxyConfig {
             ClientProxyConfig::Socks { .. } => "SOCKS5",
             ClientProxyConfig::Shadowsocks { .. } => "Shadowsocks",
             ClientProxyConfig::Vless { .. } => "VLESS",
+            ClientProxyConfig::Trojan { .. } => "Trojan",
+            ClientProxyConfig::Vmess { .. } => "VMess",
             ClientProxyConfig::Reality { .. } => "Reality",
             ClientProxyConfig::Tls(..) => "TLS",
             ClientProxyConfig::Websocket(..) => "WebSocket",
@@ -429,6 +464,8 @@ pub struct WebsocketClientRecord<P> {
     pub early_data_header_name: Option<String>,
     #[serde(default, skip_serializing_if = "WebsocketPingType::is_default")]
     pub ping_type: WebsocketPingType,
+    #[serde(default, skip_serializing_if = "is_default_websocket_mode")]
+    pub mode: WebsocketMode,
     pub protocol: Box<P>,
 }
 
@@ -471,6 +508,18 @@ pub enum ResolvedClientProxyConfig {
         #[serde(skip_serializing_if = "Option::is_none")]
         h2mux: Option<H2MuxConfig>,
     },
+    Trojan {
+        password: String,
+        #[serde(skip_serializing_if = "is_true")]
+        udp_enabled: bool,
+    },
+    Vmess {
+        user_id: String,
+        #[serde(skip_serializing_if = "is_default_vmess_cipher")]
+        cipher: String,
+        #[serde(skip_serializing_if = "is_true")]
+        udp_enabled: bool,
+    },
     Reality {
         #[serde(skip_serializing_if = "Option::is_none")]
         mldsa65_verify: Option<String>,
@@ -505,6 +554,8 @@ impl ResolvedClientProxyConfig {
             ResolvedClientProxyConfig::Socks { .. } => "SOCKS5",
             ResolvedClientProxyConfig::Shadowsocks { .. } => "Shadowsocks",
             ResolvedClientProxyConfig::Vless { .. } => "VLESS",
+            ResolvedClientProxyConfig::Trojan { .. } => "Trojan",
+            ResolvedClientProxyConfig::Vmess { .. } => "VMess",
             ResolvedClientProxyConfig::Reality { .. } => "Reality",
             ResolvedClientProxyConfig::Tls(..) => "TLS",
             ResolvedClientProxyConfig::Websocket(..) => "WebSocket",
@@ -523,6 +574,7 @@ mod tests {
             name: None,
             control: None,
             bind_interface: NoneOrOne::One("eth0".to_string()),
+            bind_address: None,
             address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1080),
             protocol: ClientProxyConfig::Socks {
                 username: Some("client_user".to_string()),

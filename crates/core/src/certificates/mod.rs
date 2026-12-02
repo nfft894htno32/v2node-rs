@@ -1,5 +1,5 @@
 mod acme;
-mod challenge;
+pub(crate) mod challenge;
 pub(crate) mod ech;
 mod quic;
 mod runtime;

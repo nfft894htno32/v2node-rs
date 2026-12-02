@@ -266,6 +266,7 @@ impl CatalogDraft {
                         if client.protocol.is_direct()
                             && client.address.is_unspecified()
                             && client.bind_interface.is_unspecified()
+                            && client.bind_address.is_none()
                         {
                             "DIRECT".into()
                         } else {

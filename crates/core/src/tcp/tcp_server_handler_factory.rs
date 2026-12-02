@@ -60,15 +60,17 @@ impl HandlerServices {
     }
 }
 
+type XhttpServerUpdate = (
+    crate::xhttp::XhttpServer,
+    crate::config::xhttp::ResolvedXhttpServerConfig,
+    Arc<dyn TcpServerHandler>,
+    Arc<dyn Resolver>,
+);
+
 pub(crate) struct StagedHandlerBuild {
     pub(crate) handler: Arc<dyn TcpServerHandler>,
     selector_updates: Vec<(LiveSelector, Arc<ClientProxySelector>)>,
-    xhttp_updates: Vec<(
-        crate::xhttp::XhttpServer,
-        crate::config::xhttp::ResolvedXhttpServerConfig,
-        Arc<dyn TcpServerHandler>,
-        Arc<dyn Resolver>,
-    )>,
+    xhttp_updates: Vec<XhttpServerUpdate>,
     next_services: HandlerServices,
     next_resolver: Arc<dyn Resolver>,
 }
@@ -94,12 +96,7 @@ struct ServiceScope<'a> {
     previous: Option<&'a HandlerServices>,
     services: &'a mut HandlerServices,
     selector_updates: &'a mut Vec<(LiveSelector, Arc<ClientProxySelector>)>,
-    xhttp_updates: &'a mut Vec<(
-        crate::xhttp::XhttpServer,
-        crate::config::xhttp::ResolvedXhttpServerConfig,
-        Arc<dyn TcpServerHandler>,
-        Arc<dyn Resolver>,
-    )>,
+    xhttp_updates: &'a mut Vec<XhttpServerUpdate>,
     path: Vec<String>,
 }
 
@@ -121,9 +118,7 @@ impl ServiceScope<'_> {
     }
 
     fn live_selector(&mut self, selector: &Arc<ClientProxySelector>) -> Option<LiveSelector> {
-        if self.services.live_resolver.is_none() {
-            return None;
-        }
+        self.services.live_resolver.as_ref()?;
         if let Some(existing) = self.services.selectors.get(&self.path) {
             return Some(existing.clone());
         }

@@ -18,10 +18,12 @@ struct Policy {
 static POLICY: parking_lot::RwLock<Option<Policy>> = parking_lot::RwLock::new(None);
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SocketPolicy(());
 
 #[cfg(target_os = "linux")]
 impl SocketPolicy {
+    #[allow(dead_code)]
     pub(crate) fn refresh_bootstrap(&self) -> io::Result<()> {
         let endpoints = bootstrap_endpoints()
             .ok_or_else(|| io::Error::other("managed socket policy disappeared"))?;
@@ -37,6 +39,7 @@ impl SocketPolicy {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn install(
         interface: String,
         bypass_mark: u32,

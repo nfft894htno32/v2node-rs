@@ -11,6 +11,7 @@
 //! proxy chains via the ProxyRuntimeProvider.
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 mod bootstrap;
 mod builder;
 mod composite_resolver;
@@ -36,6 +37,7 @@ mod system;
 mod tendns_resolver;
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) use bootstrap::controlled as controlled_bootstrap;
 pub use context::{DnsContext, FakeDnsResolver};
 pub use hosts::StaticHosts;

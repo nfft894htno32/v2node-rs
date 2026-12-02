@@ -133,6 +133,7 @@ impl Default for ResolvedClientConfig {
             name: None,
             control: None,
             bind_interface: crate::option_util::NoneOrOne::None,
+            bind_address: None,
             address: super::types::common::unspecified_address(),
             protocol: ResolvedClientProxyConfig::Direct,
             transport: super::Transport::default(),

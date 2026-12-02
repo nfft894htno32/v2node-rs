@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -48,6 +48,8 @@ pub struct User {
     bucket: Mutex<Bucket>,
     /// IPs seen in the current `/alive` window -> `true` if admitted via `previous_online` grace.
     online: Mutex<HashMap<IpAddr, bool>>,
+    /// Incremented after every `take_online_above` drain so live connections refresh `online` once per window.
+    online_epoch: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -75,6 +77,7 @@ impl User {
                 last: Instant::now(),
             }),
             online: Mutex::new(HashMap::new()),
+            online_epoch: AtomicU64::new(1),
         };
         user.apply(spec, node_limit);
         user
@@ -153,6 +156,11 @@ impl User {
     }
 
     #[inline]
+    pub(crate) fn online_epoch(&self) -> u64 {
+        self.online_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
     fn restore_counters(&self, up: u64, down: u64) {
         self.up.fetch_add(up, Ordering::Relaxed);
         self.down.fetch_add(down, Ordering::Relaxed);
@@ -188,6 +196,7 @@ impl User {
     /// Bounded pre-transfer token bucket reservation for datagram paths.
     /// Returns `Err(())` (drop datagram) if the bucket is already in debt and
     /// adding `n` bytes would exceed `max_debt_secs` seconds of debt.
+    #[allow(clippy::result_unit_err)]
     pub fn reserve_bounded(&self, n: usize, max_debt_secs: f64) -> Result<Option<Duration>, ()> {
         let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 || n == 0 {
@@ -316,6 +325,7 @@ pub struct DerivedIndex {
 /// Users of one inbound.
 #[derive(Debug)]
 pub struct UserStore {
+    self_weak: Weak<UserStore>,
     generation: AtomicU64,
     derived: Mutex<HashMap<&'static str, (u64, Arc<DerivedIndex>)>>,
     pub tag: String,
@@ -330,12 +340,13 @@ pub struct UserStore {
     /// Panel-wide online IP count per uid (from `alivelist`).
     alive: RwLock<HashMap<i64, u32>>,
     /// `(uid, ip)` pairs reported in the previous window (dual-key NAT-safe grace).
-    previous_online: Mutex<HashSet<(i64, IpAddr)>>,
+    previous_online: Mutex<HashMap<i64, HashSet<IpAddr>>>,
 }
 
 impl UserStore {
     pub fn new(tag: impl Into<String>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             generation: AtomicU64::new(0),
             derived: Mutex::new(HashMap::new()),
             tag: tag.into(),
@@ -345,8 +356,12 @@ impl UserStore {
             traffic_lock: Mutex::new(()),
             retired: Mutex::new(Vec::new()),
             alive: RwLock::new(HashMap::new()),
-            previous_online: Mutex::new(HashSet::new()),
+            previous_online: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn weak_ref(&self) -> Weak<UserStore> {
+        self.self_weak.clone()
     }
 
     pub fn set_node_speed_limit(&self, mbps: u32) {
@@ -479,24 +494,61 @@ impl UserStore {
         if online.contains_key(&ip) {
             return true;
         }
-        {
+        let pending_prev = {
             let mut previous = self.previous_online.lock();
-            if previous.remove(&(user.uid, ip)) {
-                online.insert(ip, true);
-                return true;
+            if let Some(prev_ips) = previous.get_mut(&user.uid) {
+                if prev_ips.remove(&ip) {
+                    if prev_ips.is_empty() {
+                        previous.remove(&user.uid);
+                    }
+                    online.insert(ip, true);
+                    return true;
+                }
+                prev_ips.len() as u64
+            } else {
+                0
             }
-        }
+        };
         let limit = u64::from(user.device_limit.load(Ordering::Relaxed));
         if limit > 0 {
             let graced = online.values().filter(|&&from_prev| from_prev).count() as u64;
             let new_in_window = online.values().filter(|&&from_prev| !from_prev).count() as u64;
             let alive = u64::from(self.alive.read().get(&user.uid).copied().unwrap_or(0));
-            if alive.max(graced) + new_in_window >= limit {
+            if alive.max(graced + pending_prev) + new_in_window >= limit {
                 return false;
             }
         }
         online.insert(ip, false);
         true
+    }
+
+    /// Re-registers an already-admitted live connection's `ip` in the current
+    /// `/alive` reporting window (for long-lived or multiplexed sessions that
+    /// span multiple `push_interval` windows).
+    pub fn refresh_online(&self, user: &User, ip: Option<IpAddr>) {
+        if user.is_revoked() {
+            return;
+        }
+        let Some(ip) = ip.map(canonical_ip) else {
+            return;
+        };
+        let mut online = user.online.lock();
+        if online.contains_key(&ip) {
+            return;
+        }
+        let from_prev = {
+            let mut previous = self.previous_online.lock();
+            if let Some(prev_ips) = previous.get_mut(&user.uid) {
+                let removed = prev_ips.remove(&ip);
+                if prev_ips.is_empty() {
+                    previous.remove(&user.uid);
+                }
+                removed
+            } else {
+                false
+            }
+        };
+        online.insert(ip, from_prev);
     }
 
     /// Drains counters. Active users below `min_bytes` keep accumulating;
@@ -619,20 +671,27 @@ impl UserStore {
     pub fn take_online_above(&self, min_online_bytes: u64) -> HashMap<i64, Vec<String>> {
         let index = self.index.load();
         let mut out: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut previous = HashSet::new();
+        let mut previous: HashMap<i64, HashSet<IpAddr>> = HashMap::new();
         for user in index.by_uuid.values() {
             let window = user.window_bytes.swap(0, Ordering::Relaxed);
             let ips = std::mem::take(&mut *user.online.lock());
             if ips.is_empty() || (min_online_bytes > 0 && window < min_online_bytes) {
                 continue;
             }
+            let prev_ips = previous.entry(user.uid).or_default();
             let entry = out.entry(user.uid).or_default();
             for (ip, _) in ips {
-                previous.insert((user.uid, ip));
+                prev_ips.insert(ip);
                 entry.push(ip.to_string());
             }
         }
         *self.previous_online.lock() = previous;
+        // Bump epoch AFTER `previous_online` is updated so active connections
+        // observing the new epoch always consume their `previous_online` grace
+        // slot cleanly instead of racing with the old window's set.
+        for user in index.by_uuid.values() {
+            user.online_epoch.fetch_add(1, Ordering::Release);
+        }
         out
     }
 
@@ -652,7 +711,25 @@ impl UserStore {
         for user in index.by_uuid.values() {
             by_uid.entry(user.uid).or_default().push(user);
         }
-        let mut previous = self.previous_online.lock();
+        {
+            let mut previous = self.previous_online.lock();
+            for (&uid, ip_strs) in online {
+                if !by_uid.contains_key(&uid) {
+                    continue;
+                }
+                if let Some(prev_ips) = previous.get_mut(&uid) {
+                    for ip in ip_strs
+                        .iter()
+                        .filter_map(|s| s.parse::<IpAddr>().ok().map(canonical_ip))
+                    {
+                        prev_ips.remove(&ip);
+                    }
+                    if prev_ips.is_empty() {
+                        previous.remove(&uid);
+                    }
+                }
+            }
+        }
         for (&uid, ip_strs) in online {
             let Some(users) = by_uid.get(&uid) else {
                 continue;
@@ -670,7 +747,6 @@ impl UserStore {
                 }
                 let mut user_online = user.online.lock();
                 for &ip in &parsed_ips {
-                    previous.remove(&(uid, ip));
                     user_online.entry(ip).or_insert(true);
                 }
             }
@@ -1218,5 +1294,38 @@ mod tests {
         // Next window with 0 new bytes still reports ip1!
         let retried = store.take_online_above(1000);
         assert_eq!(retried.get(&1).map(Vec::as_slice), Some(&[ip1.to_string()][..]));
+    }
+
+    #[test]
+    fn admit_blocks_extra_ip_during_post_drain_grace_window_before_reclaim() {
+        let ip1: IpAddr = "10.1.0.1".parse().unwrap();
+        let ip2: IpAddr = "10.1.0.2".parse().unwrap();
+        let ip3: IpAddr = "10.1.0.3".parse().unwrap();
+
+        // 1. Full limit (limit=2, alive=0): drain moves ip1 & ip2 to previous_online.
+        // Before either reclaims, ip3 must be rejected; ip1 & ip2 must still reclaim.
+        let store = UserStore::new("post-drain-full");
+        store.sync(&[spec(1, A, 0, 2)]);
+        let u = store.find_by_password(A).unwrap();
+        assert!(store.admit(&u, Some(ip1)));
+        assert!(store.admit(&u, Some(ip2)));
+        let _ = store.take_online();
+        assert!(!store.admit(&u, Some(ip3)));
+        assert!(store.admit(&u, Some(ip1)));
+        // 2. Partial reclaim (graced=1, pending_prev=1): ip3 still rejected; ip2 still reclaims.
+        assert!(!store.admit(&u, Some(ip3)));
+        assert!(store.admit(&u, Some(ip2)));
+        assert!(!store.admit(&u, Some(ip3)));
+
+        // 3. Headroom (limit=2, alive=0, prev={ip1}): ip2 admitted before ip1 reclaims,
+        // then ip3 rejected, and ip1 still reclaims cleanly.
+        let store2 = UserStore::new("post-drain-headroom");
+        store2.sync(&[spec(1, A, 0, 2)]);
+        let u2 = store2.find_by_password(A).unwrap();
+        assert!(store2.admit(&u2, Some(ip1)));
+        let _ = store2.take_online();
+        assert!(store2.admit(&u2, Some(ip2)));
+        assert!(!store2.admit(&u2, Some(ip3)));
+        assert!(store2.admit(&u2, Some(ip1)));
     }
 }

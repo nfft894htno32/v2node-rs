@@ -1,14 +1,18 @@
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use aws_lc_rs::digest::SHA224;
 use log::debug;
 use subtle::ConstantTimeEq;
-#[cfg(test)]
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, ReadBuf};
 
-use crate::address::Address;
-use crate::async_stream::AsyncStream;
+use crate::address::{Address, NetLocation, ResolvedLocation};
+use crate::async_stream::{
+    AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncReadTargetedMessage,
+    AsyncShutdownMessage, AsyncStream, AsyncWriteMessage, AsyncWriteSourcedMessage,
+};
 use crate::client_proxy_selector::{
     ClientProxySelector, LiveResolver, LiveSelector, ResolverSource, SelectorSource,
 };
@@ -18,9 +22,13 @@ use crate::resolver::Resolver;
 use crate::shadowsocks::{
     DefaultKey, ShadowsocksCipher, ShadowsocksKey, ShadowsocksStream, ShadowsocksStreamType,
 };
-use crate::socks_handler::{CMD_CONNECT, CMD_UDP_ASSOCIATE, read_location};
+use crate::socks_handler::{
+    CMD_CONNECT, CMD_UDP_ASSOCIATE, read_location, write_location_to_vec,
+};
 use crate::stream_reader::StreamReader;
-use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
+use crate::tcp::tcp_handler::{
+    TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
+};
 
 #[derive(Debug)]
 struct ShadowsocksData {
@@ -256,6 +264,135 @@ impl TcpServerHandler for TrojanTcpHandler {
     }
 }
 
+/// Trojan outbound client handler (TCP and UDP-over-TCP).
+#[derive(Debug)]
+pub struct TrojanTcpClientHandler {
+    password_hash: Box<[u8]>,
+    udp_enabled: bool,
+}
+
+impl TrojanTcpClientHandler {
+    pub fn new(password: &str, udp_enabled: bool) -> Self {
+        Self {
+            password_hash: create_password_hash(password),
+            udp_enabled,
+        }
+    }
+
+    fn encode_request(&self, cmd: u8, location: &NetLocation) -> std::io::Result<Vec<u8>> {
+        let addr_bytes = write_location_to_vec(location)?;
+        let mut req = Vec::with_capacity(self.password_hash.len() + 2 + 1 + addr_bytes.len() + 2);
+        req.extend_from_slice(&self.password_hash);
+        req.extend_from_slice(b"\r\n");
+        req.push(cmd);
+        req.extend_from_slice(&addr_bytes);
+        req.extend_from_slice(b"\r\n");
+        Ok(req)
+    }
+}
+
+#[async_trait]
+impl TcpClientHandler for TrojanTcpClientHandler {
+    async fn setup_client_tcp_stream(
+        &self,
+        mut client_stream: Box<dyn AsyncStream>,
+        remote_location: ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        let req = self.encode_request(CMD_CONNECT, remote_location.location())?;
+        client_stream.write_all(&req).await?;
+        client_stream.flush().await?;
+        Ok(TcpClientSetupResult {
+            client_stream,
+            early_data: None,
+        })
+    }
+
+    fn supports_udp_over_tcp(&self) -> bool {
+        self.udp_enabled
+    }
+
+    async fn setup_client_udp_bidirectional(
+        &self,
+        mut client_stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        if !self.udp_enabled {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Trojan UDP outbound is disabled",
+            ));
+        }
+        let location = target.location().clone();
+        let req = self.encode_request(CMD_UDP_ASSOCIATE, &location)?;
+        client_stream.write_all(&req).await?;
+        client_stream.flush().await?;
+        Ok(Box::new(TrojanClientUdpStream {
+            inner: crate::uot::PacketAddrStream::new_trojan(client_stream),
+            target: location,
+        }))
+    }
+}
+
+struct TrojanClientUdpStream {
+    inner: crate::uot::PacketAddrStream<Box<dyn AsyncStream>>,
+    target: NetLocation,
+}
+
+impl AsyncReadMessage for TrojanClientUdpStream {
+    fn poll_read_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let _src = ready!(Pin::new(&mut self.inner).poll_read_targeted_message(cx, buf))?;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWriteMessage for TrojanClientUdpStream {
+    fn poll_write_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<()>> {
+        let target = self.target.clone();
+        Pin::new(&mut self.inner).poll_write_sourced_message(cx, buf, &target)
+    }
+}
+
+impl AsyncFlushMessage for TrojanClientUdpStream {
+    fn poll_flush_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush_message(cx)
+    }
+}
+
+impl AsyncShutdownMessage for TrojanClientUdpStream {
+    fn poll_shutdown_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown_message(cx)
+    }
+}
+
+impl AsyncPing for TrojanClientUdpStream {
+    fn supports_ping(&self) -> bool {
+        self.inner.supports_ping()
+    }
+
+    fn poll_write_ping(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<bool>> {
+        Pin::new(&mut self.inner).poll_write_ping(cx)
+    }
+}
+
+impl AsyncMessageStream for TrojanClientUdpStream {}
+
 fn trojan_user_key(user: &crate::tunnix::User) -> Option<Vec<u8>> {
     Some(create_password_hash(&user.uuid).into_vec())
 }
@@ -391,5 +528,109 @@ mod tests {
             futures::poll!(read),
             std::task::Poll::Ready(Ok(0))
         ));
+    }
+
+    #[tokio::test]
+    async fn trojan_client_roundtrips_with_server_tcp_and_udp() {
+        use crate::address::ResolvedLocation;
+        let location = NetLocation::from_str("example.com:443", None).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let client_handler = TrojanTcpClientHandler::new("password", true);
+        let server_handler = handler();
+
+        let loc_c = ResolvedLocation::new(location.clone());
+        let client_task = tokio::spawn(async move {
+            let mut setup = client_handler
+                .setup_client_tcp_stream(Box::new(client_io), loc_c)
+                .await
+                .unwrap();
+            setup.client_stream.write_all(b"hello-trojan").await.unwrap();
+            setup.client_stream.flush().await.unwrap();
+            let mut resp = [0u8; 4];
+            setup.client_stream.read_exact(&mut resp).await.unwrap();
+            resp
+        });
+        let server_res = server_handler
+            .setup_server_stream(Box::new(server_io))
+            .await
+            .unwrap();
+        let TcpServerSetupResult::TcpForward {
+            remote_location,
+            mut stream,
+            initial_remote_data,
+            ..
+        } = server_res
+        else {
+            panic!("expected TcpForward");
+        };
+        assert_eq!(remote_location, location);
+        let mut received = initial_remote_data.unwrap_or_default().to_vec();
+        while received.len() < b"hello-trojan".len() {
+            let mut tmp = [0u8; 32];
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&received, b"hello-trojan");
+        stream.write_all(b"pong").await.unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(&client_task.await.unwrap(), b"pong");
+
+        // Now verify real Trojan UDP-over-TCP bidirectional roundtrip!
+        let (udp_client_io, udp_server_io) = tokio::io::duplex(4096);
+        let client_handler = TrojanTcpClientHandler::new("password", true);
+        let server_handler = handler();
+        let udp_target = NetLocation::from_str("8.8.8.8:53", None).unwrap();
+        let udp_loc_c = ResolvedLocation::new(udp_target.clone());
+        let udp_client_task = tokio::spawn(async move {
+            let mut msg = client_handler
+                .setup_client_udp_bidirectional(Box::new(udp_client_io), udp_loc_c)
+                .await
+                .unwrap();
+            futures::future::poll_fn(|cx| {
+                Pin::new(&mut *msg).poll_write_message(cx, b"dns-query")
+            })
+            .await
+            .unwrap();
+            futures::future::poll_fn(|cx| Pin::new(&mut *msg).poll_flush_message(cx))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let mut read_buf = ReadBuf::new(&mut buf);
+            futures::future::poll_fn(|cx| {
+                Pin::new(&mut *msg).poll_read_message(cx, &mut read_buf)
+            })
+            .await
+            .unwrap();
+            read_buf.filled().to_vec()
+        });
+        let TcpServerSetupResult::MultiDirectionalUdp {
+            stream: mut server_udp,
+            ..
+        } = server_handler
+            .setup_server_stream(Box::new(udp_server_io))
+            .await
+            .unwrap()
+        else {
+            panic!("expected MultiDirectionalUdp");
+        };
+        let mut srv_buf = [0u8; 64];
+        let mut srv_read_buf = ReadBuf::new(&mut srv_buf);
+        let recv_target = futures::future::poll_fn(|cx| {
+            Pin::new(&mut *server_udp).poll_read_targeted_message(cx, &mut srv_read_buf)
+        })
+        .await
+        .unwrap();
+        assert_eq!(recv_target, udp_target);
+        assert_eq!(srv_read_buf.filled(), b"dns-query");
+        futures::future::poll_fn(|cx| {
+            Pin::new(&mut *server_udp).poll_write_sourced_message(cx, b"dns-reply", &udp_target)
+        })
+        .await
+        .unwrap();
+        futures::future::poll_fn(|cx| Pin::new(&mut *server_udp).poll_flush_message(cx))
+            .await
+            .unwrap();
+        assert_eq!(udp_client_task.await.unwrap(), b"dns-reply");
     }
 }

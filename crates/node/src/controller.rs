@@ -29,6 +29,7 @@ pub struct GeoPaths {
 pub struct CoreConfig {
     path: PathBuf,
     candidate: PathBuf,
+    global_settings: Option<Value>,
     servers: Mutex<BTreeMap<String, Vec<Value>>>,
     reload_tx: watch::Sender<u64>,
     started: std::sync::atomic::AtomicBool,
@@ -36,11 +37,20 @@ pub struct CoreConfig {
 }
 
 impl CoreConfig {
+    #[cfg(test)]
     pub fn new(data_dir: &std::path::Path) -> Arc<Self> {
+        Self::with_global_settings(data_dir, None)
+    }
+
+    pub fn with_global_settings(
+        data_dir: &std::path::Path,
+        global_settings: Option<Value>,
+    ) -> Arc<Self> {
         let (reload_tx, _) = watch::channel(0);
         Arc::new(Self {
             path: data_dir.join("core.yaml"),
             candidate: data_dir.join("core.candidate.yaml"),
+            global_settings,
             servers: Mutex::new(BTreeMap::new()),
             reload_tx,
             started: std::sync::atomic::AtomicBool::new(false),
@@ -91,6 +101,9 @@ impl CoreConfig {
         }
         let mut seen_groups: HashMap<String, Value> = HashMap::new();
         let mut combined: Vec<Value> = Vec::new();
+        if let Some(gs) = &self.global_settings {
+            combined.push(gs.clone());
+        }
         for (node_tag, entries) in all.iter() {
             let mut rewrites: HashMap<String, String> = HashMap::new();
             let mut node_entries: Vec<Option<Value>> = Vec::with_capacity(entries.len());
@@ -142,13 +155,18 @@ impl CoreConfig {
             }
 
             for mut entry in node_entries.into_iter().flatten() {
-                if !rewrites.is_empty() && entry.get("client_group").is_none() {
-                    if let Some(rules) = entry.get_mut("rules") {
-                        rewrite_rule_client_chains(rules, &rewrites);
-                    }
+                if !rewrites.is_empty()
+                    && entry.get("client_group").is_none()
+                    && let Some(rules) = entry.get_mut("rules")
+                {
+                    rewrite_rule_client_chains(rules, &rewrites);
                 }
                 combined.push(entry);
             }
+        }
+        if let Err(e) = check_listen_conflicts(&combined) {
+            *all = before;
+            return Err(e);
         }
         let text = serde_json::to_string_pretty(&combined)?;
         if let Some(dir) = self.candidate.parent() {
@@ -181,6 +199,81 @@ impl CoreConfig {
     pub async fn remove(&self, tag: &str) {
         self.servers.lock().await.remove(tag);
     }
+}
+
+/// Detects cross-node / duplicate listen address & port conflicts before writing `core.yaml`.
+/// TCP and UDP/QUIC occupy separate socket namespaces, while UDP and QUIC share UDP sockets.
+fn check_listen_conflicts(entries: &[Value]) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SocketProto {
+        Tcp,
+        Udp,
+    }
+    let mut binds: Vec<(SocketProto, std::net::SocketAddr, String)> = Vec::new();
+    for entry in entries {
+        let Some(addr_str) = entry.get("address").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(addr) = addr_str.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        if addr.port() == 0 {
+            continue;
+        }
+        let proto = match entry
+            .get("transport")
+            .and_then(Value::as_str)
+            .unwrap_or("tcp")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "udp" | "quic" => SocketProto::Udp,
+            _ => SocketProto::Tcp,
+        };
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed")
+            .to_string();
+        for (prev_proto, prev_addr, prev_name) in &binds {
+            if *prev_proto != proto || prev_addr.port() != addr.port() {
+                continue;
+            }
+            if listen_ips_conflict(prev_addr.ip(), addr.ip()) {
+                let kind = match proto {
+                    SocketProto::Tcp => "TCP",
+                    SocketProto::Udp => "UDP/QUIC",
+                };
+                anyhow::bail!(
+                    "listen port conflict on {kind} port {}: {prev_name} ({prev_addr}) conflicts with {name} ({addr})",
+                    addr.port()
+                );
+            }
+        }
+        binds.push((proto, addr, name));
+    }
+    Ok(())
+}
+
+fn listen_ips_conflict(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
+    let a = a.to_canonical();
+    let b = b.to_canonical();
+    if a == b {
+        return true;
+    }
+    use std::net::IpAddr;
+    match (a, b) {
+        (IpAddr::V4(va), IpAddr::V4(vb)) => va.is_unspecified() || vb.is_unspecified(),
+        (IpAddr::V6(va), IpAddr::V6(vb)) => va.is_unspecified() || vb.is_unspecified(),
+        // Dual-stack `[::]` wildcard conflicts with IPv4 binds on Linux/default dual-stack sockets.
+        (IpAddr::V6(v6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(v6)) => v6.is_unspecified(),
+    }
+}
+
+fn acme_retry_backoff(fail_count: u32) -> Duration {
+    const STEPS_SECS: &[u64] = &[60, 120, 300, 900, 1800, 3600];
+    let idx = (fail_count.saturating_sub(1) as usize).min(STEPS_SECS.len() - 1);
+    Duration::from_secs(STEPS_SECS[idx])
 }
 
 fn rewrite_rule_client_chains(rules: &mut Value, rewrites: &HashMap<String, String>) {
@@ -219,6 +312,8 @@ pub struct NodeController {
     acme_cert: Option<(Vec<String>, crate::acme::Challenge, String, String)>,
     /// When ACME failed: retry at this instant.
     acme_retry: Option<Instant>,
+    /// Consecutive ACME issuance failures (drives exponential retry backoff).
+    acme_fail_count: u32,
     /// Hysteria2 Salamander listener registered by this node: (addr, password).
     salamander: Option<(std::net::SocketAddr, String)>,
     cpu_prev: parking_lot::Mutex<Option<(u64, u64)>>,
@@ -251,6 +346,7 @@ impl NodeController {
             acme,
             acme_cert: None,
             acme_retry: None,
+            acme_fail_count: 0,
             salamander: None,
             cpu_prev: parking_lot::Mutex::new(None),
             cfg,
@@ -292,8 +388,16 @@ impl NodeController {
         );
         let mut cert_check = tokio::time::interval_at(Instant::now() + check_every, check_every);
         loop {
+            let acme_retry_deadline = self.acme_retry;
             tokio::select! {
                 _ = cert_check.tick() => self.check_certificate().await,
+                _ = async {
+                    if let Some(at) = acme_retry_deadline {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => self.check_certificate().await,
                 _ = pull.tick() => {
                     if self.pull().await {
                         (pull, push) = self.tickers();
@@ -372,7 +476,8 @@ impl NodeController {
         let domains = crate::acme::normalize_domains(&info.tls.server_names)
             .unwrap_or_else(|_| info.tls.server_names.clone());
         let challenge = match info.tls.cert_mode.as_str() {
-            "http" | "tls" => crate::acme::Challenge::Http,
+            "http" => crate::acme::Challenge::Http,
+            "tls" => crate::acme::Challenge::TlsAlpn,
             "dns" => crate::acme::Challenge::Dns {
                 provider: info.tls.provider.clone().unwrap_or_default(),
                 env: crate::acme::parse_dns_env(info.tls.dns_env.as_deref()),
@@ -382,47 +487,83 @@ impl NodeController {
         Some((domains, challenge))
     }
 
-    /// Gets the ACME certificate for `info` (cached by normalized SAN list and challenge).
-    async fn acme_for(&mut self, info: &NodeInfo) -> Option<(String, String)> {
-        let (domains, challenge) = Self::acme_job(info)?;
+    /// Resolves the ACME certificate for `info` without committing `self.acme_cert`
+    /// or clearing existing retry backoff before `apply()` succeeds.
+    /// Returns `(cert_pair_for_build, next_acme_cert_to_commit, clear_retry_on_commit)`.
+    async fn resolve_acme(
+        &mut self,
+        info: &NodeInfo,
+    ) -> (
+        Option<(String, String)>,
+        Option<(Vec<String>, crate::acme::Challenge, String, String)>,
+        bool,
+    ) {
+        let Some((domains, challenge)) = Self::acme_job(info) else {
+            return (None, None, true);
+        };
         if let Some((d, c, cert, key)) = &self.acme_cert
             && *d == domains
             && *c == challenge
         {
-            return Some((cert.clone(), key.clone()));
+            return (
+                Some((cert.clone(), key.clone())),
+                self.acme_cert.clone(),
+                true,
+            );
         }
         if self.acme_retry.is_some_and(|at| Instant::now() < at) {
-            return None;
+            return (None, None, false);
         }
         match self.acme.ensure(&domains, &challenge).await {
             Ok(issued) => {
                 let cert = issued.cert.display().to_string();
                 let key = issued.key.display().to_string();
-                self.acme_cert = Some((domains, challenge, cert.clone(), key.clone()));
-                self.acme_retry = None;
-                Some((cert, key))
+                let next = Some((domains, challenge, cert.clone(), key.clone()));
+                (Some((cert, key)), next, true)
             }
             Err(e) => {
+                self.acme_fail_count = self.acme_fail_count.saturating_add(1);
+                let backoff = acme_retry_backoff(self.acme_fail_count);
                 error!(
-                    "[{}] {e:#}; using a self-signed certificate, retry in 1h",
-                    self.tag
+                    "[{}] {e:#}; using a self-signed certificate, retry in {}s (attempt #{})",
+                    self.tag,
+                    backoff.as_secs(),
+                    self.acme_fail_count
                 );
-                self.acme_retry = Some(Instant::now() + Duration::from_secs(3600));
-                None
+                self.acme_retry = Some(Instant::now() + backoff);
+                (None, None, false)
             }
         }
     }
 
-    /// Hourly: renew the ACME certificate when due, or retry a failed issuance.
+    #[cfg(test)]
+    async fn acme_for(&mut self, info: &NodeInfo) -> Option<(String, String)> {
+        let (pair, _, clear_retry) = self.resolve_acme(info).await;
+        if clear_retry {
+            self.acme_retry = None;
+            self.acme_fail_count = 0;
+        }
+        pair
+    }
+
+    /// Hourly (or on retry backoff): renew the ACME certificate when due, or retry a failed issuance.
     async fn check_certificate(&mut self) {
         let Some(info) = self.info.clone() else {
+            self.acme_retry = None;
             return;
         };
         let Some((domains, challenge)) = Self::acme_job(&info) else {
+            self.acme_cert = None;
+            self.acme_retry = None;
+            self.acme_fail_count = 0;
             return;
         };
-        if self.acme_cert.is_none() {
-            // Issuance failed earlier: retry, then rebuild with the real certificate.
+        let has_matching_cert = self
+            .acme_cert
+            .as_ref()
+            .is_some_and(|(d, c, _, _)| *d == domains && *c == challenge);
+        if !has_matching_cert {
+            // Issuance failed earlier (or domain/challenge changed): retry, then rebuild with the real certificate.
             if self.acme_retry.is_some_and(|at| Instant::now() < at) {
                 return;
             }
@@ -432,6 +573,7 @@ impl NodeController {
             }
             return;
         }
+        self.acme_retry = None;
         match self.acme.ensure(&domains, &challenge).await {
             Ok(issued) if issued.renewed => {
                 info!("[{}] certificate renewed, reloading core", self.tag);
@@ -448,8 +590,11 @@ impl NodeController {
         }
     }
 
-    async fn apply(&mut self, info: NodeInfo) -> Result<()> {
-        let acme = self.acme_for(&info).await;
+    async fn apply(&mut self, mut info: NodeInfo) -> Result<()> {
+        if let Some(local_cert) = &self.cfg.cert_config {
+            info.apply_local_cert(local_cert);
+        }
+        let (acme, next_acme_cert, clear_acme_retry) = self.resolve_acme(&info).await;
         let cert_backup = FileBackup::capture(&[
             self.cert_dir.join(format!("{}.crt", self.tag)),
             self.cert_dir.join(format!("{}.key", self.tag)),
@@ -457,6 +602,7 @@ impl NodeController {
         ]);
         let ctx = BuildContext {
             tag: &self.tag,
+            node_id: Some(self.cfg.node_id),
             placeholder: &self.placeholder,
             cert_dir: &self.cert_dir,
             acme,
@@ -530,6 +676,11 @@ impl NodeController {
                 _ => info.network.as_str(),
             }
         );
+        self.acme_cert = next_acme_cert;
+        if clear_acme_retry {
+            self.acme_retry = None;
+            self.acme_fail_count = 0;
+        }
         self.info = Some(info);
         Ok(())
     }
@@ -768,6 +919,7 @@ mod tests {
             node_type: node_type.map(str::to_string),
             timeout: 5,
             speed_limit: 0,
+            cert_config: None,
         }
     }
 
@@ -1026,6 +1178,7 @@ mod tests {
         .unwrap();
         let ctx1 = BuildContext {
             tag: "node-1",
+            node_id: None,
             placeholder: "11111111-1111-4111-8111-111111111111",
             cert_dir: dir.path(),
             acme: None,
@@ -1036,6 +1189,7 @@ mod tests {
         };
         let ctx2 = BuildContext {
             tag: "node-2",
+            node_id: None,
             placeholder: "22222222-2222-4222-8222-222222222222",
             cert_dir: dir.path(),
             acme: None,
@@ -1122,6 +1276,7 @@ mod tests {
 
         let ctx1 = BuildContext {
             tag: "node-1",
+            node_id: None,
             placeholder: "11111111-1111-4111-8111-111111111111",
             cert_dir: dir.path(),
             acme: None,
@@ -1132,6 +1287,7 @@ mod tests {
         };
         let ctx2 = BuildContext {
             tag: "node-2",
+            node_id: None,
             placeholder: "22222222-2222-4222-8222-222222222222",
             cert_dir: dir.path(),
             acme: None,
@@ -1739,5 +1895,238 @@ mod tests {
         server.abort();
         echo1_task.abort();
         echo2_task.abort();
+    }
+
+    #[tokio::test]
+    async fn core_config_prechecks_port_conflicts_and_emits_global_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let gs = json!({"global_settings": {"max_connections": 512, "max_connections_per_ip": 32}});
+        let core = CoreConfig::with_global_settings(dir.path(), Some(gs));
+
+        let tcp_a = vec![json!({
+            "name": "node-a",
+            "address": "0.0.0.0:18443",
+            "transport": "tcp",
+            "protocol": {"type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000"}
+        })];
+        core.update("node-a", tcp_a).await.unwrap();
+        let written: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(core.path()).unwrap()).unwrap();
+        assert_eq!(written[0]["global_settings"]["max_connections"], 512);
+
+        // Same port, TCP conflict with wildcard 0.0.0.0 -> rejected, node-a preserved!
+        let tcp_b_conflict = vec![json!({
+            "name": "node-b",
+            "address": "127.0.0.1:18443",
+            "transport": "tcp",
+            "protocol": {"type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000"}
+        })];
+        let err = core.update("node-b", tcp_b_conflict).await.unwrap_err();
+        assert!(err.to_string().contains("listen port conflict"), "{err}");
+
+        // Same port on UDP/QUIC does NOT conflict with TCP!
+        let udp_ok = vec![json!({
+            "name": "node-c-udp",
+            "address": "0.0.0.0:18443",
+            "transport": "udp",
+            "protocol": {"type": "shadowsocks", "cipher": "aes-128-gcm", "password": "pw"}
+        })];
+        core.update("node-c", udp_ok).await.unwrap();
+
+        // QUIC on same port DOES conflict with UDP!
+        assert!(check_listen_conflicts(&[
+            json!({"name": "u1", "address": "0.0.0.0:443", "transport": "udp"}),
+            json!({"name": "q1", "address": "[::]:443", "transport": "quic"}),
+        ]).is_err());
+
+        // Ephemeral port 0 must NOT trigger a false conflict!
+        assert!(check_listen_conflicts(&[
+            json!({"name": "e1", "address": "127.0.0.1:0", "transport": "tcp"}),
+            json!({"name": "e2", "address": "0.0.0.0:0", "transport": "tcp"}),
+        ]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn acme_retry_clears_when_switching_off_acme_or_changing_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_cfg = cfg("https://panel.example", PanelType::Xiaoboard, None, 99);
+        let core = CoreConfig::new(dir.path());
+        let acme = crate::acme::AcmeManager::new(dir.path(), None).unwrap();
+        let mut ctrl =
+            NodeController::new(node_cfg, core, dir.path(), acme, GeoPaths::default()).unwrap();
+
+        // Simulate a failed ACME attempt that scheduled a retry in the past.
+        ctrl.acme_retry = Some(Instant::now() - Duration::from_secs(1));
+        ctrl.acme_fail_count = 3;
+
+        // Switching to cert_mode="self" must clear acme_retry & acme_fail_count (no busy loop).
+        let self_info = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 18444,
+                "tls": 1,
+                "tls_settings": {"server_name": "self.example.com", "cert_mode": "self"}
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        assert!(ctrl.acme_for(&self_info).await.is_none());
+        assert!(ctrl.acme_retry.is_none());
+        assert_eq!(ctrl.acme_fail_count, 0);
+
+        // Even if check_certificate runs directly with stale acme_retry and non-ACME info,
+        // it must clear acme_retry so select! never busy-loops.
+        ctrl.info = Some(self_info);
+        ctrl.acme_retry = Some(Instant::now() - Duration::from_secs(1));
+        ctrl.check_certificate().await;
+        assert!(ctrl.acme_retry.is_none());
+    }
+
+    #[test]
+    fn acme_tls_mode_maps_to_tls_alpn_and_backoff_scales() {
+        let info = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "server_port": 443,
+                "tls": 1,
+                "tls_settings": {"server_name": "tls.example.com", "cert_mode": "tls"}
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        let (_, ch) = NodeController::acme_job(&info).unwrap();
+        assert_eq!(ch, crate::acme::Challenge::TlsAlpn);
+        assert_eq!(acme_retry_backoff(1), Duration::from_secs(60));
+        assert_eq!(acme_retry_backoff(2), Duration::from_secs(120));
+        assert_eq!(acme_retry_backoff(3), Duration::from_secs(300));
+        assert_eq!(acme_retry_backoff(10), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn listen_ips_conflict_canonicalizes_ipv4_mapped_ipv6() {
+        let mapped_loopback: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let ipv4_loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ipv4_any: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+        let mapped_any: std::net::IpAddr = "::ffff:0.0.0.0".parse().unwrap();
+        let ipv4_other: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let ipv6_loopback: std::net::IpAddr = "::1".parse().unwrap();
+
+        assert!(listen_ips_conflict(mapped_loopback, ipv4_loopback));
+        assert!(listen_ips_conflict(ipv4_loopback, mapped_loopback));
+        assert!(listen_ips_conflict(mapped_loopback, ipv4_any));
+        assert!(listen_ips_conflict(mapped_any, ipv4_other));
+        assert!(!listen_ips_conflict(mapped_loopback, ipv4_other));
+        assert!(!listen_ips_conflict(ipv6_loopback, ipv4_loopback));
+    }
+
+    #[tokio::test]
+    async fn apply_rollback_does_not_commit_acme_cert_so_check_certificate_reapplies() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::new(dir.path());
+        let acme = crate::acme::AcmeManager::new(dir.path(), None).unwrap();
+
+        // Pre-seed a valid cached ACME certificate so acme.ensure() succeeds offline.
+        let domain = "retry-atomic.example.com";
+        let generated = rcgen::generate_simple_self_signed(vec![domain.into()]).unwrap();
+        let acme_cert_dir = dir.path().join("acme").join(domain);
+        std::fs::create_dir_all(&acme_cert_dir).unwrap();
+        let acme_cert_path = acme_cert_dir.join("cert.pem");
+        let acme_key_path = acme_cert_dir.join("key.pem");
+        std::fs::write(&acme_cert_path, generated.cert.pem()).unwrap();
+        std::fs::write(&acme_key_path, generated.signing_key.serialize_pem()).unwrap();
+
+        let acme_info = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "listen_ip": "127.0.0.1",
+                "server_port": 18448,
+                "tls": 1,
+                "tls_settings": {"server_name": domain, "cert_mode": "http"}
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+
+        let node_cfg = cfg("https://panel.example", PanelType::Xiaoboard, None, 77);
+        let mut ctrl =
+            NodeController::new(node_cfg, core.clone(), dir.path(), acme, GeoPaths::default())
+                .unwrap();
+        // Simulate node previously started on self-signed cert (acme_cert = None).
+        ctrl.info = Some(acme_info.clone());
+        ctrl.acme_cert = None;
+
+        // Block port 18448 with another server so core.update() fails and rolls back.
+        core.update(
+            "blocker",
+            vec![json!({
+                "name": "blocker",
+                "address": "127.0.0.1:18448",
+                "transport": "tcp",
+                "protocol": {"type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000"}
+            })],
+        )
+        .await
+        .unwrap();
+
+        let err = ctrl.apply(acme_info).await.unwrap_err();
+        assert!(err.to_string().contains("listen port conflict"), "{err}");
+        assert!(
+            ctrl.acme_cert.is_none(),
+            "failed apply() must NOT commit self.acme_cert"
+        );
+
+        // Once the conflict clears, check_certificate() must see !has_matching_cert and re-apply.
+        core.remove("blocker").await;
+        ctrl.check_certificate().await;
+        let committed = ctrl
+            .acme_cert
+            .as_ref()
+            .expect("check_certificate() must apply and commit ACME cert after conflict clears");
+        assert_eq!(committed.2, acme_cert_path.display().to_string());
+        assert_eq!(committed.3, acme_key_path.display().to_string());
+
+        let written: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(core.path()).unwrap()).unwrap();
+        let node_entry = written
+            .iter()
+            .find(|v| v.get("address").and_then(Value::as_str) == Some("127.0.0.1:18448"))
+            .unwrap();
+        assert_eq!(
+            node_entry["protocol"]["default_tls_target"]["cert"],
+            acme_cert_path.display().to_string()
+        );
+
+        // Switching to a broken non-ACME config must roll back without clearing existing acme_cert or retry state.
+        ctrl.acme_retry = Some(Instant::now() + Duration::from_secs(120));
+        ctrl.acme_fail_count = 2;
+        let broken_non_acme = NodeInfo::parse(
+            &json!({
+                "protocol": "vless",
+                "listen_ip": "127.0.0.1",
+                "server_port": 18448,
+                "tls": 1,
+                "tls_settings": {
+                    "server_name": domain,
+                    "cert_mode": "self",
+                    "cert_file": dir.path().join("missing.cer").display().to_string(),
+                    "key_file": dir.path().join("missing.key").display().to_string()
+                }
+            }),
+            PanelType::Xiaoboard,
+            "v2node",
+        )
+        .unwrap();
+        assert!(ctrl.apply(broken_non_acme).await.is_err());
+        assert!(
+            ctrl.acme_cert.is_some(),
+            "failed non-ACME apply() must preserve previous committed acme_cert"
+        );
+        assert!(
+            ctrl.acme_retry.is_some() && ctrl.acme_fail_count == 2,
+            "failed non-ACME apply() must preserve existing ACME retry backoff"
+        );
     }
 }

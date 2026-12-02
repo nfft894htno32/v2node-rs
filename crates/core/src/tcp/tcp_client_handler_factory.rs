@@ -20,8 +20,10 @@ use crate::socks_handler::SocksTcpClientHandler;
 use crate::tcp::chain_builder::try_build_client_chain_group;
 use crate::tcp::tcp_handler::TcpClientHandler;
 use crate::tls_client_handler::TlsClientHandler;
+use crate::trojan_handler::TrojanTcpClientHandler;
 use crate::uuid_util::parse_uuid;
 use crate::vless::vless_client_handler::VlessTcpClientHandler;
+use crate::vmess::VmessTcpClientHandler;
 use crate::websocket::WebsocketTcpClientHandler;
 
 fn create_auth_credentials(
@@ -56,6 +58,7 @@ pub(crate) fn tls_verification_name(
     rustls::pki_types::ServerName::try_from(identity).map_err(std::io::Error::other)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_reality_wrapper(
     public_key: &str,
     mldsa65_verify: Option<&str>,
@@ -185,6 +188,15 @@ pub(crate) fn create_with_hop_context(
                 handler
             }
         }
+        ResolvedClientProxyConfig::Trojan {
+            password,
+            udp_enabled,
+        } => Box::new(TrojanTcpClientHandler::new(&password, udp_enabled)),
+        ResolvedClientProxyConfig::Vmess {
+            user_id,
+            cipher,
+            udp_enabled,
+        } => Box::new(VmessTcpClientHandler::new(&cipher, &user_id, udp_enabled)?),
         ResolvedClientProxyConfig::Tls(tls_client_config) => {
             let ResolvedTlsClientConfig {
                 key_exchange_groups,
@@ -332,13 +344,6 @@ pub(crate) fn create_with_hop_context(
             }
         }
         ResolvedClientProxyConfig::Websocket(websocket_client_config) => {
-            crate::websocket::validate_early_data(
-                websocket_client_config.matching_path.as_deref(),
-                websocket_client_config.matching_headers.as_ref(),
-                websocket_client_config.max_early_data,
-                websocket_client_config.early_data_header_name.as_deref(),
-                false,
-            )?;
             let authority = crate::http2::client::format_authority(hop_location);
             let ResolvedWebsocketClientConfig {
                 matching_path,
@@ -346,10 +351,36 @@ pub(crate) fn create_with_hop_context(
                 max_early_data,
                 early_data_header_name,
                 ping_type,
+                mode,
                 protocol,
             } = websocket_client_config;
 
             let handler = create_with_hop_context(*protocol, hop_location, None, resolver.clone())?;
+
+            if mode == crate::config::WebsocketMode::Grpc {
+                let effective_authority = matching_headers
+                    .as_ref()
+                    .and_then(|headers| {
+                        headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                            .map(|(_, v)| v.clone())
+                    })
+                    .unwrap_or(authority);
+                return Ok(Box::new(crate::tunnix::grpc::GrpcClientHandler::new(
+                    effective_authority,
+                    matching_path,
+                    handler,
+                )));
+            }
+
+            crate::websocket::validate_early_data(
+                matching_path.as_deref(),
+                matching_headers.as_ref(),
+                max_early_data,
+                early_data_header_name.as_deref(),
+                false,
+            )?;
 
             Box::new(
                 WebsocketTcpClientHandler::new(
@@ -359,6 +390,7 @@ pub(crate) fn create_with_hop_context(
                     ping_type,
                     handler,
                 )
+                .with_mode(mode)
                 .with_early_data(max_early_data, early_data_header_name.as_deref()),
             )
         }

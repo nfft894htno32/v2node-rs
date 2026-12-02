@@ -25,7 +25,7 @@ impl Drop for Cleanup {
     }
 }
 
-pub(super) fn tls_config(domain: &str, digest: &[u8]) -> io::Result<Arc<rustls::ServerConfig>> {
+pub(crate) fn tls_config(domain: &str, digest: &[u8]) -> io::Result<Arc<rustls::ServerConfig>> {
     if digest.len() != 32 {
         return Err(invalid("invalid ACME authorization digest"));
     }

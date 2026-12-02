@@ -37,6 +37,131 @@ pub struct Config {
     /// Explicit path to geosite.dat (optional).
     #[serde(default, alias = "geosite_path", skip_serializing_if = "Option::is_none")]
     pub geosite_path: Option<PathBuf>,
+    /// Global resource protection limits forwarded to shoes `global_settings` (optional).
+    #[serde(default, alias = "limits", alias = "global_limits", skip_serializing_if = "Option::is_none")]
+    pub limits: Option<LimitsConfig>,
+}
+
+/// Optional process-wide resource limits exposed from `shoes::config::GlobalLimits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct LimitsConfig {
+    #[serde(default, alias = "max_connections", skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+    #[serde(default, alias = "max_connections_per_ip", skip_serializing_if = "Option::is_none")]
+    pub max_connections_per_ip: Option<usize>,
+    #[serde(default, alias = "max_streams", skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<usize>,
+    #[serde(default, alias = "max_streams_per_connection", skip_serializing_if = "Option::is_none")]
+    pub max_streams_per_connection: Option<usize>,
+    #[serde(default, alias = "max_udp_destinations", skip_serializing_if = "Option::is_none")]
+    pub max_udp_destinations: Option<usize>,
+    #[serde(default, alias = "quic_memory_bytes", skip_serializing_if = "Option::is_none")]
+    pub quic_memory_bytes: Option<usize>,
+    #[serde(default, alias = "quic_receive_window", skip_serializing_if = "Option::is_none")]
+    pub quic_receive_window: Option<usize>,
+    #[serde(default, alias = "quic_send_window", skip_serializing_if = "Option::is_none")]
+    pub quic_send_window: Option<usize>,
+    #[serde(default, alias = "quic_stream_window", skip_serializing_if = "Option::is_none")]
+    pub quic_stream_window: Option<usize>,
+    #[serde(default, alias = "quic_socket_buffer", skip_serializing_if = "Option::is_none")]
+    pub quic_socket_buffer: Option<usize>,
+    #[serde(default, alias = "reload_grace_secs", skip_serializing_if = "Option::is_none")]
+    pub reload_grace_secs: Option<u64>,
+}
+
+impl LimitsConfig {
+    pub fn validate(&self) -> Result<()> {
+        let mut gl = shoes::config::GlobalLimits {
+            max_connections: self.max_connections,
+            max_connections_per_ip: self.max_connections_per_ip,
+            max_streams: self.max_streams,
+            max_streams_per_connection: self.max_streams_per_connection,
+            max_udp_destinations: self.max_udp_destinations,
+            quic_memory_bytes: self.quic_memory_bytes,
+            ..Default::default()
+        };
+        if let Some(v) = self.quic_receive_window {
+            gl.quic_receive_window = v;
+        }
+        if let Some(v) = self.quic_send_window {
+            gl.quic_send_window = v;
+        }
+        if let Some(v) = self.quic_stream_window {
+            gl.quic_stream_window = v;
+        }
+        if let Some(v) = self.quic_socket_buffer {
+            gl.quic_socket_buffer = v;
+        }
+        if let Some(v) = self.reload_grace_secs {
+            gl.reload_grace_secs = v;
+        }
+        gl.validate().context("invalid Limits configuration")
+    }
+
+    pub fn to_global_settings_json(&self) -> Option<serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        if let Some(v) = self.max_connections {
+            map.insert("max_connections".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.max_connections_per_ip {
+            map.insert("max_connections_per_ip".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.max_streams {
+            map.insert("max_streams".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.max_streams_per_connection {
+            map.insert("max_streams_per_connection".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.max_udp_destinations {
+            map.insert("max_udp_destinations".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.quic_memory_bytes {
+            map.insert("quic_memory_bytes".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.quic_receive_window {
+            map.insert("quic_receive_window".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.quic_send_window {
+            map.insert("quic_send_window".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.quic_stream_window {
+            map.insert("quic_stream_window".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.quic_socket_buffer {
+            map.insert("quic_socket_buffer".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.reload_grace_secs {
+            map.insert("reload_grace_secs".into(), serde_json::json!(v));
+        }
+        if map.is_empty() {
+            None
+        } else {
+            Some(serde_json::json!({ "global_settings": map }))
+        }
+    }
+}
+
+/// Optional local certificate override per node (essential for original V2Board 1.7.x
+/// which does not return cert_mode/cert_file/key_file in its node API).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct LocalCertConfig {
+    /// self | file | http | tls | dns | none
+    #[serde(default, alias = "cert_mode", skip_serializing_if = "Option::is_none")]
+    pub cert_mode: Option<String>,
+    #[serde(default, alias = "cert_domain", alias = "server_name", skip_serializing_if = "Option::is_none")]
+    pub cert_domain: Option<String>,
+    #[serde(default, alias = "cert_file", alias = "cert_path", skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<String>,
+    #[serde(default, alias = "key_file", alias = "key_path", skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+    #[serde(default, alias = "provider", alias = "dns_provider", skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, alias = "dns_env", skip_serializing_if = "Option::is_none")]
+    pub dns_env: Option<String>,
+    #[serde(default, alias = "reject_unknown_sni", skip_serializing_if = "Option::is_none")]
+    pub reject_unknown_sni: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -96,6 +221,9 @@ pub struct NodeConfig {
     /// Node-wide speed limit in Mbps (0 = none), applied on top of per-user limits.
     #[serde(rename = "SpeedLimit", default)]
     pub speed_limit: u32,
+    /// Optional local certificate override (e.g. for original V2Board 1.7.x nodes).
+    #[serde(rename = "CertConfig", alias = "cert_config", default, skip_serializing_if = "Option::is_none")]
+    pub cert_config: Option<LocalCertConfig>,
 }
 
 impl NodeConfig {
@@ -117,7 +245,10 @@ fn default_true() -> bool {
 }
 
 fn default_data_dir() -> PathBuf {
-    PathBuf::from(DEFAULT_DATA_DIR)
+    std::env::var_os("TUNNIX_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR))
 }
 
 fn default_level() -> String {
@@ -139,6 +270,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(limits) = &self.limits {
+            limits.validate()?;
+        }
         if self.nodes.is_empty() {
             bail!("config has no Nodes");
         }
@@ -202,6 +336,7 @@ pub fn edit_nodes(
             asset_dir: None,
             geoip_path: None,
             geosite_path: None,
+            limits: None,
         }
     };
     let req_node_type = get("node-type").map(|s| s.to_ascii_lowercase());
@@ -215,6 +350,15 @@ pub fn edit_nodes(
         true
     };
     let before = config.nodes.len();
+    let preserved_cert = if add {
+        config
+            .nodes
+            .iter()
+            .filter(|n| same(n))
+            .find_map(|n| n.cert_config.clone())
+    } else {
+        None
+    };
     config.nodes.retain(|n| !same(n));
     let msg = if add {
         let panel_type: PanelType = match get("panel").as_deref().unwrap_or("xiaoboard") {
@@ -233,6 +377,7 @@ pub fn edit_nodes(
                 .and_then(|t| t.parse().ok())
                 .unwrap_or_else(default_timeout),
             speed_limit: get("speed-limit").and_then(|t| t.parse().ok()).unwrap_or(0),
+            cert_config: preserved_cert,
         });
         config.validate()?;
         if config.nodes.len() == before {
@@ -346,5 +491,131 @@ mod tests {
         )
         .unwrap();
         assert!(dup.validate().is_err());
+    }
+
+    #[test]
+    fn limits_and_local_cert_config_parse_and_validate() {
+        let c: Config = serde_json::from_str(
+            r#"{
+                "Limits": {
+                    "MaxConnections": 2048,
+                    "MaxConnectionsPerIp": 64,
+                    "QuicMemoryBytes": 67108864
+                },
+                "Nodes": [{
+                    "PanelType": "v2board",
+                    "NodeType": "trojan",
+                    "ApiHost": "https://v2b.example",
+                    "NodeID": 9,
+                    "ApiKey": "k",
+                    "CertConfig": {
+                        "CertMode": "file",
+                        "CertDomain": "node.example.com",
+                        "CertFile": "/etc/v2node/trojan9.cer",
+                        "KeyFile": "/etc/v2node/trojan9.key"
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        let gs = c.limits.as_ref().unwrap().to_global_settings_json().unwrap();
+        assert_eq!(gs["global_settings"]["max_connections"], 2048);
+        assert_eq!(gs["global_settings"]["max_connections_per_ip"], 64);
+        assert_eq!(gs["global_settings"]["quic_memory_bytes"], 67108864);
+        let cert = c.nodes[0].cert_config.as_ref().unwrap();
+        assert_eq!(cert.cert_mode.as_deref(), Some("file"));
+        assert_eq!(cert.cert_file.as_deref(), Some("/etc/v2node/trojan9.cer"));
+
+        let bad_limits: Config = serde_json::from_str(
+            r#"{
+                "Limits": {"MaxConnections": 0},
+                "Nodes": [{"ApiHost":"https://p.example","NodeID":1,"ApiKey":"k"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(bad_limits.validate().is_err());
+    }
+
+    #[test]
+    fn edit_nodes_preserves_existing_cert_config_on_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "Nodes": [
+                    {
+                        "PanelType": "v2board",
+                        "NodeType": "trojan",
+                        "ApiHost": "https://v2b.example",
+                        "NodeID": 9,
+                        "ApiKey": "old-key",
+                        "CertConfig": {
+                            "CertMode": "file",
+                            "CertDomain": "tr.example.com",
+                            "CertFile": "/etc/v2node/trojan9.cer",
+                            "KeyFile": "/etc/v2node/trojan9.key"
+                        }
+                    },
+                    {
+                        "PanelType": "v2board",
+                        "NodeType": "vmess",
+                        "ApiHost": "https://v2b.example",
+                        "NodeID": 9,
+                        "ApiKey": "vm-key",
+                        "CertConfig": {
+                            "CertMode": "http",
+                            "CertDomain": "vm.example.com"
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        // Update trojan node 9: api_key changes, existing CertConfig MUST be preserved, vmess untouched.
+        let mut opts = std::collections::HashMap::new();
+        opts.insert("panel".into(), "v2board".into());
+        opts.insert("api-host".into(), "https://v2b.example/".into());
+        opts.insert("node-id".into(), "9".into());
+        opts.insert("node-type".into(), "trojan".into());
+        opts.insert("api-key".into(), "new-key".into());
+        let msg = edit_nodes(&cfg_path, true, &opts).unwrap();
+        assert!(msg.contains("updated node 9"), "{msg}");
+
+        let reloaded = Config::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.nodes.len(), 2);
+        let tr = reloaded
+            .nodes
+            .iter()
+            .find(|n| n.node_type.as_deref() == Some("trojan"))
+            .unwrap();
+        assert_eq!(tr.api_key, "new-key");
+        let tr_cert = tr.cert_config.as_ref().expect("trojan CertConfig must be preserved");
+        assert_eq!(tr_cert.cert_mode.as_deref(), Some("file"));
+        assert_eq!(tr_cert.cert_file.as_deref(), Some("/etc/v2node/trojan9.cer"));
+        assert_eq!(tr_cert.key_file.as_deref(), Some("/etc/v2node/trojan9.key"));
+
+        let vm = reloaded
+            .nodes
+            .iter()
+            .find(|n| n.node_type.as_deref() == Some("vmess"))
+            .unwrap();
+        assert_eq!(
+            vm.cert_config.as_ref().and_then(|c| c.cert_domain.as_deref()),
+            Some("vm.example.com")
+        );
+
+        // Adding a brand-new node sets cert_config = None.
+        let mut new_opts = std::collections::HashMap::new();
+        new_opts.insert("panel".into(), "xiaoboard".into());
+        new_opts.insert("api-host".into(), "https://xb.example".into());
+        new_opts.insert("node-id".into(), "10".into());
+        new_opts.insert("api-key".into(), "xb-key".into());
+        edit_nodes(&cfg_path, true, &new_opts).unwrap();
+        let reloaded2 = Config::load(&cfg_path).unwrap();
+        let xb = reloaded2.nodes.iter().find(|n| n.node_id == 10).unwrap();
+        assert!(xb.cert_config.is_none());
     }
 }
