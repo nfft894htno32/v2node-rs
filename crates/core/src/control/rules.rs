@@ -305,10 +305,15 @@ mod tests {
             {"global_settings": {"rule_cache_dir": dir.path()}},
             {"address": "127.0.0.1:0", "protocol": {"type": "socks"}, "rules": [
                 {"masks": {"all": [{"any": [source.clone()]}, {"not": {"not": source}}]}, "action": "allow"}
-            ]}
+            ]},
+            {"client_group": "__test_sel", "type": "selector", "client_chains": ["direct"]}
         ])).unwrap();
         let mut captured = configs.clone();
-        crate::control::catalog::CatalogDraft::capture(&mut captured).unwrap();
+        assert!(
+            crate::control::catalog::CatalogDraft::capture(&mut captured)
+                .unwrap()
+                .is_some()
+        );
         let serialized = serde_json::to_string(&captured).unwrap();
         assert!(serialized.contains("QUERY_SENTINEL"));
         assert!(serialized.contains("PASSWORD_SENTINEL"));

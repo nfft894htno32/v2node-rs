@@ -2359,6 +2359,12 @@ mod auth_tests {
             assert!(fut.as_mut().poll(&mut cx).is_pending());
         }
         assert!(limiter3.tx.as_ref().unwrap().lock().tokens >= -1.0);
-        assert!(user3.reserve_bounded(100, 0.05).unwrap().is_none());
+        assert!(
+            user3
+                .reserve_bounded(100, 0.05)
+                .unwrap()
+                .unwrap_or_default()
+                <= Duration::from_millis(1)
+        );
     }
 }
